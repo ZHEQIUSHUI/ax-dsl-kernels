@@ -177,22 +177,25 @@ def qwen35_whole_roles(io, tag):
     """the Qwen3.5 whole-model path: one prefill kernel (banks, runtime block loop), one decode group reading the
     row-split projections from those banks, the output head, the whole ViT in one kernel. `tag` is the model's kernel
     file prefix (qwen35_9b / qwen35_2b)."""
-    groups = sorted(f[:-8] for f in io if re.fullmatch(rf"{tag}_group\d+_[ga]+_mx4_kvc_c16384_npu4\.axmodel", f))
-    pres = sorted(f[:-8] for f in io if re.fullmatch(rf"{tag}_prefill256_mx4_kvc_c16384_npu4\.axmodel", f))
+    fmt = r"(mx4|mx8)"
+    groups = sorted(f[:-8] for f in io if re.fullmatch(rf"{tag}_group\d+_[ga]+_{fmt}_kvc_c16384_npu4\.axmodel", f))
+    pres = sorted(f[:-8] for f in io if re.fullmatch(rf"{tag}_prefill256_{fmt}_kvc_c16384_npu4\.axmodel", f))
     vits = sorted(f[:-8] for f in io if re.fullmatch(rf"{tag}_vit\d+_npu4\.axmodel", f))
     if not groups or not pres or not vits:
         sys.exit(f"qwen35_whole {tag}: decode {len(groups)}, prefill {len(pres)}, vit {len(vits)} kernels")
+    kind = re.search(r"_(mx4|mx8)_", pres[0]).group(1)
+    groups = [g for g in groups if f"_{kind}_" in g]
     H = next(e[3] for e in io[pres[0] + ".axmodel"]["in"] if e[0] == "x")[-1]
-    gdn = f"{tag}_gdn_mx4_npu1"
-    attn = f"{tag}_attn_mx4_kvc_c16384_npu1"
-    gdn = gdn if gdn + ".axmodel" in io else "qwen35_gdn_mx4_npu1"  # 9B reuses the shared descriptors
-    attn = attn if attn + ".axmodel" in io else "qwen35_attn_mx4_kvc_c16384_npu1"
+    gdn = f"{tag}_gdn_{kind}_npu1"
+    attn = f"{tag}_attn_{kind}_kvc_c16384_npu1"
+    gdn = gdn if gdn + ".axmodel" in io else f"qwen35_gdn_{kind}_npu1"  # 9B reuses the shared descriptors
+    attn = attn if attn + ".axmodel" in io else f"qwen35_attn_{kind}_kvc_c16384_npu1"
     return {
         "layer.gdn": gdn,       # IO only: the parameters of a GDN layer
         "layer.attn": attn,  # IO only: the parameters of an attention layer
         "decode.group": groups[-1],
         "prefill": pres[0],
-        "lm_head": f"mul_mat_mx4_n248320_k{H}_npu4",
+        "lm_head": f"mul_mat_{kind}_n248320_k{H}_npu4",
         "vit": vits[0],
     }
 
