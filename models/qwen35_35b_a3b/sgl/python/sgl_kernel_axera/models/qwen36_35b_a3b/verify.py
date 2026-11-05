@@ -2,8 +2,9 @@
 
 The graph is the fused decode block loop with an M=4 row variant: projections
 and MoE consume four rows, attention scans the paged KV once with a per-query
-causal mask, and the GDN recurrence advances row by row while writing the
-state / conv snapshots the adapter restores after the accepted draft row.
+causal mask, and the GDN recurrence advances row by row while exporting one rank-1
+``(u, k, g)`` delta per row and the tiny Conv history.  The adapter applies the
+accepted deltas on the NPU; no full recurrent-state snapshot is written.
 """
 from __future__ import annotations
 
@@ -28,7 +29,13 @@ def verify_qwen35_blocks(
     indices,
     cache_location,
     output,
-    ssnap,
+    du,
+    dk,
+    dg,
+    pu,
+    pk,
+    pg,
+    nprev,
     cqsnap,
     cksnap,
     cvsnap,
@@ -47,11 +54,8 @@ def verify_qwen35_blocks(
     assert cores == 4
 
     hidden = ax.dsl.load(x[:, :, owned])
-    zero = ax.dsl.zeros((1,), ax.int32)
-    one = ax.dsl.full((1,), ax.int32, 1)
-    stop = ax.dsl.full((1,), ax.int32, blocks)
-
-    def body(block_index, hidden):
+    for block in range(blocks):
+        block_index = ax.dsl.full((1,), ax.int32, block)
         current = ax.dsl.create_tensor(x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name="verify_block_input")
         ax.dsl.move(hidden, r=current[:, :, owned])
         axd.pub(current)
@@ -67,13 +71,19 @@ def verify_qwen35_blocks(
             activation = ax.dsl.create_tensor(
                 x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"verify_attention_handoff_{phase}"
             )
-            if kv is None:
+            if phase < 3:
                 gdn_verify_impl(
                     current,
                     None,
                     output=None,
                     residual_out=activation,
-                    ssnap=ssnap,
+                    du=du,
+                    dk=dk,
+                    dg=dg,
+                    pu=pu,
+                    pk=pk,
+                    pg=pg,
+                    nprev=nprev,
                     cqsnap=cqsnap,
                     cksnap=cksnap,
                     cvsnap=cvsnap,
@@ -84,6 +94,7 @@ def verify_qwen35_blocks(
                     **stage_weights,
                 )
             else:
+                kv = weights[f"b3_kv{block}"]
                 verify_attention_impl(
                     current,
                     *(stage_weights[name] for name in ATTENTION_WEIGHT_NAMES[:17]),
@@ -116,10 +127,7 @@ def verify_qwen35_blocks(
             axd.sub(moe_out)
             current = moe_out.reshape(1, rows, x.shape[-1])
         ax.dsl.move(current[:, :, owned], r=hidden)
-        return (hidden,)
-
-    (result,) = ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, stop, one, body, hidden, unroll_factor=1)
-    ax.dsl.store(result, r=output[:, :, owned])
+    ax.dsl.store(hidden, r=output[:, :, owned])
     return output
 
 
@@ -128,6 +136,11 @@ def prepare_verify(layers, *, mrope_section, cache_path, run_mode=None, weight_b
     assert len(layers) % 4 == 0
     assert all((kv is not None) == (i % 4 == 3) for i, (kv, _, _) in enumerate(layers))
     layout, weights = block_arguments(layers, "moe", weight_banks)
+    kv_name = layout[3][0][0]
+    pool = weights.pop(kv_name)
+    for j in range(pool.shape[0]):
+        weights[f"b3_kv{j}"] = pool[j]
+    layout = tuple((None if phase == 3 else kv, a, m) for phase, (kv, a, m) in enumerate(layout))
     cache_path = Path(cache_path)
     kernel = ax.builder(
         run_mode=ax.RunMode(run_mode or os.getenv("RUN_MODE", "CRUN")),

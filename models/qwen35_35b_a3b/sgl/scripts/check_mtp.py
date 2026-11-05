@@ -18,7 +18,8 @@ from mtp_pack import pack_tensors  # noqa: E402
 from mtp_ref35 import mtp_rows  # noqa: E402
 from sgl_kernel_axera.models.qwen36_35b_a3b.mtp import prepare_mtp  # noqa: E402
 
-H, D, PAGES = 2048, 256, 64
+H, D = 2048, 256
+PAGES = int(os.environ.get("MTP_PAGES", "1024"))
 OUT = Path(os.environ.get("OUT", "out_mtp35"))
 DEV = "cpu"
 # A BF16 router's 8th-vs-9th top-8 probability gap is only meaningful above the

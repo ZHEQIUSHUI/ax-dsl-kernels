@@ -1,10 +1,10 @@
-"""Four-row GDN verification with per-row recurrent / conv snapshots.
+"""Four-row GDN verification with rank-1 recurrent-state deltas.
 
-The projections and causal Conv1D run once for all rows (M=4).  The delta-rule
-recurrence then advances row by row, writing the FP32 state and BF16 Conv
-history after every row, so the host can restore the target state at the last
-accepted draft token.  The arithmetic order of each row's recurrence is the
-same as the single-token decode kernel.
+The projections and causal Conv1D run once for all rows (M=4).  A prologue
+applies the previous round's accepted rank-1 updates, then the current rows run
+row by row.  The kernel writes one entry state (not one per row) plus every
+row's ``(u_t, k_t, decay_t)`` and the tiny Conv history, so a successful
+verification no longer writes hundreds of MB of full state snapshots.
 """
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from sgl_kernel_axera.models.bank_access import gather_rows, load_tile, scatter_
 from sgl_kernel_axera.attention.gdn import (
     GDN_NVFP4_BASELINE_PROJECTION_TILE_WIDTH,
     gdn_gate,
-    gdn_recurrent_step,
     load_pre_attention_residual,
     load_shared_gate_parameters,
     l2norm_lastdim,
@@ -44,16 +43,96 @@ def _store_conv_row(snapshot, t, layer_index, layers, channel_slice, history):
     return _store_readback(flat[:, channel_slice], indices)
 
 
-def _store_state_row(snapshot, t, layer_index, layers, head_start, state):
-    """Store one row's owned ``[H, K, V]`` recurrent state."""
-    heads, key_dim, value_dim = state.shape
-    # The snapshot layer holds every core's heads, so the layer stride is the
-    # global head count, not this core's local head count.
-    indices = _row_indices(t, layer_index, layers, snapshot.shape[2], heads)
+def _delta_row_indices(layer_index, layers, head_start, rows, heads):
+    """Row ids into a [rows, layers, 32, D] delta buffer for one core's heads."""
+    idx = (
+        np.arange(rows, dtype=np.int32)[:, None] * np.int32(layers * 32)
+        + np.arange(heads, dtype=np.int32)[None, :]
+        + np.int32(head_start)
+    )
+    layer = ax.dsl.mul(layer_index, ax.dsl.full((1,), ax.int32, 32))
+    return ax.dsl.add(layer, ax.dsl.from_numpy(idx), output_dtype=ax.int32)
+
+
+def _load_delta_rows(buf, layer_index, layers, head_start, heads, banks=None):
+    """Gather every previous row of one layer's owned heads: [rows, heads, D]."""
+    tail = buf.shape[3:] if len(buf.shape) > 3 else (1,)
+    flat = buf.reshape(buf.shape[0] * buf.shape[1] * buf.shape[2], *tail)
+    indices = _delta_row_indices(layer_index, layers, head_start, buf.shape[0], heads)
+    return gather_rows(flat, indices, dim=0, banks=banks)
+
+
+def _store_delta_row(buf, t, layer_index, layers, head_start, value):
+    """Scatter one row's owned-head delta into [t, layer, head, D]."""
+    heads, width = value.shape
+    indices = _row_indices(t, layer_index, layers, 32, heads)
     indices = ax.dsl.add(indices, ax.dsl.full((1,), ax.int32, head_start))
-    flat = snapshot.reshape(snapshot.shape[0] * snapshot.shape[1] * snapshot.shape[2], key_dim, value_dim)
-    ax.dsl.select_scatter(state, indices, dim=0, r=flat)
+    flat = buf.reshape(buf.shape[0] * buf.shape[1] * 32, width)
+    ax.dsl.select_scatter(value, indices, dim=0, r=flat)
     return _store_readback(flat, indices)
+
+
+def _gt_scalar(value, t):
+    """1 if a loaded int32 scalar is greater than ``t``, else 0."""
+    one = ax.dsl.full((1,), ax.int32, 1)
+    zero = ax.dsl.zeros((1,), ax.int32)
+    left = ax.dsl.sub(value, ax.dsl.full((1,), ax.int32, t), output_dtype=ax.int32)
+    return ax.dsl.minimum(ax.dsl.maximum(left, zero, output_dtype=ax.int32), one, output_dtype=ax.int32)
+
+
+def _apply_prev_updates(state, pu, pk, pg, nprev, layer_index, layers, head_start, banks=None):
+    """Advance the loaded state by the previous round's accepted rank-1 updates."""
+    heads, key_dim, value_dim = state.shape
+    value = load_tile(nprev).reshape(1)
+    prev_u = _load_delta_rows(pu, layer_index, layers, head_start, heads, banks=banks)
+    prev_k = _load_delta_rows(pk, layer_index, layers, head_start, heads, banks=banks)
+    prev_g = _load_delta_rows(pg, layer_index, layers, head_start, heads, banks=banks)
+    for r in range(pu.shape[0]):
+        keep = ax.dsl.cast(_gt_scalar(value, r), dtype=ax.fp32).reshape(1, 1, 1)
+        decay = ax.dsl.exp(prev_g[r : r + 1].reshape(heads), output_dtype=ax.fp32).reshape(heads, 1, 1)
+        update = ax.dsl.add(
+            ax.dsl.mul(decay, state, output_dtype=ax.fp32),
+            ax.dsl.mul(
+                prev_k[r : r + 1].reshape(heads, key_dim, 1),
+                prev_u[r : r + 1].reshape(heads, 1, value_dim),
+                output_dtype=ax.fp32,
+            ),
+            output_dtype=ax.fp32,
+        )
+        state = ax.dsl.add(
+            state,
+            ax.dsl.mul(ax.dsl.sub(update, state, output_dtype=ax.fp32), keep, output_dtype=ax.fp32),
+            output_dtype=ax.fp32,
+        )
+    return state
+
+
+def _recurrent_step_delta(q_scaled, k, v, g, beta, state, output_dtype):
+    """One delta-rule step, also returning its FP32 rank-1 coefficient u."""
+    decayed = ax.dsl.mul(ax.dsl.exp(g, output_dtype=ax.fp32), state, output_dtype=ax.fp32)
+    prediction = ax.dsl.matmul(k, ax.dsl.cast(decayed, dtype=ax.bf16), output_dtype=v.dtype)
+    error = ax.dsl.mul(
+        ax.dsl.sub(v, prediction, output_dtype=ax.fp32),
+        beta,
+        output_dtype=ax.fp32,
+    )
+    state_delta = ax.dsl.mul(
+        k.reshape(k.shape[0], k.shape[-1], 1),
+        error,
+        output_dtype=ax.fp32,
+    )
+    state = ax.dsl.add(decayed, state_delta, output_dtype=ax.fp32)
+    output = ax.dsl.sum(
+        ax.dsl.mul(
+            q_scaled.reshape(q_scaled.shape[0], q_scaled.shape[-1], 1),
+            ax.dsl.cast(state, dtype=ax.bf16),
+            output_dtype=ax.fp32,
+        ),
+        dim=1,
+        keepdim=True,
+        output_dtype=output_dtype,
+    )
+    return output, state, error
 
 
 def _store_readback(flat, indices):
@@ -128,7 +207,13 @@ def gdn_verify_impl(
     k_conv_state_out,
     v_conv_state_out,
     residual_out,
-    ssnap,
+    du,
+    dk,
+    dg,
+    pu,
+    pk,
+    pg,
+    nprev,
     cqsnap,
     cksnap,
     cvsnap,
@@ -154,7 +239,12 @@ def gdn_verify_impl(
     o_norm_eps=1e-6,
     banks=None,
 ):
-    """GDN sublayer for T rows; snapshots are indexed by the global GDN layer."""
+    """GDN sublayer for T rows with rank-1 recurrent-state deltas.
+
+    The prologue applies up to ``nprev`` accepted updates from the previous
+    round and the pool advances to that entry cell (one full-state write);
+    every valid row exports ``(u, k, g)``.
+    """
     batch, seq_len, hidden = x.shape
     core_id, core_num = ax.program_id(0), ax.num_programs(0)
     assert batch == 1
@@ -255,20 +345,37 @@ def gdn_verify_impl(
     state = load_tile(state_in[:, slice_value_head, :, :], banks=banks).reshape(
         value_heads_per_core, key_dim, value_dim
     )
+    state = _apply_prev_updates(
+        state, pu, pk, pg, nprev, layer_index, layers, value_head_start, banks=banks
+    )
+    # One full-state write (not one per row): the pool advances to this
+    # round's entry cell, already carrying the previous accepted prefix.
+    entry = ax.dsl.create_tensor((value_heads_per_core, key_dim, value_dim), ax.fp32,
+                                 name="gdn_verify_entry_state")
+    ax.dsl.move(state, r=entry)
+    store_tile(
+        entry.reshape(1, value_heads_per_core, key_dim, value_dim),
+        r=state_out[:, slice_value_head, :, :],
+        banks=banks,
+    )
     core_out = ax.dsl.create_tensor((1, seq_len, value_heads_per_core, value_dim), x.dtype,
                                     name="gdn_verify_core")
-    # One private buffer per row: the state stores are asynchronous DDR scatters,
-    # and the running recurrence state is updated again immediately.  Keeping a
-    # row's state in its own buffer until every store has been issued matches the
-    # 27B verify kernel and keeps the DMA source stable.
-    snapbufs = [
-        ax.dsl.create_tensor((value_heads_per_core, key_dim, value_dim), ax.fp32,
-                             name=f"gdn_verify_state_snap_{t}")
-        for t in range(seq_len)
-    ]
+    # One private buffer per row: the delta stores are asynchronous DDR
+    # scatters and every source is reused by the next row.
+    ubufs, kbufs, gbufs = [], [], []
+    for t in range(seq_len):
+        u_t = ax.dsl.create_tensor((value_heads_per_core, value_dim), ax.fp32,
+                                   name=f"gdn_verify_u_{t}")
+        k_t = ax.dsl.create_tensor((value_heads_per_core, key_dim), ax.bf16,
+                                   name=f"gdn_verify_k_{t}")
+        g_t = ax.dsl.create_tensor((value_heads_per_core,), ax.fp32,
+                                   name=f"gdn_verify_g_{t}")
+        ubufs.append(u_t)
+        kbufs.append(k_t)
+        gbufs.append(g_t)
     for t in range(seq_len):
         state_before = state
-        out_t, state_next = gdn_recurrent_step(
+        out_t, state_next, error = _recurrent_step_delta(
             q[:, t : t + 1, :].reshape(value_heads_per_core, 1, key_dim),
             k[:, t : t + 1, :].reshape(value_heads_per_core, 1, key_dim),
             v_heads[:, t : t + 1, :].reshape(value_heads_per_core, 1, value_dim),
@@ -284,19 +391,17 @@ def gdn_verify_impl(
             output_dtype=ax.fp32,
         )
         ax.dsl.move(out_t.reshape(1, 1, value_heads_per_core, value_dim), r=core_out[:, t : t + 1])
-        ax.dsl.move(state, r=snapbufs[t])
+        ax.dsl.move(error.reshape(value_heads_per_core, value_dim), r=ubufs[t])
+        ax.dsl.move(k[:, t : t + 1, :].reshape(value_heads_per_core, key_dim), r=kbufs[t])
+        ax.dsl.move(ax.dsl.transpose(g_heads[:, t : t + 1, :], perm=(0, 2, 1)).reshape(value_heads_per_core),
+                    r=gbufs[t])
 
     for t in range(seq_len):
-        g = _store_state_row(ssnap, t, layer_index, layers, value_head_start, snapbufs[t])
-        store_guard = g if store_guard is None else ax.dsl.add(store_guard, g, output_dtype=ax.fp32)
+        for buf, value in ((du, ubufs[t]), (dk, kbufs[t]), (dg, gbufs[t].reshape(value_heads_per_core, 1))):
+            g = _store_delta_row(buf, t, layer_index, layers, value_head_start, value)
+            store_guard = g if store_guard is None else ax.dsl.add(store_guard, g, output_dtype=ax.fp32)
 
-    store_tile(
-        state.reshape(1, value_heads_per_core, key_dim, value_dim),
-        r=state_out[:, slice_value_head, :, :],
-        banks=banks,
-    )
     guard = _snapshot_guard([
-        ax.dsl.load(ssnap[0:1, 0:1, 0:1, 0:1, 0:1]),
         ax.dsl.load(cqsnap[0:1, 0:1, 0:1, 0:1]),
         ax.dsl.load(cksnap[0:1, 0:1, 0:1, 0:1]),
         ax.dsl.load(cvsnap[0:1, 0:1, 0:1, 0:1]),

@@ -71,7 +71,7 @@ def layer_weights(il):
     for name in ("route", "shared_expert_mlp_gate", "shared_expert_mlp_up", "shared_expert_mlp_down"):
         moe["w_scale2_" + name] = moe["w_scale2_" + name][:1]
     moe.update(top_k=8, num_experts=256, norm_topk_prob=True, fused_gate_up=True, add_residual=True)
-    return None if phase < 3 else bank["b3_kv"][blk], att, moe
+    return None if phase < 3 else bank[f"b3_kv{blk}"], att, moe
 
 layers = [layer_weights(i) for i in range(4 * NB)]
 ax.init(chip_num=1, core_num=4)
@@ -84,18 +84,34 @@ x = torch.zeros(1, T, 2048, dtype=torch.bfloat16)
 positions = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
 position_ids = torch.stack([positions] * 3)
 indptr = torch.tensor([0, 1], dtype=torch.int32)
-indices = torch.arange(64, dtype=torch.int32)
+indices = torch.arange(MAN["b3_kv0"]["shape"][0], dtype=torch.int32)
 loc = torch.tensor([[0, 1], [0, 2], [0, 3], [0, 4]], dtype=torch.int32)
 out = torch.zeros(1, T, 2048, dtype=torch.bfloat16)
-ssnap = torch.zeros(T, NB * 3, 32, 128, 128, dtype=torch.float32)
+# Per-row rank-1 deltas: u / k for every value head, g per head.  Two sets so
+# the prologue can read the previous round while the current rows write.
+du = torch.zeros(T, NB * 3, 32, 128, dtype=torch.float32)
+dk = torch.zeros(T, NB * 3, 32, 128, dtype=torch.bfloat16)
+dg = torch.zeros(T, NB * 3, 32, dtype=torch.float32)
+pu = torch.zeros(T, NB * 3, 32, 128, dtype=torch.float32)
+pk = torch.zeros(T, NB * 3, 32, 128, dtype=torch.bfloat16)
+pg = torch.zeros(T, NB * 3, 32, dtype=torch.float32)
+nprev = torch.tensor([0], dtype=torch.int32)
 cq = torch.zeros(T, NB * 3, 3, 2048, dtype=torch.bfloat16)
 ck = torch.zeros_like(cq)
 cv = torch.zeros(T, NB * 3, 3, 4096, dtype=torch.bfloat16)
 ntok = torch.tensor([T], dtype=torch.int32)
 try:
-    kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out, ssnap, cq, ck, cv, ntok, **weights)
+    kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out,
+                 du, dk, dg, pu, pk, pg, nprev, cq, ck, cv, ntok, **weights)
 except Compiled:
     pass
+if os.environ.get("PRINT_DESC"):
+    c = B.ctx.sub_ctxs[B.ctx.chip_id][-1]
+    print("DESC IN", len(c.input_names))
+    for name in c.input_names:
+        t = c.tensors[name]
+        print(" IN", name, t.nbytes, tuple(t.shape))
+    print("DESC OUT", [(name, c.tensors[name].nbytes, tuple(c.tensors[name].shape)) for name in c.output_names])
 files = glob.glob(str(OUT / "cache" / "**" / "*.compiled.axmodel"), recursive=True)
 assert len(files) == 1, files
 shutil.copy(files[0], OUT / "qwen35_verify_t4.axmodel")

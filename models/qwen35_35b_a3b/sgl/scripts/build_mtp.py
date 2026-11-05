@@ -20,7 +20,8 @@ from axnn.dsl import builder_ as B
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sgl_kernel_axera.models.qwen36_35b_a3b.mtp import prepare_mtp  # noqa: E402
 
-H, D, ROT, E, FF, PAGES = 2048, 256, 64, 256, 512, 64
+H, D, ROT, E, FF = 2048, 256, 64, 256, 512
+PAGES = int(os.environ.get("MTP_PAGES", "1024"))
 OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "out_mtp35")
 ONLY = sys.argv[2].split(",") if len(sys.argv) > 2 else ["t1", "m4", "m8", "prompt"]
 

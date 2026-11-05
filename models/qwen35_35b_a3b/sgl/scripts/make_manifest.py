@@ -19,11 +19,14 @@ ROLES = {
     "prefill.attn":    "sgl35_flash.axmodel",
     "prefill.moe":     "sgl35_moe4096.axmodel",
     "prefill.padding": "sgl35_padding.axmodel",
-    "lm_head":         "qwen35_lm_head_m4_n248320_k2048_npu4.axmodel",
+    "lm_head":         "mul_mat_mx4_n248320_k2048_npu4.axmodel",
+    "lm_head.verify":  "qwen35_lm_head_m4_n248320_k2048_npu4.axmodel",
     "lm_head.draft":   "qwen35_lm_head_draft_n65536_k2048_npu4.axmodel",
     "decode.verify":   "qwen35_verify_t4.axmodel",
+    "gdn.apply":       "sgl35_gdn_apply.axmodel",
     "mtp.t1":          "qwen35_mtp_t1.axmodel",
     "mtp.m8":          "qwen35_mtp_m8.axmodel",
+    "mtp.m4":          "qwen35_mtp_m4.axmodel",
     "mtp.prompt":      "qwen35_mtp_prompt.axmodel",
     "vit":             "qwen35_35b_a3b_vit3072_npu4.axmodel",
 }
@@ -40,8 +43,9 @@ def entry(io, file):
 io = json.load(open(sys.argv[1]))
 out = Path(sys.argv[2])
 omit = {r for r in os.environ.get("OMIT_ROLES", "").split(",") if r}
-kernels = {r: entry(io, f) for r, f in ROLES.items() if r not in omit}
-man = {"format": 1, "model": "qwen35_moe_sgl", "context": 16384, "cores": 4, "params": {}, "kernels": kernels}
+kernels = {r: entry(io, f) for r, f in ROLES.items() if r not in omit and f in io}
+man = {"format": 1, "model": "qwen35_moe_sgl", "context": int(os.environ.get("CTX", "262144")), "cores": 4,
+       "params": {}, "kernels": kernels}
 (out / "manifest.json").write_text(json.dumps(man, indent=1))
 for r, k in kernels.items():
     print(r, k["file"], len(k["in"]), len(k["out"]))

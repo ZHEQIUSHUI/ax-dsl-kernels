@@ -220,7 +220,8 @@ def reference(bank, xs, start, nb, ntok=None):
     state = [bank["b0_attn_state_in"][layer.ord, 0].clone() for layer in gdn]
     conv = {name: [bank[f"b0_attn_{name}_conv_state_in"][layer.ord, 0].clone() for layer in gdn]
             for name in ("q", "k", "v")}
-    kv = [bank["b3_kv"][blk].clone() for blk in range(nb)]
+    kv = [bank[f"b3_kv{blk}"].clone() if f"b3_kv{blk}" in bank else bank["b3_kv"][blk].clone()
+          for blk in range(nb)]
     outs = [None] * ntok
     snaps = [None] * ntok
     csnaps = {name: [None] * ntok for name in ("q", "k", "v")}
