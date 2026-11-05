@@ -19,6 +19,7 @@ from axnn.dsl import builder_ as B
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sgl_kernel_axera.models.qwen36_35b_a3b.mtp import prepare_mtp  # noqa: E402
+import board_io  # noqa: E402
 
 H, D, ROT, E, FF = 2048, 256, 64, 256, 512
 PAGES = int(os.environ.get("MTP_PAGES", "1024"))
@@ -121,6 +122,7 @@ def main():
         assert len(files) == 1, files
         dst = OUT / f"qwen35_mtp_{name}.axmodel"
         shutil.copy(files[0], dst)
+        print("fixed:", board_io.fix(dst), flush=True)
         print(f"{name}: {files[0]} -> {dst} ({os.path.getsize(dst)} bytes)", flush=True)
 
 
