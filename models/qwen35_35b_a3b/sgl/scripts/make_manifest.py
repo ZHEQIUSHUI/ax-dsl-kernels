@@ -1,30 +1,41 @@
-"""Build manifest.json for the qwen35_moe_sgl adapter from board iojson output."""
-import json, sys
+"""Build manifest.json for the qwen35_moe_sgl adapter from board iojson output.
+
+    python make_manifest.py <io.json> <out_dir>
+
+io.json is the board runtime's IO table of every delivered .axmodel (tools/iojson).
+"""
+import json
+import sys
 from pathlib import Path
 
-io = json.load(open(sys.argv[1]))
-out = Path(sys.argv[2])
-rel_path = sys.argv[3] if len(sys.argv) > 3 else "/data/junda/work/qsmall/g35b/pkg/Qwen3.5-35B-A3B/kernels/manifest.json"
-rel = json.load(open(rel_path))
+ROLES = {
+    "decode":          "sgl35_decode.axmodel",
+    "prefill.gdn":     "sgl35_gdn.axmodel",
+    "prefill.attn":    "sgl35_flash.axmodel",
+    "prefill.moe":     "sgl35_moe4096.axmodel",
+    "prefill.padding": "sgl35_padding.axmodel",
+    "lm_head":         "qwen35_lm_head_m4_n248320_k2048_npu4.axmodel",
+    "lm_head.draft":   "qwen35_lm_head_draft_n65536_k2048_npu4.axmodel",
+    "decode.verify":   "qwen35_verify_t4.axmodel",
+    "mtp.t1":          "qwen35_mtp_t1.axmodel",
+    "mtp.m8":          "qwen35_mtp_m8.axmodel",
+    "mtp.prompt":      "qwen35_mtp_prompt.axmodel",
+    "vit":             "qwen35_35b_a3b_vit3072_npu4.axmodel",
+}
 
-def entry(file, inout):
+
+def entry(io, file):
     v = io[file]
     e = {"file": file}
     for k in ("in", "out"):
         e[k] = [{"name": n, "bytes": b, "dtype": d, "shape": list(s)} for n, b, d, s in v[k]]
     return e
 
-kernels = {
-    "decode": entry("sgl35_decode.axmodel", 0),
-    "prefill.gdn": entry("sgl35_gdn.axmodel", 0),
-    "prefill.attn": entry("sgl35_flash.axmodel", 0),
-    "prefill.moe": entry("sgl35_moe4096.axmodel", 0),
-    "prefill.padding": entry("sgl35_padding.axmodel", 0),
-    "lm_head": rel["kernels"]["lm_head"],
-    "vit": rel["kernels"]["vit"],
-}
-man = {"format": 1, "model": "qwen35_moe_sgl", "context": 16384, "cores": 4,
-       "params": {}, "kernels": kernels}
+
+io = json.load(open(sys.argv[1]))
+out = Path(sys.argv[2])
+kernels = {r: entry(io, f) for r, f in ROLES.items()}
+man = {"format": 1, "model": "qwen35_moe_sgl", "context": 16384, "cores": 4, "params": {}, "kernels": kernels}
 (out / "manifest.json").write_text(json.dumps(man, indent=1))
 for r, k in kernels.items():
     print(r, k["file"], len(k["in"]), len(k["out"]))

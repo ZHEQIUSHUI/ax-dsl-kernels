@@ -3,9 +3,15 @@
 # upstream: ZHEQIUSHUI/sgl-kernel-axera fix/sglang_axera_opt 866053298cb072c5eb39222582b3ff3563a6dbc4
 # md5  bytes  role  file
 0f9e887962c8bbce9573aa4c87f8dab8  11235479  decode  sgl35_decode.axmodel
+bf6faa1f9837852fc6b609cd957e15df  1372258  decode.verify  qwen35_verify_t4.axmodel
+0a3cc7703fdd23203a6108532f59cfa8  2705274  lm_head  qwen35_lm_head_m4_n248320_k2048_npu4.axmodel
+815b6886ca8b474bd95d2b349b6a789c  357872  lm_head.draft  qwen35_lm_head_draft_n65536_k2048_npu4.axmodel
+fc12d6a9198f21293f1e5c20e3b2a1ee  552756  mtp.m8  qwen35_mtp_m8.axmodel
+5a9e430cf0d68f40dbed4c5c9eb24477  2966026  mtp.prompt  qwen35_mtp_prompt.axmodel
+15b308cfe7df36ed37e2bdc110480805  410548  mtp.t1  qwen35_mtp_t1.axmodel
 cd3889224e4ea00ff82d299c9eca1483  1002250  prefill.gdn  sgl35_gdn.axmodel
 0b81bd45268a2d1705d745bf77ff0d5b  442006  prefill.attn  sgl35_flash.axmodel
 a33bb920e7dd9e5a1fa5828ab53e6da3  594422  prefill.moe  sgl35_moe4096.axmodel
 c8036070bcf97f3e001f8826cc7b26cf  33090  prefill.padding  sgl35_padding.axmodel
-a034baf668975d56f1378626cb4d8ec2  1331441  lm_head  mul_mat_mx4_n248320_k2048_npu4.axmodel
 14fb6cf35bfdac306722b0576e554b50  92225540  vit  qwen35_35b_a3b_vit3072_npu4.axmodel
+fbaaa7b529685a1f254d037fc9b467c3  262144  lm_head.draft.vocab  draft_vocab.i32

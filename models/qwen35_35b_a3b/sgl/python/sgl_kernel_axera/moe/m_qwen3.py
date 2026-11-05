@@ -1996,7 +1996,10 @@ def _decode_routed_experts(
     else:
         zero = ax.dsl.zeros((1,), dtype=ax.int32)
         one = ax.dsl.full((1,), ax.int32, fill_value=1)
-        unit_scale2 = ax.dsl.full((1,), ax.fp32, fill_value=1)
+        # MX weights (E8M0 block scales) take no second-level scale; their
+        # per-expert scale2 is applied to the projection afterwards.
+        mx_gate = datatype.DType(w_scale_gate.dtype).typename in ("U8", "FP8_E8M0", "MXE8M0")
+        unit_scale2 = None if mx_gate else ax.dsl.full((1,), ax.fp32, fill_value=1)
         expert_offsets = ax.dsl.from_numpy(np.arange(expert_tile, dtype=np.int32))
         expert_step = ax.dsl.full((1,), ax.int32, fill_value=expert_tile)
         wave_stride = ax.dsl.full((1,), ax.int32, fill_value=wave_width)

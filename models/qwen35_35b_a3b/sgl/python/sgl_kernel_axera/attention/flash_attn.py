@@ -114,6 +114,7 @@ def paged_attn_update(
     state_scores,
     active_mask=None,
     tail_mask=None,
+    update_max=False,
 ):
     """Merge one history page or causal current block into online-softmax state.
 
@@ -151,6 +152,10 @@ def paged_attn_update(
         ax.dsl.add(score_rows, tail_mask, r=score_rows)
 
     updated_max = ax.dsl.max(state_scores[:, : 1 + kv_len], dim=-1, keepdim=True)
+    if active_mask is not None and update_max:
+        # The masked path is used for every page of the multi-row verification
+        # scan, not only for a final causal block: carry the running maximum.
+        ax.dsl.move(updated_max, r=max_state)
     ax.dsl.sub(state_scores, updated_max, r=state_scores)
     shifted_scores = state_scores[:, 1 : 1 + kv_len].reshape(1, query_rows, kv_len)
 
@@ -1234,7 +1239,9 @@ def project_token(
         ]
         if len(output_tiles) > 1 and output_tiles[-1].stop - output_tiles[-1].start < 512:
             output_tiles[-2:] = [slice(output_tiles[-2].start, output_channel_count)]
-        projected = ax.dsl.create_tensor((x.shape[0], output_channel_count), ax.fp32, name=f"{name}_accumulator")
+        projected = ax.dsl.create_tensor(
+            (x.shape[0] * x.shape[1], output_channel_count), ax.fp32, name=f"{name}_accumulator"
+        )
         split_ic = len(input_tiles) > 1
         if split_ic:
             zero = ax.dsl.zeros((1,), ax.fp32)

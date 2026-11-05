@@ -23,10 +23,15 @@ not in this repository.
 | prefill.attn (256 rows, M-RoPE) | `sgl35_flash.axmodel` | 441,842 | 25 s |
 | prefill.moe (fixed 4096 rows) | `sgl35_moe4096.axmodel` | 594,422 | 45 s |
 | prefill.padding (4096 rows) | `sgl35_padding.axmodel` | 33,090 | 5 s |
-| lm_head (release) | `mul_mat_mx4_n248320_k2048_npu4.axmodel` | 1,331,441 | - |
+| lm_head (4 rows, m=1/4) | `qwen35_lm_head_m4_n248320_k2048_npu4.axmodel` | 2,705,274 | - |
+| lm_head.draft (65,536 tokens) | `qwen35_lm_head_draft_n65536_k2048_npu4.axmodel` | 357,872 | - |
+| decode.verify (4 rows, per-row snapshots) | `qwen35_verify_t4.axmodel` | 2,287,723 | - |
+| mtp.t1 (one draft row) | `qwen35_mtp_t1.axmodel` | 410,548 | - |
+| mtp.m8 (eight rows, runtime `ntok`) | `qwen35_mtp_m8.axmodel` | 552,756 | - |
+| mtp.prompt (256 rows) | `qwen35_mtp_prompt.axmodel` | 2,966,026 | - |
 | vit (release, whole encoder) | `qwen35_35b_a3b_vit3072_npu4.axmodel` | 92,225,540 | - |
 
-`io.json` is the board `iojson` dump of all seven kernels (name, bytes, dtype,
+`io.json` is the board `iojson` dump of all twelve kernels (name, bytes, dtype,
 shape). `scripts/make_manifest.py` turns it into the adapter's `manifest.json`.
 
 ## Build
@@ -69,11 +74,49 @@ the simulator once the artifact exists.
 
 ```sh
 iojson <kernel-dir> > io.json
-python scripts/make_manifest.py io.json <kernel-dir> [release/kernels/manifest.json]
+python scripts/make_manifest.py io.json <kernel-dir>
 ```
 
-The last argument supplies the release `lm_head` and `vit` entries; it defaults
-to the 35B release package used on this board.
+`iojson` must include every delivered role, including `decode.verify`,
+`mtp.t1`, `mtp.m8`, `mtp.prompt`, `lm_head` and `lm_head.draft`.
+
+### Verification, MTP block and heads
+
+```sh
+# T=4 target verification from the 4-layer pack used by the CRUN check
+RUN_MODE=CRUN python scripts/build_verify.py out_sgl_pack_n4 build_verify
+
+# MTP block variants for blk.40 (t1, m8, prompt)
+RUN_MODE=CRUN python scripts/build_mtp.py build_mtp t1,m8,prompt
+
+# full 4-row verification head and the one-row 65,536-token draft head
+RUN_MODE=CRUN LM_MODE=full  python scripts/build_head.py build_head_full
+RUN_MODE=CRUN LM_MODE=draft python scripts/build_head.py build_head_draft
+```
+
+`scripts/board_io.py` rewrites MX payload declarations (FP4 / E8M0) to the
+UINT8 form accepted by the AX8860 board runtime; the payload bytes and kernel
+semantics do not change. The build scripts apply it to the output artifact.
+
+### MTP checks
+
+```sh
+# verify rows 2..4 against 2..4 sequential decodes, KV and every state snapshot
+RUN_MODE=CRUN python scripts/check_verify.py out_sgl_pack_n4 build_verify
+
+# t1, m8 ntok 2..8 (including a page-boundary start), prompt 256/254 rows
+OUT=build_mtp RUN_MODE=CRUN python scripts/check_mtp.py
+
+# full and draft heads against the adapter's MXFP4 quantization
+LM_MODE=full  OUT=build_head_full  python scripts/check_head.py
+LM_MODE=draft OUT=build_head_draft python scripts/check_head.py
+```
+
+The MTP reference quantizes the same GGUF `blk.40` tensors that the adapter
+loads. A BF16 top-8/top-9 router tie can flip one expert relative to the FP32
+reference; `check_mtp.py` reports those rows (`margin < 1e-4`) and, when the
+aggregate cosine is below 0.999, requires every untied row and every KV row to
+pass. The prompt aggregate output and all KV rows pass directly.
 
 ## Checks
 
@@ -113,3 +156,16 @@ Prefill MoE: `x` bf16 [4096,2048], 24 inputs, one [4096,2048] output;
 `token_count` i32 [1], in place.
 
 The full tables are in `io.json`.
+
+MTP block (`t1`/`m8`/`prompt`): `e` and `h` bf16 rows, `position_ids` i32
+[3,rows], `positions` i32 [rows], `indptr`/`indices`, `cache_location`
+[rows,2], `ntok` i32 [1], in-place `paged_kv` bf16
+[64,2,256,2,256], outputs `hnext`/`hraw` bf16 [1,rows,2048]. `t1` is one
+row; `m8` is compiled for eight rows and accepts 2..8 through `ntok`; `prompt`
+is 256 rows. The routed experts stay MXFP4; attention, `eh_proj` and the shared
+expert are NVFP4.
+
+Verification (`decode.verify`): `x`/`output` bf16 [1,4,2048], four rows'
+`position_ids`/`positions`/`cache_location`, in-place paged KV and GDN state,
+and the `ssnap`/`cqsnap`/`cksnap`/`cvsnap` four-row snapshot tensors. `ntok`
+selects the valid rows; padded rows reuse the last valid row.
