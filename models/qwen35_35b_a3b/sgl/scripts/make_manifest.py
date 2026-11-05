@@ -2,9 +2,14 @@
 
     python make_manifest.py <io.json> <out_dir>
 
+Set OMIT_ROLES to a comma-separated role list to leave kernels out of the
+manifest (the board package ships without mtp.m8: the SDK V0.5.1 runtime
+loads it but RunSync fails with 0x8006008a for ntok >= 2).
+
 io.json is the board runtime's IO table of every delivered .axmodel (tools/iojson).
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -34,7 +39,8 @@ def entry(io, file):
 
 io = json.load(open(sys.argv[1]))
 out = Path(sys.argv[2])
-kernels = {r: entry(io, f) for r, f in ROLES.items()}
+omit = {r for r in os.environ.get("OMIT_ROLES", "").split(",") if r}
+kernels = {r: entry(io, f) for r, f in ROLES.items() if r not in omit}
 man = {"format": 1, "model": "qwen35_moe_sgl", "context": 16384, "cores": 4, "params": {}, "kernels": kernels}
 (out / "manifest.json").write_text(json.dumps(man, indent=1))
 for r, k in kernels.items():

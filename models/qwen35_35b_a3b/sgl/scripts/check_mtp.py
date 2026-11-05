@@ -120,12 +120,14 @@ def run(name, T, ntok, w, start=0):
 def main():
     w = load_real()
     only = os.environ.get("ONLY", "")
-    for name, T in (("t1", 1), ("m8", 8), ("prompt", 256)):
+    for name, T in (("t1", 1), ("m4", 4), ("m8", 8), ("prompt", 256)):
         if only and name not in only.split(","):
             continue
         if not glob.glob(str(OUT / f"cache_{name}" / "**" / "*.compiled.axmodel"), recursive=True):
             continue
-        if name == "m8":
+        if name == "m4":
+            cases = [(n, 0) for n in range(2, 5)] + [(3, 252), (4, 252)]
+        elif name == "m8":
             cases = [(n, 0) for n in range(2, 9)] + [(3, 252), (8, 252)]
         elif name == "prompt":
             cases = [(256, 0), (254, 0), (256, 254)]

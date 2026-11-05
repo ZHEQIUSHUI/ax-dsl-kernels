@@ -1,8 +1,9 @@
-"""Compile the Qwen3.5-35B-A3B MTP block: t1 (T=1), m8 (T=8, runtime ntok)
-and prompt (T=256).  Weights are runtime IO of the real shapes; this build
-feeds zero tensors (the artifact is weight-layout independent).
+"""Compile the Qwen3.5-35B-A3B MTP block: t1 (T=1), m4 (T=4, runtime ntok),
+m8 (T=8, runtime ntok) and prompt (T=256).  Weights are runtime IO of the
+real shapes; this build feeds zero tensors (the artifact is weight-layout
+independent).
 
-    RUN_MODE=CRUN python build_mtp.py <out_dir> [t1,m8,prompt]
+    RUN_MODE=CRUN python build_mtp.py <out_dir> [t1,m4,m8,prompt]
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from sgl_kernel_axera.models.qwen36_35b_a3b.mtp import prepare_mtp  # noqa: E402
 
 H, D, ROT, E, FF, PAGES = 2048, 256, 64, 256, 512, 64
 OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "out_mtp35")
-ONLY = sys.argv[2].split(",") if len(sys.argv) > 2 else ["t1", "m8", "prompt"]
+ONLY = sys.argv[2].split(",") if len(sys.argv) > 2 else ["t1", "m4", "m8", "prompt"]
 
 
 class Compiled(Exception):
@@ -101,7 +102,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     w = zero_weights()
     ax.init(chip_num=1, core_num=4)
-    for name, T in (("t1", 1), ("m8", 8), ("prompt", 256)):
+    for name, T in (("t1", 1), ("m4", 4), ("m8", 8), ("prompt", 256)):
         if name not in ONLY:
             continue
         case = make_case(T)
