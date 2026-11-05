@@ -138,7 +138,9 @@ def decode_step(c, x):
         torch.tensor([[c], [c], [c]], dtype=torch.int32),
         torch.tensor([0, pages], dtype=torch.int32),
         torch.arange(64, dtype=torch.int32),
-        torch.tensor([c % 256 if pages else 0], dtype=torch.int32),
+        # a full history page has 256 valid cells (0 would mask all of them;
+        # the adapter's paging() also passes 256 for a full page)
+        torch.tensor([c % 256 or (256 if pages else 0)], dtype=torch.int32),
         torch.tensor([c // 256, c % 256], dtype=torch.int32),
     )
     out = torch.zeros(1, 2048, dtype=torch.bfloat16)
@@ -262,7 +264,7 @@ def main():
     ax.init(chip_num=1, core_num=4)
     allres = []
     clear()
-    ns = [int(x) for x in os.environ.get("NS", "2,3,4").split(",")]
+    ns = [int(x) for x in os.environ.get("NS", "2,3,4").split(",") if x]
     allres += [check(0, n, xs[:n]) for n in ns]
     if os.environ.get("NO_PAGE"):
         worst = min(r["valid"] for r in allres)
