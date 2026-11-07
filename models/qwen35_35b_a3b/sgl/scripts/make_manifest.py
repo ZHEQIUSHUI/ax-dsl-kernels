@@ -29,6 +29,14 @@ ROLES = {
     "mtp.m4":          "qwen35_mtp_m4.axmodel",
     "mtp.prompt":      "qwen35_mtp_prompt.axmodel",
     "vit":             "qwen35_35b_a3b_vit3072_npu4.axmodel",
+    # fp835 prefill buckets mirrored from main.
+    "prefill.gdn128":   "sgl35_gdn128.axmodel",
+    "prefill.attn128":  "sgl35_flash128.axmodel",
+    "prefill.gdn3840":  "sgl35_gdn3840.axmodel",
+    "prefill.gdn4096":  "sgl35_gdn4096.axmodel",
+    "prefill.attn3840": "sgl35_flash3840.axmodel",
+    "prefill.attn4096": "sgl35_flash4096.axmodel",
+    "prefill.moev":     "sgl35_moe4096v.axmodel",
 }
 
 

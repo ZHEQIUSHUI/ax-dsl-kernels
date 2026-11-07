@@ -48,13 +48,39 @@ _ATTENTION_OC_TILE = 64
 _PROJECTION_WEIGHT_OC_LOAD_TILE = 512
 _OUTPUT_PROJECTION_WEIGHT_IC_LOAD_TILE = 512
 _OUTPUT_PROJECTION_WEIGHT_OC_LOAD_TILE = 512
+# KV8: the paged cache is E4M3, K / V x KV_FP8_SCALE fused into the KV scatter.
+# K and V are both native MX matmul operands (a constant E8M0 w_scale of
+# 1 / KV_FP8_SCALE): neither is widened when a page is read.
+KV_FP8_SCALE = float(os.environ.get("KV8_SCALE", "8"))
+KV_FP8_E8M0 = 127 + int(round(np.log2(1.0 / KV_FP8_SCALE)))
+
+
+def kv_fp8_kscale(rows, head_dim):
+    """K is the transposed matmul weight: [rows, head_dim] -> [rows, head_dim / 32]."""
+    return ax.dsl.full((rows, head_dim // 32), ax.mxe8m0, fill_value=KV_FP8_E8M0)
+
+
+def kv_fp8_vscale(ic_rows, oc_cols):
+    """V is the untransposed matmul weight: [ic, oc] -> [oc, ic / 32].
+
+    ``oc_cols`` is the width of this V tile, not the full head dimension: the
+    history path gathers V in column tiles and each tile is its own matmul.
+    """
+    return ax.dsl.full((oc_cols, ic_rows // 32), ax.mxe8m0, fill_value=KV_FP8_E8M0)
 
 
 def store_paged_kv(values, cache, location, plane, head_start, banks=None):
     """Scatter this core's token/head rows directly into the retained KV pool."""
     # T=tokens, Hc=local_heads, D=head_dim; cache[P,2,L,H,D], location[2] int32.
-    # values[T,Hc,D] and cache use A=values.dtype (BF16 for Qwen3); S=P*2*L*H.
+    # values[T,Hc,D] is BF16; the cache is BF16 or E4M3; S=P*2*L*H.
     tokens, local_heads, head_dim = values.shape
+    if cache.dtype == ax.fp8_e4m3:
+        # One fused scale + round-to-e4m3 op written straight into the scatter.
+        values = ax.dsl.mul(
+            values,
+            ax.dsl.full((1,), ax.bf16, fill_value=KV_FP8_SCALE),
+            output_dtype=ax.fp8_e4m3,
+        )
     heads = cache.shape[3]
     page_size = cache.shape[2]
     # load: location[2] int32 DDR -> target[2] int32 OCM (page ID, token offset).
@@ -143,7 +169,18 @@ def paged_attn_update(
     score_start = 0
     for k_tile in k_tiles:
         score_stop = score_start + k_tile.shape[0]
-        ax.dsl.matmul(q, k_tile, transposed=True, r=score_rows[:, score_start:score_stop])
+        if k_tile.dtype == ax.fp8_e4m3:
+            # The cache's K rows are e4m3 x KV_FP8_SCALE: consume them natively
+            # as the MX weight, undone by the constant E8M0 scale.
+            ax.dsl.matmul(
+                q,
+                k_tile,
+                transposed=True,
+                w_scale=kv_fp8_kscale(k_tile.shape[0], head_dim),
+                r=score_rows[:, score_start:score_stop],
+            )
+        else:
+            ax.dsl.matmul(q, k_tile, transposed=True, r=score_rows[:, score_start:score_stop])
         score_start = score_stop
 
     if active_mask is not None:
@@ -171,11 +208,21 @@ def paged_attn_update(
     value_start = 0
     for v_tile in v_tiles:
         value_stop = value_start + v_tile.shape[1]
-        ax.dsl.matmul(
-            probabilities.reshape(query_rows, kv_len),
-            v_tile,
-            r=weighted_values[:, :, value_start:value_stop].reshape(query_rows, v_tile.shape[1]),
-        )
+        if v_tile.dtype == ax.fp8_e4m3:
+            # Same native MX read as K, with the scale shaped for this tile's
+            # output-channel width (V tiles can be narrower than head_dim).
+            ax.dsl.matmul(
+                probabilities.reshape(query_rows, kv_len),
+                v_tile,
+                w_scale=kv_fp8_vscale(v_tile.shape[0], v_tile.shape[1]),
+                r=weighted_values[:, :, value_start:value_stop].reshape(query_rows, v_tile.shape[1]),
+            )
+        else:
+            ax.dsl.matmul(
+                probabilities.reshape(query_rows, kv_len),
+                v_tile,
+                r=weighted_values[:, :, value_start:value_stop].reshape(query_rows, v_tile.shape[1]),
+            )
         value_start = value_stop
 
     scaled_previous_output = ax.dsl.mul(
@@ -544,21 +591,33 @@ def paged_flash_attention(
         kv_page_heads = []
         for local_kv_head in range(kv_head_count):
             global_kv_head = kv_head_start + local_kv_head
-            kv_page_heads.append(
-                gather_rows(
-                    paged_kv_cache[:, :, :, global_kv_head : global_kv_head + 1, :],
-                    physical_page,
-                    dim=0,
-                    banks=banks,
-                ).reshape(2, _KV_PAGE_SIZE, 1, head_dim)
-            )
+            page = gather_rows(
+                paged_kv_cache[:, :, :, global_kv_head : global_kv_head + 1, :],
+                physical_page,
+                dim=0,
+                banks=banks,
+            ).reshape(2, _KV_PAGE_SIZE, 1, head_dim)
+            if page.dtype == ax.fp8_e4m3:
+                # Keep K and V in E4M3; paged_attn_update's matmuls consume the
+                # constant MX inverse scale, so no widening pass is needed.
+                kv_page_heads.append(
+                    (
+                        page[0:1].reshape(_KV_PAGE_SIZE, head_dim),
+                        page[1:2].reshape(_KV_PAGE_SIZE, head_dim),
+                    )
+                )
+            else:
+                kv_page_heads.append(page)
 
         for local_q_head in range(q_head_count):
             local_kv_head = local_q_head // kv_repeat
             q_head = q[:, local_q_head : local_q_head + 1, :].reshape(query_len, head_dim)
             kv_page = kv_page_heads[local_kv_head]
-            k_page = kv_page[0:1, :, :, :].reshape(_KV_PAGE_SIZE, head_dim)
-            v_page = kv_page[1:2, :, :, :].reshape(_KV_PAGE_SIZE, head_dim)
+            if isinstance(kv_page, tuple):
+                k_page, v_page = kv_page
+            else:
+                k_page = kv_page[0:1, :, :, :].reshape(_KV_PAGE_SIZE, head_dim)
+                v_page = kv_page[1:2, :, :, :].reshape(_KV_PAGE_SIZE, head_dim)
             max_state, normalizer_state, accumulator_state = head_states[local_q_head * 3 : local_q_head * 3 + 3]
             paged_attn_update(
                 q_head,
@@ -745,7 +804,7 @@ def prefill_attention_tile(
     assert paged_kv_cache.shape[1] == 2
     assert paged_kv_cache.shape[2] == _KV_PAGE_SIZE
     assert paged_kv_cache.shape[3] == kv_head_count
-    assert paged_kv_cache.dtype == ax.bf16
+    assert paged_kv_cache.dtype in (ax.bf16, ax.fp8_e4m3)
     assert w_k.shape == w_v.shape
     assert q_head_count % kv_head_count == 0
     assert q_head_count % core_count == 0
@@ -1411,6 +1470,15 @@ def _gather_history_page_tiles(
     page_row_stride = ax.dsl.from_numpy(np.array([2 * page_size * kv_heads], dtype=np.int32))
     page_row_base = physical_page * page_row_stride
     flat_cache = paged_kv_cache.reshape(-1, head_dim)
+    if paged_kv_cache.dtype == ax.fp8_e4m3:
+        # One gather for the whole K page and one for the whole V page. The
+        # old path gathered V in 32-column tiles, which is eight times as many
+        # small SDMA gathers per page on a strided [page, 2, token, head, dim]
+        # layout. Both pages stay E4M3: the MX matmuls consume them natively,
+        # so there is no per-element widening.
+        k_page = gather_rows(flat_cache, page_row_base + k_row_offsets, dim=0, banks=banks)
+        v_page = gather_rows(flat_cache, page_row_base + v_row_offsets, dim=0, banks=banks)
+        return [k_page], [v_page]
     k_partitions = [
         gather_rows(
             flat_cache,
