@@ -27,6 +27,7 @@ for cls in [c for c in vars(B).values() if isinstance(c, type) and hasattr(c, "s
 HF, OUT = Path(sys.argv[1]), Path(sys.argv[2])
 PAGES = int(sys.argv[3]) if len(sys.argv) > 3 else 64
 OUT.mkdir(parents=True, exist_ok=True)
+KV_DTYPE = torch.float8_e4m3fn if os.getenv("KV8", "0") not in ("", "0") else torch.bfloat16
 cfg = json.load(open(HF / "config.json"))
 cfg = cfg.get("text_config", cfg)
 H, NL = cfg["hidden_size"], cfg["num_hidden_layers"]
@@ -140,7 +141,7 @@ for i, w, moe in got:
         layers.append((None, w, moe))
     else:
         w.update(cos=None, sin=None, cos_sin_cache=cos_sin, partial_rotary_factor=rope["partial_rotary_factor"])
-        layers.append((torch.zeros(PAGES, 2, 256, KVH, HD, dtype=torch.bfloat16), w, moe))
+        layers.append((torch.zeros(PAGES, 2, 256, KVH, HD, dtype=KV_DTYPE), w, moe))
 lin = [a for kv, a, _ in layers if kv is None]
 pools = (torch.zeros(len(lin), 1, VH, KD, VD), torch.zeros(len(lin), 1, 3, KH * KD, dtype=torch.bfloat16),
          torch.zeros(len(lin), 1, 3, KH * KD, dtype=torch.bfloat16), torch.zeros(len(lin), 1, 3, VH * VD, dtype=torch.bfloat16))

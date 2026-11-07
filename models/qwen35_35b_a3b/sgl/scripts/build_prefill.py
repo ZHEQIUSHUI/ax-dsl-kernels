@@ -28,6 +28,7 @@ CTX, ROWS = int(os.getenv("CTX", "16384")), int(os.getenv("ROWS", "4096"))
 GDN_ROWS = int(os.getenv("GDN_ROWS", "256"))
 GDN_VALID = int(os.getenv("GDN_VALID", str(GDN_ROWS)))
 GDN_CHUNK_SIZE = int(os.getenv("GDN_CHUNK_SIZE", "32"))
+KV_DTYPE = torch.float8_e4m3fn if os.getenv("KV8", "0") not in ("", "0") else torch.bfloat16
 
 
 class Compiled(Exception):
@@ -71,7 +72,7 @@ def flash():
              cos_sin_cache=torch.cat((ang.cos(), ang.sin()), dim=-1), partial_rotary_factor=0.25)
     x = (torch.randn(1, ROWS, H) * 0.03).bfloat16()
     out = torch.empty_like(x)
-    cache = torch.zeros(CTX // 256, 2, 256, KVH, HD, dtype=torch.bfloat16)
+    cache = torch.zeros(CTX // 256, 2, 256, KVH, HD, dtype=KV_DTYPE)
     positions = torch.arange(ROWS, dtype=torch.int32)[None, :].repeat(3, 1)
     indptr = torch.tensor([0, 0], dtype=torch.int32)
     indices = torch.arange(CTX // 256, dtype=torch.int32)

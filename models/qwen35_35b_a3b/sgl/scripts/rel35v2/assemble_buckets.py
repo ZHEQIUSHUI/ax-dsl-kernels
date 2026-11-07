@@ -9,10 +9,17 @@ import json
 import os
 import shutil
 
-KV_PAGE_BYTES = 2 * 256 * 2 * 256 * 2  # K/V x 256 cells x 2 heads x 256 dims, bf16
+KV_ELEMENTS = 2 * 256 * 2 * 256  # K/V x 256 cells x 2 heads x 256 dims
+# AX_ENGINE dtype 9 = BF16 (2 bytes), 11 = FLOAT8_E4M3 (1 byte)
+KV_DTYPE_BYTES = { 9: 2, 11: 1 }
 
 
-def bucket_io(base_in, pages):
+def kv_page_bytes(dec):
+    kv = next(x for x in dec["in"] if x["name"].startswith("b3_kv"))
+    return KV_ELEMENTS * KV_DTYPE_BYTES[kv["dtype"]]
+
+
+def bucket_io(base_in, pages, page_bytes):
     out = []
     for x in base_in:
         x = dict(x)
@@ -24,7 +31,7 @@ def bucket_io(base_in, pages):
             x["bytes"] = pages * 256 * 64 * 4
         elif x["name"].startswith("b3_kv"):
             x["shape"] = [pages, 2, 256, 2, 256]
-            x["bytes"] = pages * KV_PAGE_BYTES
+            x["bytes"] = pages * page_bytes
         out.append(x)
     return out
 
@@ -39,6 +46,7 @@ def main():
 
     man = json.load(open(a.base_manifest))
     dec = man["kernels"]["decode"]
+    page_bytes = kv_page_bytes(dec)
     os.makedirs(a.out_dir, exist_ok=True)
 
     for spec in a.bucket:
@@ -46,7 +54,7 @@ def main():
         pages = int(pages)
         k = json.loads(json.dumps(dec))
         k["file"] = name
-        k["in"] = bucket_io(dec["in"], pages)
+        k["in"] = bucket_io(dec["in"], pages, page_bytes)
         man["kernels"][role] = k
 
     json.dump(man, open(os.path.join(a.out_dir, "manifest.json"), "w"), indent=1)
