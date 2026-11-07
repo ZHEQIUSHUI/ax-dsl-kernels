@@ -1463,6 +1463,15 @@ def _gather_history_page_tiles(
     page_row_stride = ax.dsl.from_numpy(np.array([2 * page_size * kv_heads], dtype=np.int32))
     page_row_base = physical_page * page_row_stride
     flat_cache = paged_kv_cache.reshape(-1, head_dim)
+    if paged_kv_cache.dtype == ax.fp8_e4m3:
+        # One gather for the whole K page and one for the whole V page. The
+        # old path gathered V in 32-column tiles, which is eight times as many
+        # small SDMA gathers per page on a strided [page, 2, token, head, dim]
+        # layout. Both pages stay E4M3: the MX matmuls consume them natively,
+        # so there is no per-element widening.
+        k_page = gather_rows(flat_cache, page_row_base + k_row_offsets, dim=0, banks=banks)
+        v_page = gather_rows(flat_cache, page_row_base + v_row_offsets, dim=0, banks=banks)
+        return [k_page], [v_page]
     k_partitions = [
         gather_rows(
             flat_cache,
@@ -1472,22 +1481,8 @@ def _gather_history_page_tiles(
         )
         for tile_start in range(0, page_size, _ATTENTION_OC_TILE)
     ]
-    if paged_kv_cache.dtype == ax.fp8_e4m3:
-        # Gather each V column tile from a contiguous source slice: the MX
-        # matmul needs a compact [page, tile] weight, not a strided view of a
-        # full-width page.
-        v_partitions = [
-            gather_rows(
-                flat_cache[:, start : start + value_tile],
-                page_row_base + v_row_offsets,
-                dim=0,
-                banks=banks,
-            )
-            for start in range(0, head_dim, value_tile)
-        ]
-    else:
-        v_page = gather_rows(flat_cache, page_row_base + v_row_offsets, dim=0, banks=banks)
-        v_partitions = [v_page[:, start : start + value_tile] for start in range(0, head_dim, value_tile)]
+    v_page = gather_rows(flat_cache, page_row_base + v_row_offsets, dim=0, banks=banks)
+    v_partitions = [v_page[:, start : start + value_tile] for start in range(0, head_dim, value_tile)]
     return k_partitions, v_partitions
 
 
