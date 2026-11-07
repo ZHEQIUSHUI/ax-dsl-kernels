@@ -1131,6 +1131,8 @@ def gdn_stable_chunk(
     lower_mask=None,
     negative_strict_lower_mask=None,
     prepared_solver=None,
+    return_u=False,
+    state_bf16=True,
 ):
     """Advance independent head states through one causal chunk.
 
@@ -1177,7 +1179,7 @@ def gdn_stable_chunk(
     transformed_v = transformed[..., :value_dim]
     transformed_k = transformed[..., value_dim:]
 
-    state_compute = ax.dsl.cast(state, dtype=ax.bf16)
+    state_compute = ax.dsl.cast(state, dtype=ax.bf16) if state_bf16 else state
     # One BF16 NNCore read computes both independent FP32 state products.
     queries = ax.dsl.concat(transformed_k, q_scaled, dim=-2)
     state_products = ax.dsl.matmul(queries, state_compute, output_dtype=ax.fp32)
@@ -1209,6 +1211,8 @@ def gdn_stable_chunk(
         r=state_decay,
         output_add_assign=True,
     )
+    if return_u:
+        return output_tile, state_decay, v_new
     return output_tile, state_decay
 
 

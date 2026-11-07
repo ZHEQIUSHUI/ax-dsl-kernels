@@ -235,14 +235,21 @@ def check(c0, ntok, xs):
     base = snapshot()
     base_kv = kv_snapshot()
     outs, states, kvs = [], [], []
+    t_dec = []
     for r in range(ntok):
+        t0 = time.perf_counter()
         outs.append(decode_step(c0 + r, xs[r]))
+        t_dec.append(time.perf_counter() - t0)
         states.append(snapshot())
         kvs.append(kv_snapshot())
     # restore the start and run verify
     restore(base)
     kv_restore(base_kv)
+    t_ver = time.perf_counter()
     out, deltas, snaps, loc = verify_step(c0, xs, ntok)
+    t_ver = time.perf_counter() - t_ver
+    print(f"timing c0={c0} ntok={ntok} decode " + " ".join(f"{v * 1e3:.3f}" for v in t_dec) +
+          f" ms/token verify {t_ver * 1e3:.3f} ms", flush=True)
     # the entry state is written back unchanged when nprev == 0
     entry = snapshot()
     res = {"entry": 1.0 if torch.equal(entry["b0_attn_state_in"], base["b0_attn_state_in"]) else 0.0}

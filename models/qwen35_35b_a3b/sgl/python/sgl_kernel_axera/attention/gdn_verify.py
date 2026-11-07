@@ -8,21 +8,35 @@ verification no longer writes hundreds of MB of full state snapshots.
 """
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 import axnn.dsl as ax
 from sgl_kernel_axera.models.bank_access import gather_rows, load_tile, scatter_rows, store_tile
 from sgl_kernel_axera.attention.gdn import (
+    GDN_MXFP4_DECODE_IC_TILE_WIDTH,
+    GDN_MXFP4_IC_TILE_WIDTH,
+    GDN_MXFP4_OC_TILE_WIDTH,
+    GDN_MXFP8_DECODE_IC_TILE_WIDTH,
+    GDN_MXFP8_IC_TILE_WIDTH,
     GDN_NVFP4_BASELINE_PROJECTION_TILE_WIDTH,
+    GDN_NVFP4_BASELINE_WIDE_PROJECTION_IC_TILE_WIDTH,
+    gdn_stable_chunk,
     gdn_gate,
     load_pre_attention_residual,
     load_shared_gate_parameters,
     l2norm_lastdim,
     prepare_projection_folded_rmsnorm,
     project_normed_input,
+    project_normed_pair,
     slice_fc_scale,
     store_row_parallel_o_proj_residual_nmc,
 )
+
+_VERIFY_GDN_PAIR = bool(int(os.environ.get("VERIFY_GDN_PAIR", "0")))
+_VERIFY_GDN_CHUNK = bool(int(os.environ.get("VERIFY_GDN_CHUNK", "0")))
+_VERIFY_GDN_OCM = bool(int(os.environ.get("VERIFY_GDN_OCM", "0")))
 
 
 def _row_indices(t, layer_index, layers, per_layer, count):
@@ -269,18 +283,47 @@ def gdn_verify_impl(
     x_scaled, x_rstd = prepare_projection_folded_rmsnorm(pre_attn, input_norm_w, input_norm_eps, banks=banks)
 
     tile = GDN_NVFP4_BASELINE_PROJECTION_TILE_WIDTH
-    q_projected = project_normed_input(
-        x_scaled, x_rstd, w_q[slice_key, :], slice_fc_scale(w_q_scale, slice_key), w_q_scale2, tile, banks=banks
+    pre_scales = (
+        w_q_scale, w_q_scale2, w_k_scale, w_k_scale2, w_v_scale, w_v_scale2,
+        w_z_scale, w_z_scale2, w_a_scale, w_a_scale2, w_b_scale, w_b_scale2,
     )
-    k_projected = project_normed_input(
-        x_scaled, x_rstd, w_k[slice_key, :], slice_fc_scale(w_k_scale, slice_key), w_k_scale2, tile, banks=banks
-    )
-    v_projected = project_normed_input(
-        x_scaled, x_rstd, w_v[slice_value, :], slice_fc_scale(w_v_scale, slice_value), w_v_scale2, tile, banks=banks
-    )
-    z = project_normed_input(
-        x_scaled, x_rstd, w_z[slice_value, :], slice_fc_scale(w_z_scale, slice_value), w_z_scale2, tile, banks=banks
-    ).reshape(batch, seq_len, value_heads_per_core, value_dim)
+    if _VERIFY_GDN_PAIR and not all(scale is None for scale in pre_scales):
+        q_projected, k_projected = project_normed_pair(
+            x_scaled, x_rstd,
+            w_q[slice_key, :], slice_fc_scale(w_q_scale, slice_key), w_q_scale2,
+            w_k[slice_key, :], slice_fc_scale(w_k_scale, slice_key), w_k_scale2,
+            ic_tile_width=GDN_MXFP4_IC_TILE_WIDTH,
+            mxfp4_oc_tile_width=GDN_MXFP4_OC_TILE_WIDTH,
+            mxfp8_ic_tile_width=GDN_MXFP8_IC_TILE_WIDTH,
+            nvfp4_ic_tile_width=GDN_NVFP4_BASELINE_WIDE_PROJECTION_IC_TILE_WIDTH,
+            nvfp4_oc_tile_width=GDN_NVFP4_BASELINE_PROJECTION_TILE_WIDTH,
+            banks=banks,
+        )
+        v_projected, z = project_normed_pair(
+            x_scaled, x_rstd,
+            w_v[slice_value, :], slice_fc_scale(w_v_scale, slice_value), w_v_scale2,
+            w_z[slice_value, :], slice_fc_scale(w_z_scale, slice_value), w_z_scale2,
+            ic_tile_width=GDN_MXFP4_IC_TILE_WIDTH,
+            mxfp4_oc_tile_width=GDN_MXFP4_OC_TILE_WIDTH,
+            mxfp8_ic_tile_width=GDN_MXFP8_IC_TILE_WIDTH,
+            nvfp4_ic_tile_width=GDN_NVFP4_BASELINE_WIDE_PROJECTION_IC_TILE_WIDTH,
+            nvfp4_oc_tile_width=GDN_NVFP4_BASELINE_PROJECTION_TILE_WIDTH,
+            banks=banks,
+        )
+        z = z.reshape(batch, seq_len, value_heads_per_core, value_dim)
+    else:
+        q_projected = project_normed_input(
+            x_scaled, x_rstd, w_q[slice_key, :], slice_fc_scale(w_q_scale, slice_key), w_q_scale2, tile, banks=banks
+        )
+        k_projected = project_normed_input(
+            x_scaled, x_rstd, w_k[slice_key, :], slice_fc_scale(w_k_scale, slice_key), w_k_scale2, tile, banks=banks
+        )
+        v_projected = project_normed_input(
+            x_scaled, x_rstd, w_v[slice_value, :], slice_fc_scale(w_v_scale, slice_value), w_v_scale2, tile, banks=banks
+        )
+        z = project_normed_input(
+            x_scaled, x_rstd, w_z[slice_value, :], slice_fc_scale(w_z_scale, slice_value), w_z_scale2, tile, banks=banks
+        ).reshape(batch, seq_len, value_heads_per_core, value_dim)
     a = project_normed_input(
         x_scaled, x_rstd, w_a[slice_value_head, :], slice_fc_scale(w_a_scale, slice_value_head), w_a_scale2,
         tile, banks=banks,
@@ -351,6 +394,15 @@ def gdn_verify_impl(
         state = _apply_prev_updates(
             state, pu, pk, pg, nprev, layer_index, layers, value_head_start, banks=banks
         )
+    state_ocm = None
+    if _VERIFY_GDN_OCM:
+        # Keep the [H,K,V] FP32 recurrence resident: the four rows read and
+        # write one OCM tile instead of four DDR round trips. The arithmetic
+        # is unchanged (same ops, same rounding) -- only the placement moves.
+        state_ocm = ax.dsl.create_tensor(state.shape, ax.fp32, ax.MemoryType.OCM,
+                                         name="gdn_verify_state_ocm")
+        ax.dsl.move(state, r=state_ocm)
+        state = state_ocm
     if write_state:
         # One full-state write (not one per row): the pool advances to this
         # round's entry cell, already carrying the previous accepted prefix.
@@ -377,28 +429,76 @@ def gdn_verify_impl(
         ubufs.append(u_t)
         kbufs.append(k_t)
         gbufs.append(g_t)
-    for t in range(seq_len):
-        state_before = state
-        out_t, state_next, error = _recurrent_step_delta(
-            q[:, t : t + 1, :].reshape(value_heads_per_core, 1, key_dim),
-            k[:, t : t + 1, :].reshape(value_heads_per_core, 1, key_dim),
-            v_heads[:, t : t + 1, :].reshape(value_heads_per_core, 1, value_dim),
-            g_heads[:, t : t + 1, :],
-            beta_heads[:, t : t + 1, :],
-            state_before,
-            x.dtype,
+    if _VERIFY_GDN_CHUNK:
+        # Mask invalid rows so the chunk's entry state and exported deltas are
+        # exactly those of the valid prefix. A zero gate/beta row leaves the
+        # state untouched, just like the sequential `keep` blend.
+        valid = ax.dsl.concat(
+            *[ax.dsl.cast(_valid_scalar(ntok, t), dtype=ax.fp32).reshape(1, 1, 1) for t in range(seq_len)],
+            dim=1,
         )
-        keep = ax.dsl.cast(_valid_scalar(ntok, t), dtype=ax.fp32).reshape(1, 1, 1)
-        state = ax.dsl.add(
-            state_before,
-            ax.dsl.mul(ax.dsl.sub(state_next, state_before, output_dtype=ax.fp32), keep, output_dtype=ax.fp32),
-            output_dtype=ax.fp32,
+        g_chunk = ax.dsl.mul(g_heads, valid, output_dtype=ax.fp32)
+        beta_chunk = ax.dsl.mul(beta_heads, valid, output_dtype=ax.fp32)
+        prefix_g = ax.dsl.cumsum(g_chunk, dim=1, output_dtype=ax.fp32)
+        exp_prefix_g = ax.dsl.exp(prefix_g, output_dtype=ax.fp32)
+        lower = ax.dsl.from_numpy(
+            np.tril(np.ones((seq_len, seq_len), dtype=np.float32)),
+            prefix=f"gdn_verify_chunk_lower_{seq_len}",
         )
-        ax.dsl.move(out_t.reshape(1, 1, value_heads_per_core, value_dim), r=core_out[:, t : t + 1])
-        ax.dsl.move(error.reshape(value_heads_per_core, value_dim), r=ubufs[t])
-        ax.dsl.move(k[:, t : t + 1, :].reshape(value_heads_per_core, key_dim), r=kbufs[t])
-        ax.dsl.move(ax.dsl.transpose(g_heads[:, t : t + 1, :], perm=(0, 2, 1)).reshape(value_heads_per_core),
-                    r=gbufs[t])
+        negative = ax.dsl.from_numpy(
+            -np.tril(np.ones((seq_len, seq_len), dtype=np.float32), k=-1),
+            prefix=f"gdn_verify_chunk_negative_{seq_len}",
+        )
+        # The expanded Q/K are broadcast views over key heads. Materialize them
+        # so the chunk matmuls see a normal [H,T,K] layout.
+        q_chunk = ax.dsl.add(q, ax.dsl.zeros(q.shape, q.dtype), output_dtype=q.dtype)
+        k_chunk = ax.dsl.add(k, ax.dsl.zeros(k.shape, k.dtype), output_dtype=k.dtype)
+        out_chunk, state, u_chunk = gdn_stable_chunk(
+            q_chunk,
+            k_chunk,
+            v_heads,
+            beta_chunk,
+            state,
+            prefix_g,
+            exp_prefix_g,
+            f"gdn_verify_chunk_{seq_len}",
+            lower_mask=lower,
+            negative_strict_lower_mask=negative,
+            return_u=True,
+            state_bf16=True,
+        )
+        ax.dsl.move(out_chunk.reshape(1, seq_len, value_heads_per_core, value_dim), r=core_out)
+        for t in range(seq_len):
+            ax.dsl.move(u_chunk[:, t : t + 1, :].reshape(value_heads_per_core, value_dim), r=ubufs[t])
+            ax.dsl.move(k[:, t : t + 1, :].reshape(value_heads_per_core, key_dim), r=kbufs[t])
+            ax.dsl.move(ax.dsl.transpose(g_chunk[:, t : t + 1, :], perm=(0, 2, 1)).reshape(value_heads_per_core),
+                        r=gbufs[t])
+    else:
+        for t in range(seq_len):
+            state_before = state
+            out_t, state_next, error = _recurrent_step_delta(
+                q[:, t : t + 1, :].reshape(value_heads_per_core, 1, key_dim),
+                k[:, t : t + 1, :].reshape(value_heads_per_core, 1, key_dim),
+                v_heads[:, t : t + 1, :].reshape(value_heads_per_core, 1, value_dim),
+                g_heads[:, t : t + 1, :],
+                beta_heads[:, t : t + 1, :],
+                state_before,
+                x.dtype,
+            )
+            keep = ax.dsl.cast(_valid_scalar(ntok, t), dtype=ax.fp32).reshape(1, 1, 1)
+            state = ax.dsl.add(
+                state_before,
+                ax.dsl.mul(ax.dsl.sub(state_next, state_before, output_dtype=ax.fp32), keep, output_dtype=ax.fp32),
+                output_dtype=ax.fp32,
+            )
+            if state_ocm is not None:
+                ax.dsl.move(state, r=state_ocm)
+                state = state_ocm
+            ax.dsl.move(out_t.reshape(1, 1, value_heads_per_core, value_dim), r=core_out[:, t : t + 1])
+            ax.dsl.move(error.reshape(value_heads_per_core, value_dim), r=ubufs[t])
+            ax.dsl.move(k[:, t : t + 1, :].reshape(value_heads_per_core, key_dim), r=kbufs[t])
+            ax.dsl.move(ax.dsl.transpose(g_heads[:, t : t + 1, :], perm=(0, 2, 1)).reshape(value_heads_per_core),
+                        r=gbufs[t])
 
     for t in range(seq_len):
         for buf, value in ((du, ubufs[t]), (dk, kbufs[t]), (dg, gbufs[t].reshape(value_heads_per_core, 1))):
