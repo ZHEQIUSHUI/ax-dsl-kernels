@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import axnn.dsl as ax
 from axnn.dsl import builder_ as B
-from sgl_kernel_axera.models.qwen36_35b_a3b.verify import prepare_verify
+from sgl_kernel_axera.models.qwen36_35b_a3b.verify import prepare_verify, prepare_verify_fast
 
 PACK, OUT = Path(sys.argv[1]), Path(sys.argv[2])
 OUT.mkdir(parents=True, exist_ok=True)
@@ -75,7 +75,8 @@ def layer_weights(il):
 
 layers = [layer_weights(i) for i in range(4 * NB)]
 ax.init(chip_num=1, core_num=4)
-kernel, weights = prepare_verify(layers, mrope_section=(11, 11, 10), cache_path=OUT / "cache")
+prepare = prepare_verify_fast if os.environ.get("VERIFY_FAST") else prepare_verify
+kernel, weights = prepare(layers, mrope_section=(11, 11, 10), cache_path=OUT / "cache")
 del layers, bank
 gc.collect()
 
@@ -101,8 +102,12 @@ ck = torch.zeros_like(cq)
 cv = torch.zeros(T, NB * 3, 3, 4096, dtype=torch.bfloat16)
 ntok = torch.tensor([T], dtype=torch.int32)
 try:
-    kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out,
-                 du, dk, dg, pu, pk, pg, nprev, cq, ck, cv, ntok, **weights)
+    if os.environ.get("VERIFY_FAST"):
+        kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out,
+                     du, dk, dg, cq, ck, cv, ntok, **weights)
+    else:
+        kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out,
+                     du, dk, dg, pu, pk, pg, nprev, cq, ck, cv, ntok, **weights)
 except Compiled:
     pass
 if os.environ.get("PRINT_DESC"):

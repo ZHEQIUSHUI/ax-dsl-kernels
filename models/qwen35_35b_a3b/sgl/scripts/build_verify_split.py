@@ -13,7 +13,7 @@ import torch
 from safetensors import safe_open
 import axnn.dsl as ax
 from axnn.dsl import builder_ as B
-from sgl_kernel_axera.models.qwen36_35b_a3b.verify import prepare_verify as prepare
+from sgl_kernel_axera.models.qwen36_35b_a3b.verify import prepare_verify, prepare_verify_fast
 from sgl_kernel_axera.attention.gdn import runtime_weights
 from sgl_kernel_axera.quantization import quantize_nvfp4
 
@@ -156,19 +156,20 @@ for i in range(len(layers)):
     if layers[i][0] is not None:
         layers[i] = (kvp[j], layers[i][1], layers[i][2]); j += 1
 out_dir.mkdir(parents=True, exist_ok=True)
+prepare = prepare_verify_fast if os.environ.get("VERIFY_FAST") else prepare_verify
 kernel, weights = prepare(layers, mrope_section=tuple(rope["mrope_section"]), cache_path=out_dir / "cache")
 print("prepared", time.time() - t0, flush=True)
 del layers, got, kvp
 gc.collect()
 
-T = 4
+T = int(os.environ.get("VERIFY_T", "4"))
 S = len(lin)
 x = torch.zeros(1, T, H, dtype=torch.bfloat16)
-positions = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+positions = torch.arange(1, T + 1, dtype=torch.int32)
 position_ids = torch.stack([positions] * 3)
 indptr = torch.tensor([0, 1], dtype=torch.int32)
 indices = torch.arange(PAGES, dtype=torch.int32)
-loc = torch.tensor([[0, 1], [0, 2], [0, 3], [0, 4]], dtype=torch.int32)
+loc = torch.tensor([[0, r + 1] for r in range(T)], dtype=torch.int32)
 out = torch.zeros(1, T, H, dtype=torch.bfloat16)
 du = torch.zeros(T, S, 32, 128, dtype=torch.float32)
 dk = torch.zeros(T, S, 32, 128, dtype=torch.bfloat16)
@@ -182,11 +183,21 @@ ck = torch.zeros_like(cq)
 cv = torch.zeros(T, S, 3, VH * VD, dtype=torch.bfloat16)
 ntok = torch.tensor([T], dtype=torch.int32)
 try:
-    kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out,
-                 du, dk, dg, pu, pk, pg, nprev, cq, ck, cv, ntok, **weights)
+    route_debug = None
+    if os.environ.get("VERIFY_ROUTE"):
+        route_debug = torch.zeros((NL * T, TOPK), dtype=torch.int32)
+        weights["route_debug"] = route_debug
+    if os.environ.get("VERIFY_FAST"):
+        kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out,
+                     du, dk, dg, cq, ck, cv, ntok, **weights)
+    else:
+        kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out,
+                     du, dk, dg, pu, pk, pg, nprev, cq, ck, cv, ntok, **weights)
 except Compiled:
     pass
 files = glob.glob(str(out_dir / "cache" / "**" / "*.compiled.axmodel"), recursive=True)
 assert len(files) == 1, files
 shutil.copy(files[0], out_dir / "qwen35_verify_t4.axmodel")
 print("compiled", files[0], os.path.getsize(files[0]))
+if route_debug is not None:
+    print("route shape", tuple(route_debug.shape), "nonzero", int((route_debug != 0).sum()))

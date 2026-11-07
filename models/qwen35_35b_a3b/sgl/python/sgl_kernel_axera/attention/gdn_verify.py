@@ -238,6 +238,8 @@ def gdn_verify_impl(
     input_norm_eps=1e-6,
     o_norm_eps=1e-6,
     banks=None,
+    apply_prev=True,
+    write_state=True,
 ):
     """GDN sublayer for T rows with rank-1 recurrent-state deltas.
 
@@ -345,19 +347,21 @@ def gdn_verify_impl(
     state = load_tile(state_in[:, slice_value_head, :, :], banks=banks).reshape(
         value_heads_per_core, key_dim, value_dim
     )
-    state = _apply_prev_updates(
-        state, pu, pk, pg, nprev, layer_index, layers, value_head_start, banks=banks
-    )
-    # One full-state write (not one per row): the pool advances to this
-    # round's entry cell, already carrying the previous accepted prefix.
-    entry = ax.dsl.create_tensor((value_heads_per_core, key_dim, value_dim), ax.fp32,
-                                 name="gdn_verify_entry_state")
-    ax.dsl.move(state, r=entry)
-    store_tile(
-        entry.reshape(1, value_heads_per_core, key_dim, value_dim),
-        r=state_out[:, slice_value_head, :, :],
-        banks=banks,
-    )
+    if apply_prev:
+        state = _apply_prev_updates(
+            state, pu, pk, pg, nprev, layer_index, layers, value_head_start, banks=banks
+        )
+    if write_state:
+        # One full-state write (not one per row): the pool advances to this
+        # round's entry cell, already carrying the previous accepted prefix.
+        entry = ax.dsl.create_tensor((value_heads_per_core, key_dim, value_dim), ax.fp32,
+                                     name="gdn_verify_entry_state")
+        ax.dsl.move(state, r=entry)
+        store_tile(
+            entry.reshape(1, value_heads_per_core, key_dim, value_dim),
+            r=state_out[:, slice_value_head, :, :],
+            banks=banks,
+        )
     core_out = ax.dsl.create_tensor((1, seq_len, value_heads_per_core, value_dim), x.dtype,
                                     name="gdn_verify_core")
     # One private buffer per row: the delta stores are asynchronous DDR

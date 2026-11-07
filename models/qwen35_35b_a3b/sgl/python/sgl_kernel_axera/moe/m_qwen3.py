@@ -2801,6 +2801,7 @@ def moe_kernel_expert_parallel_v2_scf(
     expert_unroll=4,
     prefill_input_resident=False,
     banks=None,
+    route_out=None,
 ):
     """Run sparse experts from runtime weights, with optional input norm/skip.
 
@@ -2960,6 +2961,8 @@ def moe_kernel_expert_parallel_v2_scf(
         axd.pub(top_k_weights)
         axd.sub(top_k_index)
         axd.sub(top_k_weights)
+        if route_out is not None:
+            ax.dsl.move(x=top_k_index[slice_seq_slice, :], r=route_out[slice_seq_slice, :])
 
     if shared_expert_gate is not None:
         assert (

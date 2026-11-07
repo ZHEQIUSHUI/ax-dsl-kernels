@@ -20,12 +20,13 @@ import torch
 
 import axnn.dsl as ax
 from sgl_kernel_axera.models.qwen36_35b_a3b.decode_split import prepare_split
-from sgl_kernel_axera.models.qwen36_35b_a3b.verify import prepare_verify
+from sgl_kernel_axera.models.qwen36_35b_a3b.verify import prepare_verify, prepare_verify_fast
 from verify_ref35 import reference
 
 PACK = Path(sys.argv[1])
 VERIFY = Path(sys.argv[2])
 STEPS = int(os.environ.get("STEPS", "4"))
+VT = int(os.environ.get("VERIFY_T", "4"))
 DTYPE = {"torch.float32": torch.float32, "torch.bfloat16": torch.bfloat16,
          "torch.float8_e4m3fn": torch.float8_e4m3fn,
          "torch.float4_e2m1fn_x2": torch.float4_e2m1fn_x2, "torch.int32": torch.int32}
@@ -94,6 +95,8 @@ def build(kind, cache):
     key = Path(files[0]).name.split(".")[1]
     if kind == "decode":
         kernel, weights = prepare_split(layers, mrope_section=(11, 11, 10), cache_path=cache)
+    elif os.environ.get("VERIFY_FAST"):
+        kernel, weights = prepare_verify_fast(layers, mrope_section=(11, 11, 10), cache_path=cache)
     else:
         kernel, weights = prepare_verify(layers, mrope_section=(11, 11, 10), cache_path=cache)
     kernel.gen_cache_key = lambda: key
@@ -170,7 +173,7 @@ def new_deltas(T):
 
 
 def verify_step(c0, xs, ntok, prev=None, nprev=0):
-    T = 4
+    T = VT
     pos = torch.tensor([c0 + r for r in range(T)], dtype=torch.int32)
     loc = torch.stack([pos // 256, pos % 256], dim=-1).to(torch.int32)
     pos_pad = pos.clone()
@@ -192,10 +195,20 @@ def verify_step(c0, xs, ntok, prev=None, nprev=0):
     cq = torch.zeros(T, NB * 3, 3, 2048, dtype=torch.bfloat16)
     ck = torch.zeros_like(cq)
     cv = torch.zeros(T, NB * 3, 3, 4096, dtype=torch.bfloat16)
-    ver[4, 4](x, torch.stack([pos_pad] * 3), pos_pad,
-              torch.tensor([0, pages], dtype=torch.int32), torch.arange(NP, dtype=torch.int32),
-              loc_pad, out, du, dk, dg, pu, pk, pg, nprev_t,
-              cq, ck, cv, torch.tensor([ntok], dtype=torch.int32), **vw)
+    if os.environ.get("VERIFY_FAST"):
+        if prev is not None:
+            # gdn.apply in the adapter does exactly this before the fast verifier.
+            bank["b0_attn_state_in"][:, 0].copy_(
+                apply_deltas(bank["b0_attn_state_in"][:, 0].float(), prev, prev[0].shape[0]))
+        ver[4, 4](x, torch.stack([pos_pad] * 3), pos_pad,
+                  torch.tensor([0, pages], dtype=torch.int32), torch.arange(NP, dtype=torch.int32),
+                  loc_pad, out, du, dk, dg, cq, ck, cv,
+                  torch.tensor([ntok], dtype=torch.int32), **vw)
+    else:
+        ver[4, 4](x, torch.stack([pos_pad] * 3), pos_pad,
+                  torch.tensor([0, pages], dtype=torch.int32), torch.arange(NP, dtype=torch.int32),
+                  loc_pad, out, du, dk, dg, pu, pk, pg, nprev_t,
+                  cq, ck, cv, torch.tensor([ntok], dtype=torch.int32), **vw)
     return out, (du, dk, dg), {"q": cq, "k": ck, "v": cv}, loc
 
 
@@ -289,7 +302,7 @@ def check_chain(c0, xs, j=None, ntok=4):
     The second verify starts from the same S_0 with the first ``j`` rows'
     deltas as its prologue, exactly as the adapter binds them after acceptance.
     """
-    T = 4
+    T = VT
     j = int(os.environ.get("CHAIN_J", "2")) if j is None else j
     assert 1 <= j <= T
     base = snapshot()
@@ -346,7 +359,7 @@ def main():
     ax.init(chip_num=1, core_num=4)
     allres = []
     clear()
-    ns = [int(x) for x in os.environ.get("NS", "2,3,4").split(",") if x]
+    ns = [int(x) for x in os.environ.get("NS", ",".join(str(i) for i in range(2, VT + 1))).split(",") if x]
     allres += [check(0, n, xs[:n]) for n in ns]
     if os.environ.get("CHAIN", "1") != "0":
         allres.append(check_chain(0, xs))
@@ -366,14 +379,14 @@ def main():
             bank[n].copy_(torch.randn(bank[n].shape, generator=g, dtype=torch.float32).bfloat16() * 0.05)
         for n in STATE_KEYS:
             bank[n].copy_(torch.randn(bank[n].shape, generator=g, dtype=torch.float32).bfloat16() * 0.05)
-        allres.append(check(254, 4, xs[254:258]))
-        allres.append(check_chain(254, xs[254:262]))
+        allres.append(check(254, VT, xs[254:254 + VT]))
+        allres.append(check_chain(254, xs[254:254 + 2 * VT]))
     else:
         # page-boundary batch: history 0..253, verify cells 254..257
         for c in range(254):
             decode_step(c, xs[c])
-        allres.append(check(254, 4, xs[254:258]))
-        allres.append(check_chain(254, xs[254:262]))
+        allres.append(check(254, VT, xs[254:254 + VT]))
+        allres.append(check_chain(254, xs[254:254 + 2 * VT]))
     worst = min(r["valid"] for r in allres)
     print(f"WORST {worst:.8f}")
     if worst < 0.999:
