@@ -106,16 +106,27 @@ def verify_attention_impl(
         """Write the row this core owns (padded rows repeat the last valid row)."""
         target = load_tile(cache_location[t : t + 1].reshape(2), banks=banks)
         row = kv_row(target, plane)
+        if paged_kv_cache.dtype == ax.fp8_e4m3:
+            # KV8: the page stores e4m3(x * 8); scale only at the scatter so
+            # the held row keeps its BF16 precision across the four tokens.
+            from sgl_kernel_axera.attention.flash_attn import KV_FP8_SCALE
+            held = ax.dsl.mul(
+                held,
+                ax.dsl.full((1,), ax.bf16, fill_value=KV_FP8_SCALE),
+                output_dtype=ax.fp8_e4m3,
+            )
         scatter_rows(held.reshape(1, head_dim), row, dim=0, r=flat, banks=banks)
 
     def hold(held, value, valid):
-        keep = ax.dsl.cast(valid, dtype=paged_kv_cache.dtype).reshape(1, 1)
+        # Hold the row in BF16 (the projection dtype) for either cache format;
+        # a partial valid prefix must not be rounded through E4M3 repeatedly.
+        keep = ax.dsl.cast(valid, dtype=held.dtype).reshape(1, 1)
         value = value.reshape(1, head_dim)
         return ax.dsl.add(
             held,
-            ax.dsl.mul(ax.dsl.sub(value, held, output_dtype=paged_kv_cache.dtype), keep,
-                       output_dtype=paged_kv_cache.dtype),
-            output_dtype=paged_kv_cache.dtype,
+            ax.dsl.mul(ax.dsl.sub(value, held, output_dtype=held.dtype), keep,
+                       output_dtype=held.dtype),
+            output_dtype=held.dtype,
         )
 
     if x.memory_type != ax.MemoryType.DDR:

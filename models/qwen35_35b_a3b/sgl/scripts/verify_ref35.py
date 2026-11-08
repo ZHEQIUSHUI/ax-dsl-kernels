@@ -20,6 +20,21 @@ PAGE, PAGES = 256, 64
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 EPS = 1e-6
 ROT = 64
+KV_FP8_SCALE = 8.0
+
+
+def kv_is_fp8(kv):
+    return kv.dtype == torch.float8_e4m3fn
+
+
+def kv_store(kv, page, plane, off, value):
+    """Write one KV row using the paged ABI (E4M3 pages hold e4m3(x * 8))."""
+    kv[page, plane, off] = value * KV_FP8_SCALE if kv_is_fp8(kv) else value
+
+
+def kv_load(kv, page, plane, off):
+    value = kv[page, plane, off].float()
+    return value / KV_FP8_SCALE if kv_is_fp8(kv) else value
 
 
 def deq_nv(q, s, s2, parts=1):
@@ -191,10 +206,10 @@ class Layer:
             q = rope(q, cell, self.cache)
             k = rope(k, cell, self.cache)
             pg, off = divmod(cell, PAGE)
-            kv[pg, 0, off] = k
-            kv[pg, 1, off] = v
-            kb = torch.stack([kv[cell // PAGE, 0, cell % PAGE].float() for cell in range(cell + 1)])
-            vb = torch.stack([kv[cell // PAGE, 1, cell % PAGE].float() for cell in range(cell + 1)])
+            kv_store(kv, pg, 0, off, k)
+            kv_store(kv, pg, 1, off, v)
+            kb = torch.stack([kv_load(kv, cell // PAGE, 0, cell % PAGE) for cell in range(cell + 1)])
+            vb = torch.stack([kv_load(kv, cell // PAGE, 1, cell % PAGE) for cell in range(cell + 1)])
             heads = []
             for hidx in range(16):
                 kh = hidx // 8
