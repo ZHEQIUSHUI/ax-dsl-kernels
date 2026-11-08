@@ -22,7 +22,8 @@ K = 2048
 CORES = 4
 CHUNKS = 8
 TILE = max(16, min(1024, (256 * 1024) // (K // 2)))
-STEPS = 3
+STEPS = int(os.environ.get("STEPS", "3"))
+assert 2 <= STEPS <= 3, STEPS
 
 
 def _ddr(name, shape, dtype):
@@ -161,6 +162,12 @@ def mtp_chain(
         if core == 0:
             ax.dsl.store(id_cur.reshape(1), r=out_ids[r:r + 1])
         h_cur = hn
+
+    # Keep the IO signature stable for the adapter: a two-step chain still exposes the third slot,
+    # but fills it with the last real step instead of running another MTP block.
+    for r in range(STEPS, len(es)):
+        ax.dsl.store(ax.dsl.load(es[r - 1]), r=es[r])
+        ax.dsl.store(ax.dsl.load(out_hnext[r - 1]), r=out_hnext[r])
     return e0, e1, e2, out_ids, out_hnext0, out_hnext1, out_hnext2
 
 

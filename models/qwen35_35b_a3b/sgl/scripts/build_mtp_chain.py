@@ -1,4 +1,4 @@
-"""Build the static three-step MTP draft chain.
+"""Build the static MTP draft chain (STEPS=2 or 3).
 
     RUN_MODE=CRUN python build_mtp_chain.py <out_dir>
 """
@@ -66,6 +66,8 @@ def make_case():
 
 
 def main():
+    steps = int(os.environ.get("STEPS", "3"))
+    assert 2 <= steps <= 3, steps
     OUT.mkdir(parents=True, exist_ok=True)
     ax.init(chip_num=1, core_num=4)
     w = chain_weights()
@@ -84,7 +86,7 @@ def main():
     files = glob.glob(str(cache / "**" / "*.compiled.axmodel"), recursive=True)
     assert files, files
     files = [max(files, key=os.path.getmtime)]
-    dst = board_io.kernel_file(str(OUT), "qwen35_mtp_chain3", 4)
+    dst = board_io.kernel_file(str(OUT), f"qwen35_mtp_chain{steps}", 4)
     shutil.copy(files[0], dst)
     print("fixed:", board_io.fix(dst), flush=True)
     print("wrote", dst, os.path.getsize(dst), flush=True)

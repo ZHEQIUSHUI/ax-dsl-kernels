@@ -1,8 +1,8 @@
-"""CRUN check of the three-step static draft chain on real board inputs.
+"""CRUN check of the static MTP draft chain on real board inputs.
 
 Inputs are the first mtp.t1 call captured with GGML_AXERA_DUMP_ROLE=mtp.t1.
 The embedding table, draft head weights and MTP weights are the board model's
-real tensors.  Reference is three sequential torch MTP blocks plus the draft
+real tensors.  Reference is STEPS sequential torch MTP blocks plus the draft
 head argmax, with the same table gathers.
 """
 from __future__ import annotations
@@ -32,6 +32,8 @@ DRAFT_IDS = Path(os.environ.get("DRAFT_IDS", "/data/junda/work/qsmall/mtp35f/pkg
 HEAD_W = Path(os.environ.get("HEAD_W", "/data/junda/work/qsmall/mtp35e/kbuild/axrun/w.bin"))
 HEAD_S = Path(os.environ.get("HEAD_S", "/data/junda/work/qsmall/mtp35e/kbuild/axrun/s.bin"))
 TIE_MARGIN = float(os.environ.get("TIE_MARGIN", "1e-4"))
+STEPS = int(os.environ.get("STEPS", "3"))
+assert 2 <= STEPS <= 3, STEPS
 
 
 def cos(a, b):
@@ -123,7 +125,7 @@ def main():
     e = table[token0:token0 + 1]
     h = h0
     ref_ids, ref_hn, ref_hr, margins = [], [], [], []
-    for r in range(3):
+    for r in range(STEPS):
         diag = {}
         hn, hr = mtp_rows(e, h, cells[r:r + 1], kv_ref, w, ntok=1, diag=diag)
         logits = hn.float() @ head.T
@@ -139,25 +141,25 @@ def main():
     ref_ids_t = torch.tensor(ref_ids, dtype=torch.int32)
     ref_hn = torch.stack(ref_hn)
     ref_hr = torch.stack(ref_hr)
-    kv_actual = kv_kernel[cells // 256, :, cells % 256]
-    kv_ref_rows = kv_ref[cells // 256, :, cells % 256]
+    kv_actual = kv_kernel[cells // 256, :, cells % 256][:STEPS]
+    kv_ref_rows = kv_ref[cells // 256, :, cells % 256][:STEPS]
     res = {
-        "ids_exact": int(torch.equal(out_ids, ref_ids_t)),
-        "hnext_rows": min(cos(out_hnext[r][0, 0], ref_hn[r]) for r in range(3)),
+        "ids_exact": int(torch.equal(out_ids[:STEPS], ref_ids_t)),
+        "hnext_rows": min(cos(out_hnext[r][0, 0], ref_hn[r]) for r in range(STEPS)),
         "kvk": cos(kv_actual[:, 0], kv_ref_rows[:, 0]),
         "kvv": cos(kv_actual[:, 1], kv_ref_rows[:, 1]),
     }
-    print("ids kernel", out_ids.tolist(), "ref", ref_ids, flush=True)
-    ein = [token0, ref_ids[0], ref_ids[1]]
-    for r in range(3):
+    print("ids kernel", out_ids[:STEPS].tolist(), "ref", ref_ids, flush=True)
+    ein = [token0] + ref_ids
+    for r in range(STEPS):
         print(f"e{r} exact", int(torch.equal(out_e[r][0, 0], table[ein[r]])),
               f"cos {cos(out_e[r][0, 0], table[ein[r]]):.8f}", flush=True)
     print("row cos", " ".join(f"hnext{r} {cos(out_hnext[r][0, 0], ref_hn[r]):.8f}"
-                              for r in range(3)), flush=True)
+                              for r in range(STEPS)), flush=True)
     print("row0 shard cos", " ".join(f"{i}:{cos(out_hnext[0][0, 0, i*512:(i+1)*512], ref_hn[0, i*512:(i+1)*512]):.6f}"
                                      for i in range(4)), flush=True)
     print("kv row cos", " ".join(f"k{r} {cos(kv_actual[r, 0], kv_ref_rows[r, 0]):.8f} v{r} {cos(kv_actual[r, 1], kv_ref_rows[r, 1]):.8f}"
-                                 for r in range(3)), flush=True)
+                                 for r in range(STEPS)), flush=True)
     kv_chain = kv_board.clone()
     kv_chain[cells[0] // 256, :, cells[0] % 256] = kv_actual[0]
     hn1_chain, _ = mtp_rows(table[ref_ids[0]:ref_ids[0] + 1], out_hnext[0][0, 0].reshape(1, H).float().bfloat16(),
@@ -173,7 +175,7 @@ def main():
     kv_seq = kv_board.clone()
     seq_h = []
     tok = token0
-    for r in range(3):
+    for r in range(STEPS):
         hn_s = torch.zeros(1, 1, H, dtype=torch.bfloat16)
         hr_s = torch.zeros(1, 1, H, dtype=torch.bfloat16)
         t1[4, 4](table[tok:tok + 1].reshape(1, 1, H), h_seq, pids[:, r:r + 1].contiguous(),
@@ -182,9 +184,9 @@ def main():
         seq_h.append(hn_s[0, 0].clone())
         h_seq = hn_s
         tok = ref_ids[r]
-    seq_cos = [cos(out_hnext[r][0, 0], seq_h[r]) for r in range(3)]
+    seq_cos = [cos(out_hnext[r][0, 0], seq_h[r]) for r in range(STEPS)]
     print("chain vs sequential t1 " + " ".join(
-        f"h{r} {seq_cos[r]:.8f}" for r in range(3)), flush=True)
+        f"h{r} {seq_cos[r]:.8f}" for r in range(STEPS)), flush=True)
     print(" ".join(f"{k} {v if k == 'ids_exact' else format(v, '.8f')}" for k, v in res.items()), flush=True)
     print("router margins", " ".join(f"{m:.3g}" for m in margins), flush=True)
     seq_worst = min(seq_cos)
