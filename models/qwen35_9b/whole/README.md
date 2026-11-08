@@ -125,3 +125,14 @@ CTX=131072 python3 tools/manifest/mkmanifest.py qwen35_whole io.json <layout dir
 
 `CTX` also selects the 262144 set. The manifest names only the bounded prefill and context decode group; the board's
 loader reads the whole file list from it.
+
+## Optional MTP kernels
+
+The `head/`, `mtp/` and `verify/` trees add the optional 9B MTP draft head, one-row draft decode, prompt prefill and
+four-row verify graph. They are built against the same 262144-context layout as the release package; `LMAX` and the
+emitted artifact names default to `262144`. `add_mtp_manifest.py` adds these kernels to a copy of the base manifest
+without changing the released prefill/decode/ViT entries.
+
+The verify kernel uses the pack-aware `.layout` emitted alongside it. `src/q35_group.py` contains the matching
+multi-row attention and runtime-false KV read-back used by that graph. The MTP set is opt-in at runtime; the default
+9B path and the 16k/128k/256k base gates above are unchanged.
