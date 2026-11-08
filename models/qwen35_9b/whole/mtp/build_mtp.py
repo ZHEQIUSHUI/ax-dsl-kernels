@@ -21,7 +21,7 @@ from pathlib import Path
 os.environ.setdefault("KVL", "cell")
 os.environ.setdefault("BC", "256")
 os.environ.setdefault("CORES", "4")
-os.environ.setdefault("LMAX", "16384")
+os.environ.setdefault("LMAX", "262144")
 os.environ.setdefault("WFMT", "mx8")
 os.environ.setdefault("WFMT4", "1")
 os.environ.setdefault("BLOCK", "1")
@@ -132,10 +132,10 @@ def main():
     only = os.environ.get("ONLY", "t1,prompt").split(",")
     if "t1" in only:
         run_kernel(mtp_t1, "t1", make_state_t1(), packs, T1_INPUTS, T1_OUTPUTS, out_dir,
-                   "qwen35_9b_mtp_t1_mx4_kvc_c16384_npu4", bundle.lines, bundle.pdt)
+                   f"qwen35_9b_mtp_t1_mx4_kvc_c{LMAX}_npu4", bundle.lines, bundle.pdt)
     if "prompt" in only:
         run_kernel(mtp_prompt, "prompt", make_state_prompt(), packs, PROMPT_INPUTS, PROMPT_OUTPUTS, out_dir,
-                   "qwen35_9b_mtp_prefill256_mx4_kvc_c16384_npu4", bundle.lines, bundle.pdt)
+                   f"qwen35_9b_mtp_prefill256_mx4_kvc_c{LMAX}_npu4", bundle.lines, bundle.pdt)
 
 
 if __name__ == "__main__":

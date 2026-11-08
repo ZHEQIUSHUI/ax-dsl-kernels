@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-for k, v in dict(G="16", FIRST="0", BANKS="1", KVL="cell", BC="256", CORES="4", LMAX="16384",
+for k, v in dict(G="16", FIRST="0", BANKS="1", KVL="cell", BC="256", CORES="4", LMAX="262144",
                  WFMT="mx8", WFMT4="1", BLOCK="1", KVX="1", DEC_SPLIT="1",
                  MODEL="/data/junda/hf/Qwen3.5-9B").items():
     os.environ.setdefault(k, v)
@@ -38,7 +38,7 @@ CORES = int(os.environ.get("CORES", "4"))
 LMAX, BC, HKV, D = L.LMAX, L.BC, L.HKV, L.D
 NBLK = LMAX // BC
 REF_LAYOUT = os.environ.get("REF_LAYOUT", "")
-NAME = os.environ.get("NAME", "qwen35_9b_group16_verify4_m4_gggagggagggaggga_mx4_kvc_c16384_npu4")
+NAME = os.environ.get("NAME", "qwen35_9b_group16_verify4_m4_gggagggagggaggga_mx4_kvc_c262144_npu4")
 
 
 def dtype_name(dt):
