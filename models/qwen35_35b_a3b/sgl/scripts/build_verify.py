@@ -73,7 +73,8 @@ def layer_weights(il):
     moe.update(top_k=8, num_experts=256, norm_topk_prob=True, fused_gate_up=True, add_residual=True)
     return None if phase < 3 else bank[f"b3_kv{blk}"], att, moe
 
-layers = [layer_weights(i) for i in range(4 * NB)]
+NLAYERS = int(os.environ.get("NLAYERS", 4 * NB))
+layers = [layer_weights(i % (4 * NB)) for i in range(NLAYERS)]
 ax.init(chip_num=1, core_num=4)
 prepare = prepare_verify_fast if os.environ.get("VERIFY_FAST") else prepare_verify
 kernel, weights = prepare(layers, mrope_section=(11, 11, 10), cache_path=OUT / "cache")

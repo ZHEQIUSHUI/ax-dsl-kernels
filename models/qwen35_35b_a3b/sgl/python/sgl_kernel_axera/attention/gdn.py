@@ -348,6 +348,7 @@ def store_row_parallel_o_proj_residual_nmc(
     oc_tile=None,
     token_indices=None,
     banks=None,
+    weight_cache=None,
 ):
     """NMC-accumulate a row-parallel output projection and store one hidden shard.
 
@@ -430,30 +431,39 @@ def store_row_parallel_o_proj_residual_nmc(
                     slice_ic.start + local_ic_slice.start,
                     slice_ic.start + local_ic_slice.stop,
                 )
-                if staged_scale is not None:
-                    w_o_scale_value = scale_for_matmul(
-                        slice_fc_scale(staged_scale, slice_hidden, local_ic_slice, local_input_width), 2
-                    )
+                cached = (
+                    None
+                    if weight_cache is None
+                    else weight_cache.get((reduction_round, slice_hidden.start, local_ic_slice.start))
+                )
+                if cached is not None:
+                    staged_weight, w_o_scale_value = cached
                 else:
-                    w_o_scale_value = (
-                        None
-                        if w_o_scale is None
-                        else scale_for_matmul(
-                            load_tile(
-                                slice_fc_scale(
-                                    w_o_scale,
-                                    slice_hidden,
-                                    global_ic_slice,
-                                    w_o.shape[1],
-                                ),
-                                banks=banks,
-                            ),
-                            2,
+                    staged_weight = load_tile(w_o[slice_hidden, global_ic_slice], banks=banks)
+                    if staged_scale is not None:
+                        w_o_scale_value = scale_for_matmul(
+                            slice_fc_scale(staged_scale, slice_hidden, local_ic_slice, local_input_width), 2
                         )
-                    )
+                    else:
+                        w_o_scale_value = (
+                            None
+                            if w_o_scale is None
+                            else scale_for_matmul(
+                                load_tile(
+                                    slice_fc_scale(
+                                        w_o_scale,
+                                        slice_hidden,
+                                        global_ic_slice,
+                                        w_o.shape[1],
+                                    ),
+                                    banks=banks,
+                                ),
+                                2,
+                            )
+                        )
                 projected = ax.dsl.matmul(
                     input_fc[:, local_ic_slice],
-                    load_tile(w_o[slice_hidden, global_ic_slice], banks=banks),
+                    staged_weight,
                     w_scale=w_o_scale_value,
                     w_scale2=scale2,
                     transposed=True,
@@ -582,6 +592,7 @@ def project_normed_inputs_scaled_waves(
     scale_group_size,
     oc_tile_width=None,
     raw_buffers=None,
+    cache_weights=False,
     banks=None,
 ):
     """Record scaled projections with balanced OC owners and source-level IC waves.
@@ -672,7 +683,10 @@ def project_normed_inputs_scaled_waves(
             for _, weight, scale, _ in projections
         )
         stage_rows = (
-            x_rows.shape[0] == 1 and scale_group_size == 16 and len(ic_tiles) <= 2 and full_row_bytes <= 3 * 1024 * 1024
+            (x_rows.shape[0] == 1 or cache_weights)
+            and scale_group_size == 16
+            and len(ic_tiles) <= 2
+            and full_row_bytes <= 3 * 1024 * 1024
         )
         cached_weights, cached_scales = [], []
         if stage_rows:
@@ -752,6 +766,7 @@ def project_normed_pair(
     nvfp4_ic_tile_width=None,
     nvfp4_oc_tile_width=None,
     raw_buffers=None,
+    cache_weights=False,
     banks=None,
 ):
     """Interleave Q/K or V/Z projections using the pair's runtime weight format."""
@@ -806,6 +821,7 @@ def project_normed_pair(
         group_size,
         oc_tile_width,
         raw_buffers,
+        cache_weights=cache_weights,
         banks=banks,
     )
 
@@ -1440,7 +1456,7 @@ def gdn_prefill_impl(
     assert input_norm_eps > 0 and o_norm_eps > 0
     history_rows = None
     if valid_tokens is not None:
-        assert seq_len == GDN_PREFILL_TILE_SIZE and token_indices is None
+        assert 1 <= seq_len <= GDN_PREFILL_TILE_SIZE and token_indices is None
         assert valid_tokens.shape == (1,) and valid_tokens.dtype == ax.int32
         count = ax.dsl.load(valid_tokens)
         # Both consumers share one row vector, even for a long Conv history.
@@ -2169,16 +2185,17 @@ def GDNKernel(
     banks=None,
     valid_tokens=None,
 ):
-    """Record GDN with one INT32 valid_tokens ABI for 256-row prefill.
+    """Record GDN with one INT32 valid_tokens ABI for up to 256-row prefill.
 
-    The caller supplies 1..256 valid rows. Only their outputs are defined;
+    The caller supplies 1..rows valid rows. Only their outputs are defined;
     recurrent and convolution states stop at the real sequence end.
     """
     assert ax.num_programs(0) == 4, "this kernel requires four cores"
+    assert x.shape[1] >= 1
     if x.shape[1] == GDN_PREFILL_TILE_SIZE:
         assert valid_tokens is not None, "256-row prefill requires a runtime valid token count, including full blocks"
     if valid_tokens is not None:
-        assert x.shape[1] == GDN_PREFILL_TILE_SIZE
+        assert x.shape[1] <= GDN_PREFILL_TILE_SIZE
     args = (
         x,
         residual_in,

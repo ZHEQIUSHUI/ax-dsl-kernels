@@ -32,8 +32,13 @@ for role, phase in (("prefill.gdn", "b0_attn_"), ("prefill.attn", "b3_attn_")):
         if name.startswith("w_zeropoint_"):
             continue
         if name == "paged_kv_cache":
-            row = need("b3_kv", by, role)
-            if row is not None and row != by: bad.append(f"{role} paged_kv_cache row {row} vs {by}")
+            # split packs name one pool per attention layer (b3_kv<j>); the
+            # older non-split pack has one b3_kv.  Both are raw page pools.
+            pool = pack.get("b3_kv0") or pack.get("b3_kv")
+            if pool is None:
+                bad.append(f"{role}: no KV pool in pack")
+            elif pool["bytes"] < by:
+                bad.append(f"{role} paged_kv_cache pool {pool['bytes']} < {by}")
             continue
         bank = "b0_attn_" + name if name in state else phase + {"x_norm_w":"w_norm_attn","q_norm_w":"w_norm_q","k_norm_w":"w_norm_k"}.get(name, name)
         row = need(bank, by, role)

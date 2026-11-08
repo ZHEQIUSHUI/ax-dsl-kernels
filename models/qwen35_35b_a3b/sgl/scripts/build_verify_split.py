@@ -143,7 +143,12 @@ for i, w, moe in got:
         layers.append((None, w, moe))
     else:
         w.update(cos=None, sin=None, cos_sin_cache=cos_sin, partial_rotary_factor=rope["partial_rotary_factor"])
-        layers.append((torch.zeros(PAGES, 2, 256, KVH, HD, dtype=torch.bfloat16), w, moe))
+        kv_dtype = (
+            torch.float8_e4m3fn
+            if int(os.environ.get("KV8", "0") or "0")
+            else torch.bfloat16
+        )
+        layers.append((torch.zeros(PAGES, 2, 256, KVH, HD, dtype=kv_dtype), w, moe))
 lin = [a for kv, a, _ in layers if kv is None]
 pools = (torch.zeros(len(lin), 1, VH, KD, VD), torch.zeros(len(lin), 1, 3, KH * KD, dtype=torch.bfloat16),
          torch.zeros(len(lin), 1, 3, KH * KD, dtype=torch.bfloat16), torch.zeros(len(lin), 1, 3, VH * VD, dtype=torch.bfloat16))
@@ -158,6 +163,18 @@ for i in range(len(layers)):
 out_dir.mkdir(parents=True, exist_ok=True)
 prepare = prepare_verify_fast if os.environ.get("VERIFY_FAST") else prepare_verify
 kernel, weights = prepare(layers, mrope_section=tuple(rope["mrope_section"]), cache_path=out_dir / "cache")
+dump_dir = os.environ.get("DUMP_WEIGHTS")
+if dump_dir:
+    dump_path = Path(dump_dir)
+    dump_path.mkdir(parents=True, exist_ok=True)
+    dumped = 0
+    for name, value in weights.items():
+        if not torch.is_tensor(value):
+            continue
+        raw = value.detach().cpu().contiguous().view(torch.uint8).numpy()
+        (dump_path / f"{name}.bin").write_bytes(raw.tobytes())
+        dumped += 1
+    print(f"dumped {dumped} weights to {dump_path}", flush=True)
 print("prepared", time.time() - t0, flush=True)
 del layers, got, kvp
 gc.collect()
