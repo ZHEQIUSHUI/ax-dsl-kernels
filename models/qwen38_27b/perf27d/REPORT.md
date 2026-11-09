@@ -828,3 +828,54 @@ dump 真实 120k prefill 的 hidden；这也是本轮只能用端到端重复运
   logprob 与重复运行证据。若要恢复逐字门禁，必须先修发布栈的非确定性（跨核归约/可见性），
   这不是 u4 能解决的。
 - **未做**：u2 不移植；不合并 `axera-dev/main`；不改发布目录；不上传 HF。
+
+### 9.8 verify4 `ssnap` 减半/按需评估（只给方案，不含本次候选）
+
+先核对字节：每个 verify4 group 有 12 个 GDN 层；`ssnap` 是 `[T=4, 12, 48, 128, 128]` f32，
+即 **150,994,944 B/group = 151 MB/group**，四个 group 一轮 **603,979,776 B = 604 MB/round**。
+另有 `cqsnap/cksnap` 各 0.59 MB/group、`cvsnap` 1.77 MB/group，三个 conv snapshot 合计
+约 **11.8 MB/round**。按与 MLP 同板的 **194 GB/s** 写带宽估算，604 MB 约 **3.11 ms/round**，
+即约 **0.78 ms/group**；这正是 §4.1/§6.8 中 verify 相对 decode 固定增量（约 1.57 ms/group）的一半。
+这是**字节数估算**，
+不是单独计时。它们在 kernel 里是异步 DDR store，部分可与后续 row/层重叠，实际可省可能低于线性值。
+
+**方案 A（推荐先做，逐 bit、低风险）：不写 `ssnap` 的第 3 行，最终状态直接用 pool。**
+
+- 事实：kernel 除了四行 `ssnap`，还把最后一行（`t=T-1`）写入 `st/cq/ck/cv` 输出，host 把这些输出
+  绑到 pool；而 `verify()` 结束后又调用 `state_at(set, T-1)` 把当前状态绑到 `ssnap` 第 3 行。
+  第 3 行 `ssnap` 与 pool 中的最终 state **是同一份数据的两次写**。
+- 改法：kernel 只写 `ssnap[0:T-1]`（rollback 需要 row 0/1/2），`snapshot_guard` 同步缩小；
+  host 在“全接受、下一次 `c0 == ver_c0 + T`”的路径把 `where[]` 直接绑到 pool（新增一个不改内存的
+  `state_to_pools`，不能用会先拷贝的 `state_home`），`ver_set` 仍保留，rollback 时照旧
+  `state_at(set, row=c0-ver_c0-1)` 从 row 0/1/2 取。`cq/ck/cv` 的 row3 同理可省，但收益只有约
+  0.015 ms/round。
+- 收益：每轮少写 1/4 `ssnap` = **151 MB/round ≈ 0.78 ms/round（估算）**；相对 4k MTP 112.3 ms
+  约 **0.7%**、64k 133.5 ms 约 **0.6%**、120k 165.0 ms 约 **0.5%**。
+- 风险/工作量：S；风险主要在校验 host 的 `state_at/state_home/save_state` 三条路径和页边界，
+  不改变任何数学。需要用 4k 逐 bit、PPL `-ub 4`、MTP 64k/120k 重复运行验证。**可靠方案**。
+
+**方案 B（真正的“减半”）：只写两行，rollback 缺失行时重放。**
+
+- 不能天真地只保留 row3：host 在 draft 被拒时会读任意 row `0..2`（`c0-ver_c0-1`）；只保留 row3
+  会让下一次 decode 从错误 state 开始。也不能只保留 row0+row3：接受 1/2 个 draft 时就缺 row1/2。
+- 可行的半量方案必须配套“pre-verify state anchor + 缺失行重放”：例如只写 row0/row2（只缺
+  row1），若 accepted=1，就从 row0 用 row1 的 GDN recurrent 输入重放一次 state update。若把每行的
+  q/k/v/g/beta 另存为小型 replay pack，可以避免重跑整组 18–19 ms 的权重路径；但重放仍要读 row0 state、
+  写 row1 state（约 37.75 MB/group），只可能省掉“本来就不需要写的 row1 快照”，并不是无成本。
+  当前 MTP 的 draft 接受率只有约 26.8%（433/1617 或 463/1675），accepted=1 可能很常见，因此
+  **不能按最乐观情况估 1.56 ms**；必须先统计 accepted count 0/1/2/3 的分布。
+- 先决条件：需要按 round 统计 accepted count 的分布（0/1/2/3 各多少），抓 host 的 `draft_n_accepted`
+  不够（只有总数）。工作量 M–L，风险中–高；建议在方案 A 合入并拿到分布后再决定。**推测收益，
+  不进入本次候选**。
+
+**方案 C（不推荐）：`ssnap` 改 bf16/fp16。** 字节可减半，但 state 本身是 f32，下一次 GDN 更新会从
+量化后的 state 开始，破坏与发布逐 bit/PPL 的等价性；除非重新做全量数值验收，否则风险不匹配约
+1.5 ms/round 的收益。
+
+**理论上限**：若能在 acceptance 已知后只写“实际需要的那一行”，可省 75% `ssnap`（约 2.3 ms/round），
+但当前 kernel 在执行时还不知道 acceptance，且四行状态只存在于 kernel 内部的临时 buffer；要么把四行
+都留在片上（容量不够），要么引入 replay/额外 kernel。这个上限仅作方向，不作为近期方案。
+
+结论：先做**方案 A（row3 与 pool 去重）**，它是唯一明确逐 bit、可直接验收的收益；`ssnap` 真正的
+半量需要 host 回滚协议和重放，不能只改 output 大小。本节的 0.78/1.56/2.3 ms 均为字节推算，未计入
+异步 store 与计算重叠，需单独实测后再改发布候选。
