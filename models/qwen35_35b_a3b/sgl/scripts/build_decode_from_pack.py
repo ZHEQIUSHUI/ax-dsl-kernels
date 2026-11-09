@@ -8,9 +8,16 @@ import axnn.dsl as ax
 from axnn.dsl import builder_ as B
 from sgl_kernel_axera.models.qwen36_35b_a3b.decode_split import prepare_split
 
+import board_io
+
 PACK, OUT = Path(sys.argv[1]), Path(sys.argv[2])
 OUT.mkdir(parents=True, exist_ok=True)
 MAN = json.load(open(PACK / "manifest.json"))
+# The three release decode buckets differ only in their KV page count.  KV and
+# the RoPE cache are runtime state: their contents do not affect compilation, so
+# a larger bucket allocates zeros of the release shape instead of reading the
+# 64-page pack.
+PAGES = int(os.environ.get("PAGES", "64"))
 DTYPE = {"torch.float32": torch.float32, "torch.bfloat16": torch.bfloat16,
          "torch.float8_e4m3fn": torch.float8_e4m3fn,
          "torch.float4_e2m1fn_x2": torch.float4_e2m1fn_x2, "torch.int32": torch.int32}
@@ -29,6 +36,13 @@ def load(name):
     return torch.from_numpy(np.array(raw)).view(DTYPE[item["dtype"]]).reshape(item["shape"])
 
 bank = {n: load(n) for n in MAN}
+if PAGES != MAN["b3_kv0"]["shape"][0]:
+    for n in list(bank):
+        if n.startswith("b3_kv"):
+            bank[n] = torch.zeros((PAGES, *MAN[n]["shape"][1:]), dtype=DTYPE[MAN[n]["dtype"]])
+        elif n == "b3_attn_cos_sin_cache":
+            bank[n] = torch.zeros((MAN[n]["shape"][0], PAGES * 256, MAN[n]["shape"][2]),
+                                  dtype=DTYPE[MAN[n]["dtype"]])
 NB = MAN["b0_attn_input_norm_w"]["shape"][0]
 state_names = ("state", "q_conv_state", "k_conv_state", "v_conv_state")
 state_bank_names = {f"{n}_in" for n in state_names}
@@ -89,15 +103,30 @@ gc.collect()
 
 x = torch.zeros(1, 2048, dtype=torch.bfloat16)
 attention = torch.zeros_like(x)
-positions = torch.tensor([64 * 256 - 1], dtype=torch.int32)
+positions = torch.tensor([PAGES * 256 - 1], dtype=torch.int32)
 position_ids = torch.stack([positions] * 3)
 indptr = torch.tensor([0, 1], dtype=torch.int32)
-indices = torch.arange(64, dtype=torch.int32)
+indices = torch.arange(PAGES, dtype=torch.int32)
 last_page_len = torch.tensor([256], dtype=torch.int32)
-cache_location = torch.tensor([63, 255], dtype=torch.int32)
+cache_location = torch.tensor([PAGES - 1, 255], dtype=torch.int32)
 out = torch.zeros_like(x)
+# The merged output head's weights are ordinary runtime inputs; the build only
+# needs their shapes. The host binds the same quantized buffers as lm_head.
+V = int(os.environ.get("HEAD_V", "248320"))
+HK = 2048
+MERGE_HEAD = os.environ.get("DEC35A_HEAD", "1") not in ("", "0")
+head_on = torch.zeros(1, dtype=torch.int32)
+norm_w = torch.zeros(HK, dtype=torch.float32)
+w_lm = torch.zeros((V, HK // 2), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+s_lm = torch.zeros((V, HK // 32), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+ids = torch.zeros(1, dtype=torch.int32)
+top_logits = torch.zeros(1, dtype=torch.float32)
+logits = torch.zeros((1, V), dtype=torch.float32)
+head_args = dict(head_on=head_on, norm_w=norm_w, w_lm=w_lm, s_lm=s_lm, ids=ids, top_logits=top_logits,
+                 logits=logits) if MERGE_HEAD else {}
 try:
-    kernel[4, 4](x, attention, position_ids, indptr, indices, last_page_len, cache_location, out, **weights)
+    kernel[4, 4](x, attention, position_ids, indptr, indices, last_page_len, cache_location, out,
+                 **head_args, **weights)
 except Compiled:
     pass
 if os.environ.get("PRINT_DESC"):
@@ -109,5 +138,7 @@ if os.environ.get("PRINT_DESC"):
     print("DESC OUT", [(name, c.tensors[name].nbytes, tuple(c.tensors[name].shape)) for name in c.output_names])
 files = glob.glob(str(OUT / "cache" / "**" / "*.compiled.axmodel"), recursive=True)
 assert len(files) == 1, files
-shutil.copy(files[0], OUT / "qwen35_decode_t1.axmodel")
+dst = OUT / "qwen35_decode_t1.axmodel"
+shutil.copy(files[0], dst)
+print("fixed:", board_io.fix(str(dst)), flush=True)
 print("compiled", files[0], os.path.getsize(files[0]))

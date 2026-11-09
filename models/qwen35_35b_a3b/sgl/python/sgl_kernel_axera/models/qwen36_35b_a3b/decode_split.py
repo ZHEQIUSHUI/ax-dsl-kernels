@@ -14,6 +14,7 @@ from axnn.dsl import parallel as axd
 from sgl_kernel_axera.models.weights import block_arguments, block_stages, block_layer
 
 from sgl_kernel_axera.attention.gdn import GDNKernel
+from sgl_kernel_axera.attention.head35 import combined_head_gated
 from sgl_kernel_axera.attention.flash_attn import (
     ATTENTION_WEIGHT_NAMES,
     decode_paged_kv_shared_kv_kernel,
@@ -23,6 +24,8 @@ from sgl_kernel_axera.moe.m_qwen3 import moe_kernel_expert_parallel_v2_scf
 
 
 _DECODE_SKIP = {s for s in os.environ.get("DECODE_SKIP", "").split(",") if s}
+# DEC35A_HEAD=0 builds the plain decode ABI (no merged output head) for per-item timing.
+_MERGE_HEAD = os.environ.get("DEC35A_HEAD", "1") not in ("", "0")
 
 
 def decode_qwen35_blocks_split(
@@ -36,6 +39,13 @@ def decode_qwen35_blocks_split(
     output,
     layout,
     mrope_section,
+    head_on=None,
+    norm_w=None,
+    w_lm=None,
+    s_lm=None,
+    ids=None,
+    top_logits=None,
+    logits=None,
     **weights,
 ):
     input_banks = {value.name: value for value in weights.values()}
@@ -109,7 +119,18 @@ def decode_qwen35_blocks_split(
             axd.sub(current)
         ax.dsl.move(current[:, owned], r=hidden)
     ax.dsl.store(hidden, r=output[:, owned])
-    return output
+    if not _MERGE_HEAD:
+        # Localization build: the plain decode ABI (per-item timing attribution).
+        return output
+    # The merged head needs the whole final hidden row on every core: publish
+    # it once and run the released combined head behind a runtime gate.
+    final_hidden = ax.dsl.create_tensor(x.shape, x.dtype, ax.MemoryType.SHARED_OCM,
+                                        name="decode_final_hidden")
+    ax.dsl.move(hidden, r=final_hidden[:, owned])
+    axd.pub(final_hidden)
+    axd.sub(final_hidden)
+    combined_head_gated(final_hidden, head_on, norm_w, w_lm, s_lm, ids, top_logits, logits)
+    return output, ids, top_logits, logits
 
 
 @torch.no_grad()
