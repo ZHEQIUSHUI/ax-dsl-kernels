@@ -36,6 +36,22 @@ shape). `scripts/make_manifest.py` turns it into the adapter's `manifest.json`.
 
 ## Build
 
+### dec35a toolchain
+
+All dec35a decode kernels are compiled with the perf35d tip axnn pinned at
+`d7ed1eaa0e92a2820c3c29a07eff9989f874e9c3`
+(`/data/junda/work/npu-perf35d-tip/axnn`, tree
+`874ca2a1dbbab436e95244f3e953e93d8f8100f9`). It is bit-identical to the
+released compiler output and is 40-55 us faster on the 40-layer 4k kernel:
+
+```sh
+scripts/build_dec35a.sh /data/junda/work/qsmall/mtp35h/pack40_rel64_fp8 out_dec35a
+```
+
+The 40-layer 64-page artifact is 11,091,649 bytes, md5
+`60213dd63baed74a2b663da0718bc4d9`; its 4k and 16k board outputs are
+byte-identical to the released `sgl35_decode16k.axmodel`.
+
 The build environment is the npu-sgl venv plus the npu-sgl36 worktree:
 
 ```sh
