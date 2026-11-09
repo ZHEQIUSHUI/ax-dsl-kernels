@@ -43,6 +43,7 @@ _QKV_WEIGHT_OC_TILE = 128
 _QKV_WEIGHT_IC_LOAD_TILE = 1024
 _KV_PROJECTION_TOKEN_TILE = 128
 _PAGE_UNROLL_FACTOR = int(os.environ.get("PAGED_ATTN_PAGE_UNROLL", "1"))
+_PAGED_HISTORY_UNROLL = max(1, int(os.environ.get("PAGED_HISTORY_UNROLL", "4")))
 _PACKED_FP4_WEIGHT_TYPENAMES = frozenset(("MXFP4_X2", "NVFP4_X2"))
 _ATTENTION_OC_TILE = 64
 _PROJECTION_WEIGHT_OC_LOAD_TILE = 512
@@ -2139,15 +2140,13 @@ def paged_attention_history(
     accumulator = ax.dsl.zeros((1, query_head_count, head_dim), dtype=q.dtype)
     page_index = ax.dsl.zeros((1,), dtype=ax.int32)
     range_start = ax.dsl.full((1,), dtype=ax.int32, fill_value=page_offset)
-    range_step = ax.dsl.full((1,), dtype=ax.int32, fill_value=2)
+    one_i32 = ax.dsl.from_numpy(np.array([1], dtype=np.int32))
+    two_i32 = ax.dsl.from_numpy(np.array([2], dtype=np.int32))
+    four_i32 = ax.dsl.from_numpy(np.array([4], dtype=np.int32))
+    six_i32 = ax.dsl.from_numpy(np.array([6], dtype=np.int32))
 
-    def history_page_body(
-        page_index,
-        max_state,
-        normalizer,
-        accumulator,
-    ):
-        physical_page = gather_rows(paged_kv_indices, page_start + page_index, dim=0, banks=banks)
+    def history_page(gather_page_index, mask_page_index, max_state, normalizer, accumulator):
+        physical_page = gather_rows(paged_kv_indices, page_start + gather_page_index, dim=0, banks=banks)
         k_partitions, v_partitions = _gather_history_page_tiles(
             paged_kv_cache,
             physical_page,
@@ -2162,7 +2161,7 @@ def paged_attention_history(
             dtype=q.dtype,
         )
         tail_mask = _history_tail_mask(
-            page_index,
+            mask_page_index,
             slot_positions,
             page_size_scalar,
             valid_kv_len,
@@ -2179,12 +2178,34 @@ def paged_attention_history(
             state_scores,
             tail_mask=tail_mask,
         )
-        return (
-            max_state,
-            normalizer,
-            accumulator,
-        )
+        return max_state, normalizer, accumulator
 
+    # A tail mask is required to make an unused trailing page harmless; the
+    # decode caller always supplies the runtime history length.
+    unroll = _PAGED_HISTORY_UNROLL if valid_kv_len is not None else 1
+    last_i32 = ax.dsl.sub(page_count, one_i32)
+    if unroll == 1:
+        def history_page_body(page_index, max_state, normalizer, accumulator):
+            return history_page(page_index, page_index, max_state, normalizer, accumulator)
+        range_step = ax.dsl.full((1,), dtype=ax.int32, fill_value=2)
+    elif unroll in (2, 4):
+        offsets = (None, two_i32) if unroll == 2 else (None, two_i32, four_i32, six_i32)
+
+        def history_page_body(page_index, max_state, normalizer, accumulator):
+            # This core owns page_index, +2, +4, ...: each extra page keeps the
+            # same per-core order as the unrolled loop.  Clamp the gather to
+            # the last valid page and let that page's tail mask zero a whole
+            # page when its logical index is past the history.
+            for offset in offsets:
+                logical = page_index if offset is None else ax.dsl.add(page_index, offset)
+                gather = ax.dsl.minimum(logical, last_i32)
+                max_state, normalizer, accumulator = history_page(
+                    gather, logical, max_state, normalizer, accumulator
+                )
+            return max_state, normalizer, accumulator
+        range_step = ax.dsl.full((1,), dtype=ax.int32, fill_value=2 * unroll)
+    else:
+        raise AssertionError(f"unsupported PAGED_HISTORY_UNROLL={unroll}")
     # Page bounds and the page/head ownership offset remain runtime loop inputs.
     history_results = ax.dsl.range(
         page_index,
