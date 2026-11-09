@@ -150,6 +150,11 @@ def combined_head(hidden, norm_w, w, s, ids, top_logits, out, cores=4, rows=1):
 
 def combined_head_gated(hidden, head_on, norm_w, w, s, ids, top_logits, out, cores=4, rows=1):
     """Run :func:`combined_head` only when ``head_on`` is non-zero."""
+    # The control-flow condition is consumed by the scheduler, not by an op in
+    # the branch: stage it in OCM so a zero runtime value really skips the
+    # whole projection (a DDR operand was observed to take the true branch).
+    gate = ax.dsl.load(head_on)
+
     def head_true(cond, hv, nw, wv, sv, iv, ol, ov):
         combined_head(hv, nw, wv, sv, iv, ol, ov, cores=cores, rows=rows)
         return cond, hv, nw, wv, sv, iv, ol, ov
@@ -157,5 +162,5 @@ def combined_head_gated(hidden, head_on, norm_w, w, s, ids, top_logits, out, cor
     def head_false(*args):
         return args
 
-    ax.dsl.if_op(head_on, None, head_true, head_false, head_on, hidden, norm_w, w, s, ids,
+    ax.dsl.if_op(gate, None, head_true, head_false, gate, hidden, norm_w, w, s, ids,
                  top_logits, out)
