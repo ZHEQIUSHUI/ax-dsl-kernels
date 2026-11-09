@@ -22,6 +22,9 @@ from sgl_kernel_axera.attention.flash_attn import (
 from sgl_kernel_axera.moe.m_qwen3 import moe_kernel_expert_parallel_v2_scf
 
 
+_DECODE_SKIP = {s for s in os.environ.get("DECODE_SKIP", "").split(",") if s}
+
+
 def decode_qwen35_blocks_split(
     x,
     attention,
@@ -55,7 +58,11 @@ def decode_qwen35_blocks_split(
             activation = ax.dsl.create_tensor(
                 x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"attention_handoff_{block}_{phase}"
             )
-            if phase < 3:
+            if "attention" in _DECODE_SKIP or ("gdn" in _DECODE_SKIP and phase < 3) or (
+                "attn" in _DECODE_SKIP and phase == 3
+            ):
+                ax.dsl.move(current, r=activation)
+            elif phase < 3:
                 GDNKernel.func(
                     current.reshape(1, 1, -1),
                     None,
@@ -92,7 +99,12 @@ def decode_qwen35_blocks_split(
             axd.pub(activation)
             axd.sub(activation)
             current = ax.dsl.create_tensor(x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"moe_handoff_{block}_{phase}")
-            moe_kernel_expert_parallel_v2_scf.func(activation, output_ax=current, banks=banks, **moe_weights)
+            if "moe" in _DECODE_SKIP:
+                ax.dsl.move(activation, r=current)
+            else:
+                if "shared" in _DECODE_SKIP:
+                    moe_weights = dict(moe_weights, shared_expert_gate=None)
+                moe_kernel_expert_parallel_v2_scf.func(activation, output_ax=current, banks=banks, **moe_weights)
             axd.pub(current)
             axd.sub(current)
         ax.dsl.move(current[:, owned], r=hidden)
