@@ -559,6 +559,8 @@ max / ratio / 累加，而单页循环是两次独立的 online-softmax 更新�
   与 3 个输出（`hnext/hraw/kv` 1 GiB）的 shape/dtype/bytes 与 manifest 一致。
 - decode-u4：沿用 §6.4 的 `cand4/kernels` 产物；三条路径在板上合成 `cand_full/kernels`（manifest 名不变，
   只替换三个 `.axmodel`）。
+- 构建成本：verify4-u4 在 4090 上约 **1 h 45 min**（前端 2 个 phase + 后端 op 串行化/调度/仿真），
+  峰值 RSS ~100 GB；产物 58.8 MB（发布 57.1 MB）。mtp.t1-u4 约 16 min。发布包只换文件，无运行期额外内存。
 
 **verify4 历史页曲线**（真实 verify 4k 输入；nblk 64/256/512/1024 为页数等价输入；每点 30 runs，
 release/u4 交错各 3 对，板温 45–46 °C）：
