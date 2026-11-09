@@ -9,12 +9,12 @@ mkdir -p "$O"
 export LD_LIBRARY_PATH=/opt/lib:$R/bin
 export GGML_AXERA_PROF=0
 case "$MODE" in
-  plain)  KDIR=$R/kernels_plain; SPEC=""; ENVS="" ;;
-  forced) KDIR=$R/kernels_mtp; SPEC="--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling greedy"; ENVS="LLAMA_SPEC_ADAPTIVE=0" ;;
-  adapt)  KDIR=$R/kernels_mtp; SPEC="--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling greedy"; ENVS="LLAMA_SPEC_GATE_DEBUG=0 LLAMA_SPEC_STRUCT_EXTRA=翻译,译文,translate,列出,列表,list" ;;
+  plain)  SPEC=""; ENVS="" ;;
+  forced) SPEC="--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling greedy"; ENVS="LLAMA_SPEC_ADAPTIVE=0" ;;
+  adapt)  SPEC="--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling greedy"; ENVS="LLAMA_SPEC_SAMPLE_DORMANT=1 LLAMA_SPEC_GATE_DEBUG=0 LLAMA_SPEC_STRUCT_EXTRA=翻译,译文,translate,列出,列表,list" ;;
   *) echo "bad mode $MODE"; exit 2 ;;
 esac
-export GGML_AXERA_KERNEL_DIR=$KDIR
+export GGML_AXERA_KERNEL_DIR=$R/kernels
 env $ENVS "$R/bin/llama-server" -m "$R/gguf/qwen3.5-2b-q8_0.gguf" -ngl 99 -c 16384 -b 4096 -ub 4096 \
   -np 1 --cache-ram 0 --jinja --chat-template-file "$R/chat_template.jinja" \
   --reasoning off -lv 4 --host 127.0.0.1 --port "$PORT" $SPEC > "$O/server.log" 2>&1 &

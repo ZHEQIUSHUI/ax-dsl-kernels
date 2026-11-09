@@ -203,3 +203,12 @@ not the native-MXFP4 quality number above.
 
 `run.sh` sets `LD_LIBRARY_PATH=/opt/lib:$PWD/bin` and `GGML_AXERA_KERNEL_DIR=$PWD/kernels`. Prompts for this release
 should stay within the 16k context.
+
+## Optional MTP kernels
+
+The optional MTP overlay adds five files to the same `kernels/` directory: the four-row verify group, the MTP
+single-token and 256-row prompt kernels, the draft-vocabulary head and the four-row verification head (plus their
+layouts and `draft_vocab.i32`). `add_mtp_manifest.py` merges their roles into the single `manifest.json` with
+`"optional": true`; an MTP-off process therefore loads only the six release roles and keeps the released decode and
+prefill paths, including for a four-row `-ub 4` batch. The verify roles are selected only by the host's explicit
+speculative-verification marker (or by the MTP draft graph), never by row count alone.
