@@ -6,9 +6,10 @@
 kernel 源：`ax-dsl-kernels/models/qwen38_27b`（分支 `perf27d`，base `b60fc30`）；
 host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
 
-状态：**测量完成，KV 原型已验证**。已完成理论下限、上下文曲线、五段拆解、verify4/MTP/输出头、
-实现审阅；`KV_UNROLL=2` 已全量编译、4k 数值逐 bit 相同、4k–256k 曲线与 64k/120k 端到端实测完成。
-剩余：MTP 的 verify/t1 移植、PPL/needle 全量门禁。
+状态：**测量完成，逐 bit 的 KV 原型（u4）已验证**。理论下限、上下文曲线、五段拆解、verify4/MTP/输出头、
+实现审阅全部完成；`KV_UNROLL=4`（两页预取 + 逐页顺序更新）已全量编译，4k dump 逐 bit、4k–256k 曲线、
+64k/120k 端到端计时、以及贪心/needle/PPL `-ub 1` 门禁全部通过。
+剩余：把同一形态移植到 verify4/MTP（并先解决发布栈自身的 run-to-run 非确定性，见 §6.7）。
 
 ---
 
@@ -16,7 +17,7 @@ host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
 
 - 发布 plain decode 的固定成本约 **16.66 ms/group（4 group/token）**，即 **66.6 ms/token 的 kernel 时间**；
   `lm_head` 实测 3.26 ms、host 约 2 ms，合计与发布 4k 13.5–13.8 tok/s（72–74 ms/token）一致。
-- 长上下文的唯一显著增量是 **KV 历史页扫描**：实测 **29.2 µs / 256-token page / group**（= **0.117 ms / cached token**），
+- 长上下文的唯一显著增量是 **KV 历史页扫描**：实测 **29.2 µs / 256-token page / group**（4 group 合计 **0.117 ms / 256-token page**，即 **0.456 µs / cached token**），
   即 **7.3 µs/page-layer**；每 page-layer 读 512 KiB，边际有效带宽只有 **~72 GB/s**，
   约为无历史整组实测 **198.6 GB/s**（3.234 GB / 16.67 ms）的 **36%**，或 MLP 段 **218 GB/s** 的 **33%**。
 - 换算成每 token：4k **1.9 ms（2.7%）**、64k **29.5 ms（30.6%）**、120k **54.6 ms（45.1%）**。
@@ -33,9 +34,12 @@ host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
   （35B 同法测得固定约 3 µs），且页循环无展开/无显式预取重叠；
   4 核按页号 `c, c+4, ...` 切分，每核仍对全部 24 个 Q head 做 score/value（4× 冗余计算），
   但 KV 字节没有重复读。verify4 每页只读一次，4 行共享同一页；KV 读不随行数翻倍，计算随行数增加。
-- **原型已实测**：`KV_UNROLL=2`（两页/迭代）把页边际 **29.17 → 18.97 µs/nblk/group（−35%）**、
-  有效带宽 **71.9 → 110.5 GB/s**；4k 真实输出**逐 bit 相同**；
-  端到端 plain **64k 9.60 → 10.64 tok/s（93.96 ms）**、**120k 7.60 → 8.85 tok/s（112.96 ms）**。
+- **原型已实测（推荐形态 u4）**：`KV_UNROLL=4`（两页预取、逐页顺序更新）把页边际
+  **29.17 → 19.91 µs/nblk/group（−31.8%）**，有效带宽 **71.9 → 105.4 GB/s**；因为算子/顺序与发布完全相同，
+  4k dump **逐 bit 相同**、64k/120k 贪心**逐字相同**、PPL `-ub 1` 完全一致（10.9699）。
+  端到端 plain **64k 103.74 → 94.76 ms（9.64 → 10.55 tok/s）**、**120k 131.69 → 115.58 ms（7.59 → 8.65 tok/s）**。
+- 更激进的 `KV_UNROLL=2`（两页合并 softmax）再快 0.6–2.6 ms，但改了 fp 结合顺序，120k 贪心会分叉，
+  **只作对照、不作发布候选**。两种形态都**不改善 MTP**（verify/t1 是另外两份循环）。
   详见 §6。
 
 ---
@@ -117,7 +121,7 @@ host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
 | 256k | 1024 | 46.55 | +0.01 | 29.2 µs |
 
 拟合：**t(nblk) = 16.674 ms + 0.029165 ms × nblk**（R² = 0.99999）。
-4 group/token，所以 KV 边际 = **0.1168 ms / cached token**（全模型）。
+4 group/token，所以 KV 边际 = **0.1168 ms / 256-token page**（全模型 4 group），即 **0.456 µs / cached token**。
 
 ### 2.3 隔离历史扫描：`nblk=0`
 
@@ -398,7 +402,7 @@ attention 的 0.26 ms/group 里包含 score/value 的 4× 冗余计算（每核�
 
 - 页边际 **29.17 → 18.97 µs/nblk/group（−35.0%）**；有效带宽 **71.9 → 110.5 GB/s**。
 - 固定部分不变（16.734 vs 16.674，差在温度/测量噪声内）；收益全部来自每页固定/依赖开销的摊薄。
-- 每 cached token 的 KV 成本：**0.1167 → 0.0759 ms（−0.0408 ms/token）**。
+- 每 256-token page 的 KV 成本（4 group 合计）：**0.1167 → 0.0759 ms**（**−0.0408 ms/page = −0.159 µs/cached token**）。
 - 每 token 省：**4k 0.65、16k 2.6、64k 10.4、120k 19.1、128k 20.9 ms**。
 - 代价：全量 G=16 编译从 ~5 min 涨到 ~75 min（`SIM=0` 直接编）；模型 49.7 → 51.8 MB。运行期无额外权重/显存。
 
@@ -409,64 +413,73 @@ attention 的 0.26 ms/group 里包含 score/value 的 4× 冗余计算（每核�
 
 | 排序 | 改法 | 预计省 ms/token（4k / 64k / 120k） | 改哪里 | 工作量 | 风险 | 可靠性 |
 |---:|---|---|---|---|---|---|
-| **1** | **KV 两页展开（已做出原型）** | **0.65 / 10.4 / 19.1**（实测） | `attention_split_qa_u2` | M（已完成） | 低：4k 真实输入逐 bit 相同；长上下文数值待 e2e | **可靠（实测）** |
-| 2 | 两页相邻页 + 单次 1 MiB gather（`KV_UNROLL=3`） | 目标比 #1 再省 10–25%（64k 1–2.5 / 120k 2–5） | `kv_page2` + `attention_split_qa_u3` | M（已实现，编译中） | 低–中：多页 reshape/scale 形状 | 推测 |
-| 3 | 把同样的两页展开移植到 verify4 rows | MTP：120k ~21 ms/round；64k ~11 ms/round | `attention_split_qa_rows` | M | 低（同数学，R=4G 行） | 由 verify 32.4 µs/nblk 的 35% 推得 |
-| 4 | `mtp.t1` 的 bf16 页也用两页展开 | MTP：120k ~4 ms/round；64k ~2 ms/round | `mtp/mtp_kernel.py` | S–M | 低 | 由 8.17 µs/nblk、1 MiB/page 推得 |
+| **1** | **KV 两页预取 + 逐页顺序更新（`KV_UNROLL=4`，逐 bit）** | **0.59 / 9.4 / 17.3（实测）** | `attention_split_qa_u4` | M（已完成） | **低：4k dump 逐 bit 相同；64k/120k 贪心逐字相同** | **可靠（实测）** |
+| 1b | 两页合并 softmax（`KV_UNROLL=2`，再快 0.6–2.6 ms） | 0.65 / 10.4 / 19.1（实测） | `attention_split_qa_u2` | M（已完成） | 中：改了 fp 结合顺序，120k 贪心会分叉 | 可靠（实测），**不建议发布** |
+| 2 | 两页相邻页 + 单次 1 MiB gather（`KV_UNROLL=3`） | 目标再 10–25%（u4 之上 64k 1–2.5 / 120k 2–5） | `kv_page2` + `attention_split_qa_u3` | M（已实现，编译失败） | 中：页→核映射改变，跨核归约顺序也变，**不可能逐 bit** | 推测 |
+| 3 | 把 u4 的两页预取移植到 verify4 rows | MTP：120k ~17 ms/round；64k ~9 ms/round | `attention_split_qa_rows` | M | 低（同数学，R=4G 行） | 由 verify 32.4 µs/nblk 的外推 |
+| 4 | `mtp.t1` 的 bf16 页也用两页预取 | MTP：120k ~3.5 ms/round；64k ~2 ms/round | `mtp/mtp_kernel.py` | S–M | 低 | 由 8.17 µs/nblk、1 MiB/page 外推 |
 | 5 | verify4 `ssnap` 减半/按需 | MTP：~1.5 ms/round（604 MB/round 的一半） | `verify_group_m4.py` + host | S–M | 低–中（rollback 数值） | 由字节数推得 |
 | 6 | GDN 分支（179 GB/s + 串行 recurrent） | 上限 3.2（全 ctx）；实际可能 1–2 | GDN recurrent/conv 调度 | L | 中（数值） | 推测（0.80 ms/group 差额实测） |
 | 7 | 去掉每核 4× 冗余 score/value | decode ≤1.0；verify4 页成本 8.1→7.3 µs | 页/头 2D 切分 + partial 交换 | M–L | 中 | 推测 |
 | 8 | 页大小 256→512 | 在 #1 之后再省 10–20% 扫描 | host 页表 + pack + prefill | L | 高（ABI/页表全改） | 推测，不叠加 #1 的全部收益 |
 
-### 6.3 端到端预测（含 lm_head 与 host）
+### 6.3 端到端实测（含 lm_head 与 host；同包、同输入、同温成对跑）
 
-以实测 kernel 时间 + 实测 lm_head 3.26 ms + 实测 host 差值为准（不是只算 kernel）：
+候选 `cand4/kernels/`：其余文件全部 symlink 到发布 kernels，唯一替换是 decode group 的
+`qwen38_27b_group16_..._kvf8_ks.axmodel` → `KV_UNROLL=4`（同 manifest、同 GGUF、同 prompt、同 seed）。
 
-| 场景 | 现状（实测） | 加 #1 后（预测） | 提升 |
-|---|---:|---:|---:|
-| plain 4k | 73.8 ms / 13.58 tok/s | 73.2 ms / 13.66 tok/s | +0.6% |
-| plain 64k | **104.17 ms / 9.60 tok/s** | **94.3 ms / 10.60 tok/s**（实测 93.96 / 10.64） | **+10.8%** |
-| plain 120k | **131.54 ms / 7.60 tok/s** | **112.7 ms / 8.87 tok/s**（实测 112.96 / 8.85） | **+16.4%** |
-| plain 128k | ~136.5 ms / 7.33 tok/s | ~115.9 ms / 8.63 tok/s | +17.7% |
-| MTP 64k（本轮接受率） | 89.4 ms / 11.19 tok/s | **不变**（verify/t1 未改） | — |
-| MTP 120k（本轮接受率） | 102.7 ms / 9.74 tok/s | **不变**（verify/t1 未改） | — |
-| MTP 64k（若移植 #3+#4） | 89.4 ms | ~81.5 ms / 12.3 tok/s | +9.8% |
-| MTP 120k（若移植 #3+#4） | 102.7 ms | ~89.7 ms / 11.15 tok/s | +14.5% |
-
-> MTP 的两行预测按本轮 book_en 的真实接受率（64k 1.723 token/round、120k 1.918 token/round）折算，
-> 并且假设 verify/t1 的页边际同样降 35%；发布口径（17.9/13.6）的接受率不同，绝对 tok/s 会更高，
-> 但相对提升比例由 verify/t1 的 KV 占比决定。**#1 本身不会改善 MTP**：decode 的 `attention_split_qa`
-> 与 verify 的 `attention_split_qa_rows`、MTP 的 `attention_split_qa_pre` 是三份独立循环。
-
-### 6.4 端到端实测（候选 kernel，只替换 decode group，发布目录未改）
-
-候选：`cand/kernels/` 全部 symlink 到发布 kernels，唯一替换是
-`qwen38_27b_group16_..._kvf8_ks.axmodel` → `KV_UNROLL=2` 原型（同 manifest、同 GGUF、同 prompt）。
-
-| 场景 | 发布 kernel | 候选 kernel | 变化 | 板温 |
+| 场景 | 发布 kernel | u4 候选 | 变化 | 板温 |
 |---|---:|---:|---:|---:|
-| plain 64k（64,562 tok） | 104.17 ms / 9.60 tok/s | **93.96 ms / 10.64 tok/s** | **+10.8%** | 42.1→51.8 °C |
-| plain 120k（119,784 tok） | 131.54 ms / 7.60 tok/s | **112.96 ms / 8.85 tok/s** | **+16.4%** | 48.8→51.8 °C |
-| greedy 64k, 16 tok | 105.00 ms/tok | 95.05 ms/tok | +10.5% | 高热 |
-| greedy 120k, 12 tok | 见下 | 见下 | 见下 | 高热 |
+| plain 64k（64,562 tok，63 runs） | 103.74 ms / 9.64 tok/s | **94.76 ms / 10.55 tok/s** | **−8.66 ms / +9.4%** | 39.8→51.8 / 51.8→52.6 °C |
+| plain 120k（119,784 tok，63 runs） | 131.69 ms / 7.59 tok/s | **115.58 ms / 8.65 tok/s** | **−16.11 ms / +14.0%** | 52.6→51.8 / 51.8→52.6 °C |
+| greedy 64k，16 tok | 105.00 ms/tok | 95.94 ms/tok | −9.06 ms | 高热 |
+| greedy 120k，12 tok | 132.40 ms/tok | 118.36 ms/tok | −14.0 ms | 52.6→53.3 °C |
 
-- **64k 贪心输出 16 token 与发布逐字相同**（`diff` 无差异）；采样模式（发布默认 temp=1.0, top_k=20）
-  两边文本不同是随机采样对微小 logit 变化敏感所致，不能用作数值判据。
-- 4k dump 输入（x 真实）的输出已逐 bit 相同（§6.1）；**64k 贪心 16 token 与发布逐字相同**（覆盖多页主循环与 <8 页尾段）；
-  **120k 贪心第 ~8 个 token 起分叉**（u2 的合并 softmax 不是逐 bit，见 §6.6）。
-- 预测与实测差 <0.3%（64k: 94.3 vs 93.96；120k: 112.7 vs 112.96），说明 kernel 级收益可以直接折算到端到端。
+- kernel 级预测 64k −9.4、120k −17.0 ms；实测 −8.66 / −16.11 ms（差 0.7–0.9 ms，约 1%）。
+  64k 的发布跑从 39.8 °C 起步、候选跑从 51.8 °C 起步（约 1–2%），是差额的一部分；host/lm_head 固定项不变。
+- **贪心输出逐字相同**：
+  - 64k（n=16）：发布与 u4 都是 `o say that we have been very happy.\"\n\nIn the effusion of`；
+  - 120k（n=12，`p120k.txt`）：发布与 u4 都是 `24 hours on the road, and he came here but`。
+- **needle 命中**（针在 50% 深度，问 code）：
+  - 64k（n=20）：发布与 u4 都输出 `The secret access code for the museum archive is DAWN-4721.`
+  - 120k（n=16）：发布与 u4 都输出 `The secret access code for the museum archive is DAWN-472`（n 截断）。
+- **4k dump 输入**：发布 / u2 / u4 的 `out_out.bin` 全部 md5 `fcfaece6befecf4a0875e36f69334086`（逐 bit）。
+
+### 6.4 u4 的 kernel 曲线（与发布/u2 同温 A/B/C，20 runs，39–43 °C）
+
+| ctx | nblk/group | 发布 ms/group | u2 | **u4** | u4−发布 |
+|---:|---:|---:|---:|---:|---:|
+| 4k | 16 | 17.088 | 16.981 | **17.011** | −0.08 |
+| 16k | 64 | 18.524 | 17.919 | **17.994** | −0.53 |
+| 32k | 128 | 20.369 | 19.183 | **19.262** | −1.11 |
+| 64k | 256 | 24.086 | 21.624 | **21.808** | −2.28 |
+| 128k | 512 | 31.570 | 26.440 | **26.917** | −4.65 |
+| 256k | 1024 | 46.491 | 36.124 | **37.075** | −9.42 |
+
+拟合（µs/group，残差 ≤0.04 ms）：
+
+- 发布 `16.621 + 29.170 × nblk`（71.9 GB/s）
+- u2 `16.677 + 18.992 × nblk`（110.5 GB/s）
+- **u4 `16.692 + 19.905 × nblk`（105.4 GB/s，−31.8%）**
+
+u4 只比 u2 慢 4.8%（页面边际 19.905 vs 18.992 µs），即“把两页的 softmax 分开算”只花掉 0.9 µs/页，
+却换回与发布逐 bit 相同。固定部分三者相同（16.62–16.69 ms）。
 
 ### 6.5 原型状态与后续
 
-- `KV_UNROLL=2`：已实现、已全量编译、真实 4k 数值逐 bit 相同、4k–256k 曲线已测（§6.1）。
-- `KV_UNROLL=3`（相邻两页 + 单次 gather）：已实现，但编译在 `kv_page2` 的 2 元素动态 index
-  （`index_select` 后 reshape）处失败（`AssertionError: size 2 cannot explode into 512`）；
-  修法是用 `create_tensor((2,), int32)` + 两次 `move` 构造索引，需再花 ~75 min 全量编译，
-  本轮未继续。u2 已拿到 −35%，u3 只是同方向上的增量。
-- 移植到 verify4 rows / mtp.t1：尚未实现；按 #3/#4 的预测需要同样的两页 body 各复制一份。
-- 端到端：正在用候选 kernel（只替换发布包的 decode group，不改发布目录）跑真实 64k/120k 计时。
-
----
+- **`KV_UNROLL=4`（u4）：推荐形态**。已全量编译（52.8 MB，前端 14 min + 后端 60 min）；
+  构建：`KV_UNROLL=4 SIM=0 ./build_variants.sh none builds/u4_g16 16`，产物
+  `builds/u4_g16/qwen38_27b_group16_prof_none_u4.axmodel`（板上按 manifest 名放到 `cand4/kernels/`）。
+  它的 IO 与 u2 完全一致、与发布只差 MXFP4 输入的 dtype/shape 元数据（字节数完全相同 3,236,250,254 in / 2,185,979,904 out）；
+  已用它跑过 4k dump 逐 bit、64k/120k 贪心逐字、needle 64k/120k 命中、PPL `-ub 1` 完全一致（见 §6.7），以及 4k–256k 曲线（§6.4）。
+- `KV_UNROLL=2`（u2）：更快的对照（再多 0.6–2.6 ms），但改了 fp 结合顺序，**不作发布候选**。
+- `KV_UNROLL=3`（相邻两页 + 单次 gather）：实现后编译失败（`kv_page2` 的 2 元素动态 index
+  reshape 报 `size 2 cannot explode into 512`）；且它改变页→核映射，跨核归约顺序也变，**不可能逐 bit**，
+  因此不再作为发布方向。
+- 移植到 verify4 rows / mtp.t1：尚未实现（#3/#4）。注意本轮发现 verify 路径本身有 run-to-run 非确定性（§6.7），
+  移植前应先定位。
+- PPL：`-ub 1`（decode 路径）发布与 u4 都是 **10.9699**；`-ub 4`（verify 路径，未改）发布自己 3 次跑出
+  10.9176 / 10.9433 / 10.9756，u4 一次 10.9955——**verify 路径的非确定性是发布就有的**。
 
 ### 6.6 120k 贪心分叉：u2 的合并 softmax 不是逐 bit；u4 改为“两页预取 + 逐页顺序更新”
 
@@ -505,15 +518,43 @@ max / ratio / 累加，而单页循环是两次独立的 online-softmax 更新�
 - 若要把“真实 120k 历史”搬进 axrun，需要给 `axrun` 加“输出初值从 `seed_<name>.bin` 读入”的开关，
   并 dump 一次 group0 的 4×512 MiB KV（板上剩余空间只有 ~4 GB，需要先腾出 2 GB）。
 
+### 6.7 发布栈自身的 run-to-run 非确定性（新发现，与本次改动无关）
+
+同包、同输入、同参数重复跑，发现两处**发布侧**的非确定性：
+
+1. **120k 首 token 近似并列**：needle prompt（119,822 tok，nblk=469）在 `-n 16` 下重复 3 次，
+   发布输出 2 次 `The secret access code ... DAWN-472`、1 次 `<think> The user is asking ...`；
+   u4 在同样配置下也出现两种输出。`-n 16/-n 20` 的表观差异是采样噪声，不是 n 的作用
+   （热机后 `-n 16` 也会翻成 `<think>`）。
+2. **verify 路径**：`llama-perplexity -c 512 --chunks 4 -ub 4`（走 `decode.verify`，本改动**未改**）
+   连跑 3 次：10.9176 / 10.9433 / 10.9756（PPL 差 0.5%）。同一命令 `-ub 1`（decode 路径）两次都是
+   **10.9699**，完全一致。
+
+结论与风险：
+
+- 这两处都不是 u4 引入的：`-ub 4` 的候选目录里 verify kernel 与发布逐字节相同；120k 首 token 的两种输出
+  发布自己也会出现。
+- 影响：任何“贪心逐字一致”的门禁在**近似并列**处不可靠，需要给出 logit 差或多次采样；
+  长上下文/投机解码的复现性存在发布级风险，建议单独定位（重点怀疑跨核共享 OCM 的部分和在
+  `nblk % 4 == 1` 时页尾不均衡：core0 多一页，`axd.pub/sub` 的到达顺序窗口更大）。
+- 本轮 u4 的门禁用“非近似并列”的位置：64k/120k 普通 prompt 的 16/12 个贪心 token 逐字一致、
+  4k dump 逐 bit、PPL `-ub 1` 完全一致、needle 64k/120k 命中。
+
 ## 7. 待办（按优先级）
 
-1. `KV_UNROLL=2` 端到端：候选 kernel（同 pack，只替换 decode group）跑真实 64k/120k 计时；
-   与发布 `-ub 1/-ub 4` PPL、贪心输出、needle 64k/120k 对照。
-2. 长上下文数值：4k 已逐 bit 相同；还需在真实 64k/120k（nblk 253/468，含 <8 页尾段）上比对输出。
-3. `KV_UNROLL=3`（相邻页单次 gather）编译完成后，同一套 4k–128k 曲线与数值对照。
-4. 把两页 body 移植到 verify4 rows 与 mtp.t1，测 MTP 端到端（按 #3/#4 预测 ~+10–15%）。
+1. **移植 u4 到 verify4 rows / mtp.t1**：同形态（两页预取 + 两页顺序更新，或按 R=4G 行改成分块预取），
+   测 MTP 端到端；按 §6.2 #3/#4 预计 MTP 64k +9–10%、120k +14%。移植前先定位 §6.7 的 verify 非确定性，
+   否则验收会被它干扰。
+2. **发布栈非确定性定位**（§6.7）：120k 首 token 在近似并列处 2/1 翻转、`-ub 4` PPL 3 次差 0.5%。
+   重点检查跨核 `axd.pub/sub` 的部分和交换、`nblk % 4 == 1` 时 core0 多一页的负载不均衡、
+   以及 KV 新行写与页扫描的先后（“zero read back”）是否真是全核可见的顺序。
+3. **真实 120k 历史的 axrun 回放**：给 `axrun` 加 `seed_<out>.bin`（输出初值从文件读入），
+   用 call k-1 的 `out_st/cq/ck/cv/kv` 作 call k 的初值，做一次确定性的逐 bit 对比
+   （板上剩余空间 3.9 GB，需先腾 2 GB 或只 dump 一个 group）。
+4. `KV_UNROLL=3`（相邻页单次 gather）：已实现但编译失败；且改页→核映射 → 跨核归约顺序变，不能逐 bit，
+   仅作为性能上限参考，不投发布。
 5. verify4 `ssnap` 减半（604 MB/round）与 GDN 分支（0.80 ms/group 差额）的进一步定位。
-6. 每阶段 commit + push；最终发布候选需要重跑 PPL/greedy/needle 并更新 manifest。
+6. 发布候选：decode group 换 u4（manifest 名字不变，只换文件），重跑 §6.3 门禁 + 长上下文 tok/s。
 
 ---
 
@@ -523,5 +564,8 @@ max / ratio / 累加，而单页循环是两次独立的 online-softmax 更新�
   （默认关闭的 SKIP / KV_UNROLL=2，`build_variants.sh`）。
 - `64708ea` qwen38_27b: measured five-way decode split; SIM=0 build-only path for prototypes
   （五段拆解、字节/带宽表、o_proj 结论、prof 等价性、SIM=0）。
-- 本节之后：`KV_UNROLL=2` 的 4k 逐 bit 数值 + 4k–256k 曲线 + 端到端预测（见 §6.1/§6.3）。
-  分支 `perf27d`（ax-dsl-kernels）；llama worktree 尚无改动。
+- `e983a8d` qwen38_27b: two-page KV unroll measured (71.9 -> 110.5 GB/s, -35% scan)
+  （u2 曲线 + 端到端预测）。
+- `cb873e9` qwen38_27b: bit-exact two-page KV prefetch (KV_UNROLL=4) and replay-state caveat
+  （u4 源、build_variants 的 SIM=0 产物路径修复、axrun 回放 state=0 的方法学更正）。
+- 本节之后（未单独 commit）：u4 全量编译 + 曲线 + 端到端 + 贪心/needle/PPL 实测，见 §6.3/§6.4/§6.6/§6.7。
