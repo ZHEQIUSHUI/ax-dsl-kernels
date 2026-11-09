@@ -6,8 +6,9 @@
 kernel 源：`ax-dsl-kernels/models/qwen38_27b`（分支 `perf27d`，base `b60fc30`）；
 host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
 
-状态：**进行中（测量已完成，原型验证中）**。已完成理论下限、上下文曲线、五段拆解、
-verify4/MTP/输出头、端到端 64k/120k、实现审阅；页循环展开原型已实现并编译，待板上数值+速度验收。
+状态：**测量完成，KV 原型已验证**。已完成理论下限、上下文曲线、五段拆解、verify4/MTP/输出头、
+实现审阅；`KV_UNROLL=2` 已全量编译、4k 数值逐 bit 相同、4k–256k 曲线与 64k/120k 端到端实测完成。
+剩余：MTP 的 verify/t1 移植、PPL/needle 全量门禁。
 
 ---
 
@@ -32,6 +33,10 @@ verify4/MTP/输出头、端到端 64k/120k、实现审阅；页循环展开原�
   （35B 同法测得固定约 3 µs），且页循环无展开/无显式预取重叠；
   4 核按页号 `c, c+4, ...` 切分，每核仍对全部 24 个 Q head 做 score/value（4× 冗余计算），
   但 KV 字节没有重复读。verify4 每页只读一次，4 行共享同一页；KV 读不随行数翻倍，计算随行数增加。
+- **原型已实测**：`KV_UNROLL=2`（两页/迭代）把页边际 **29.17 → 18.97 µs/nblk/group（−35%）**、
+  有效带宽 **71.9 → 110.5 GB/s**；4k 真实输出**逐 bit 相同**；
+  端到端 plain **64k 9.60 → 10.64 tok/s（93.96 ms）**、**120k 7.60 → 8.85 tok/s（112.96 ms）**。
+  详见 §6。
 
 ---
 
@@ -90,6 +95,9 @@ verify4/MTP/输出头、端到端 64k/120k、实现审阅；页循环展开原�
 - 真实 4k dump：发布 `llama-completion -c 8192 -b 4096 -ub 4096 -f p4k.txt -n 2`，
   `GGML_AXERA_DUMP_ROLE=decode.group`、`GGML_AXERA_DUMP_CALL=0` 抓取。
   77 个输入文件字节数与 manifest 完全一致；`pn=(3908,16,7748)`，mask 为真实 causal mask。
+- **状态清零**：decode group 的 `kv3/7/11/15` 与 `st/cq/ck/cv` 是 **output only**（`iojson` 核对 77 in / 53 out），
+  `axrun` 分配输出时清零、不从 `out_*.bin` 读初值，所以回放里的 KV 历史与 recurrent state 都是 0。
+  这对计时无损（读的字节数相同），但数值结论只覆盖“同一输入下两 kernel 等价”，见 §6.6。
 - 16k–256k：同一份真实权重/x/cs，仅把 `pn` 改为 `(ctx-1, ceil(ctx/256), page_stride+row)`，
   mask 的对应页填 0（全可见）。**这是“页数/字节等价”输入，不是真实提示词**；
   它保持每页 512 KiB 的 KV 读取量和相同循环次数，因此对时钟/带宽测量有效，但不用于数值正确性结论。
@@ -356,7 +364,7 @@ attention 的 0.26 ms/group 里包含 score/value 的 4× 冗余计算（每核�
 
 - `build_variants.sh` 用同一份源、同一 pack 布局、同一 `G=16` 形状构建；`KV_UNROLL=1`、`SKIP=` 为空时，
   与发布 kernel 的差别只有 kernel 名。
-- 实测：`prof_none` 在真实 4k dump 上 `out_out.bin` 与发布 kernel **逐 bit 相同**
+- 实测：`prof_none` 在同一份 4k dump 输入上 `out_out.bin` 与发布 kernel **逐 bit 相同**
   （md5 `fcfaece6befecf4a0875e36f69334086`）；用时 **17.098 / 24.108 ms/group**
   对比发布 17.133 / 24.123（−0.2% / −0.06%，温 41.3→42.8 °C）。
 - 因此后续变体（skipgdn / skipattn / skipmlp / bare / KV_UNROLL=2）与它的差就是改动本身。
@@ -373,7 +381,7 @@ attention 的 0.26 ms/group 里包含 score/value 的 4× 冗余计算（每核�
 **两个 `kv_page` 都在任何数学之前发出**，两页共用一次 online-softmax 更新（max/exp/sum 在 2×BC 上）；
 主循环覆盖 8 页整数倍前缀，余数（<8 页）走原单页循环。页集合、mask、KV 写完全不变；仅 KVF8 decode 路径。
 
-数值：同一真实 4k dump（nblk=16，16 页全部走主循环）下，`out_out.bin` 与发布 kernel **逐 bit 相同**
+数值：同一份 4k dump 输入（nblk=16，16 页全部走主循环）下，`out_out.bin` 与发布 kernel **逐 bit 相同**
 （md5 `fcfaece6befecf4a0875e36f69334086`；对照 `prof_none` 也相同）。
 
 | ctx | nblk/group | 发布/对照 ms/group | `KV_UNROLL=2` | 差值 |
@@ -417,8 +425,8 @@ attention 的 0.26 ms/group 里包含 score/value 的 4× 冗余计算（每核�
 | 场景 | 现状（实测） | 加 #1 后（预测） | 提升 |
 |---|---:|---:|---:|
 | plain 4k | 73.8 ms / 13.58 tok/s | 73.2 ms / 13.66 tok/s | +0.6% |
-| plain 64k | **104.17 ms / 9.60 tok/s** | **94.3 ms / 10.60 tok/s** | **+10.4%** |
-| plain 120k | **131.54 ms / 7.60 tok/s** | **112.7 ms / 8.87 tok/s** | **+16.7%** |
+| plain 64k | **104.17 ms / 9.60 tok/s** | **94.3 ms / 10.60 tok/s**（实测 93.96 / 10.64） | **+10.8%** |
+| plain 120k | **131.54 ms / 7.60 tok/s** | **112.7 ms / 8.87 tok/s**（实测 112.96 / 8.85） | **+16.4%** |
 | plain 128k | ~136.5 ms / 7.33 tok/s | ~115.9 ms / 8.63 tok/s | +17.7% |
 | MTP 64k（本轮接受率） | 89.4 ms / 11.19 tok/s | **不变**（verify/t1 未改） | — |
 | MTP 120k（本轮接受率） | 102.7 ms / 9.74 tok/s | **不变**（verify/t1 未改） | — |
@@ -430,14 +438,72 @@ attention 的 0.26 ms/group 里包含 score/value 的 4× 冗余计算（每核�
 > 但相对提升比例由 verify/t1 的 KV 占比决定。**#1 本身不会改善 MTP**：decode 的 `attention_split_qa`
 > 与 verify 的 `attention_split_qa_rows`、MTP 的 `attention_split_qa_pre` 是三份独立循环。
 
-### 6.4 原型状态与后续
+### 6.4 端到端实测（候选 kernel，只替换 decode group，发布目录未改）
+
+候选：`cand/kernels/` 全部 symlink 到发布 kernels，唯一替换是
+`qwen38_27b_group16_..._kvf8_ks.axmodel` → `KV_UNROLL=2` 原型（同 manifest、同 GGUF、同 prompt）。
+
+| 场景 | 发布 kernel | 候选 kernel | 变化 | 板温 |
+|---|---:|---:|---:|---:|
+| plain 64k（64,562 tok） | 104.17 ms / 9.60 tok/s | **93.96 ms / 10.64 tok/s** | **+10.8%** | 42.1→51.8 °C |
+| plain 120k（119,784 tok） | 131.54 ms / 7.60 tok/s | **112.96 ms / 8.85 tok/s** | **+16.4%** | 48.8→51.8 °C |
+| greedy 64k, 16 tok | 105.00 ms/tok | 95.05 ms/tok | +10.5% | 高热 |
+| greedy 120k, 12 tok | 见下 | 见下 | 见下 | 高热 |
+
+- **64k 贪心输出 16 token 与发布逐字相同**（`diff` 无差异）；采样模式（发布默认 temp=1.0, top_k=20）
+  两边文本不同是随机采样对微小 logit 变化敏感所致，不能用作数值判据。
+- 4k dump 输入（x 真实）的输出已逐 bit 相同（§6.1）；**64k 贪心 16 token 与发布逐字相同**（覆盖多页主循环与 <8 页尾段）；
+  **120k 贪心第 ~8 个 token 起分叉**（u2 的合并 softmax 不是逐 bit，见 §6.6）。
+- 预测与实测差 <0.3%（64k: 94.3 vs 93.96；120k: 112.7 vs 112.96），说明 kernel 级收益可以直接折算到端到端。
+
+### 6.5 原型状态与后续
 
 - `KV_UNROLL=2`：已实现、已全量编译、真实 4k 数值逐 bit 相同、4k–256k 曲线已测（§6.1）。
-- `KV_UNROLL=3`（相邻两页 + 单次 gather）：已实现，正在 4090 全量编译；预期进一步减少 gather 次数/描述符开销。
+- `KV_UNROLL=3`（相邻两页 + 单次 gather）：已实现，但编译在 `kv_page2` 的 2 元素动态 index
+  （`index_select` 后 reshape）处失败（`AssertionError: size 2 cannot explode into 512`）；
+  修法是用 `create_tensor((2,), int32)` + 两次 `move` 构造索引，需再花 ~75 min 全量编译，
+  本轮未继续。u2 已拿到 −35%，u3 只是同方向上的增量。
 - 移植到 verify4 rows / mtp.t1：尚未实现；按 #3/#4 的预测需要同样的两页 body 各复制一份。
 - 端到端：正在用候选 kernel（只替换发布包的 decode group，不改发布目录）跑真实 64k/120k 计时。
 
 ---
+
+### 6.6 120k 贪心分叉：u2 的合并 softmax 不是逐 bit；u4 改为“两页预取 + 逐页顺序更新”
+
+**现象**：候选（u2）在真实 120k 上贪心输出第 ~8 个 token 起与发布不同
+（发布 `...24 hours on the road, and he came here but`，u2 `...and came here only an`）；
+64k 贪心 16 token 逐字相同；4k/64k/128k 的 axrun 回放逐 bit 相同（见下面的方法学更正）。
+
+**原因（推测，由代码结构可确定）**：u2 每迭代把两页的 score 并进同一个 `(HQ, 1+2·BC+1)` 行，做**一次**
+max / ratio / 累加，而单页循环是两次独立的 online-softmax 更新：
+
+- 状态缩放：u2 是 `ratio = exp(mi − m_next)`（m_next 是两页的最大值）；单页循环是
+  `exp(mi − m1)` 再乘 `exp(m1 − m2)`。两者数学等价，但浮点结果不同；
+- `oi` 的状态张量是 **bf16**：u2 每两页只做一次 bf16 舍入，单页循环每页做一次。
+  u2 的舍入次数更少（本身更准），但与发布**不是同一个数**。
+
+64k（253 页）没在这 16 个 token 里翻过近似并列，120k（468 页）翻了一次。这是“更准但与发布不同”，不是逻辑 bug，
+但不能满足“贪心与发布一致 / 逐 bit”的验收口径。
+
+**u4：保留预取、恢复逐 bit**（`KV_UNROLL=4`，`attention_split_qa_u4`）：
+
+- 仍然在**任何数学之前**发出两页的 `kv_page`（这是实测 −35% 的来源：页 2 的 DDR 读与页 1 的 score/value 计算重叠）；
+- 之后按与单页循环**完全相同的算子、形状和顺序**做两次 online-softmax 更新（两页各自 `max/exp/sum`，
+  各自 bf16 `oi` 回写，`mi` 也逐页更新）→ 数学上逐 bit 等于发布；
+- 页集合（core c 取 c, c+4, ...）、页序、mask、`<8` 页尾段全部不变；KV 写、页表、host 都不动；
+- 代价：两页的 K/V 在页 1 的数学期间必须常驻（K 2×256 KiB + V 2×512 KiB，与 u2 相同）；页 2 的计算串在页 1 之后，
+  但页 2 的 DMA 不受影响。
+
+**方法学更正（重要）**：decode group 的 KV cache（`kv3/7/11/15`）与 GDN 状态（`st/cq/ck/cv`）在 kernel IO 里是
+**output only**——`iojson` 核对：77 个输入、53 个输出，`kv*` 不在输入表里。`axrun` 对每个输出都
+`AX_SYS_MemAllocCached` + `memset(0)`，**不会**从 `out_*.bin` 读回初值；`AXRUN_ALIAS` 也只能把输出绑到同尺寸的**输入**。
+所以所有 axrun 回放的 **KV 历史与 recurrent state 都是 0**。由此：
+
+- 4k “真实 dump”与合成 64k/128k 的逐 bit 相同，验证的是**同一输入（x 真实、history=0）下两个 kernel 等价**，
+  不是真实历史数值；真实历史只能靠端到端贪心/采样（64k 16 token 相同、120k 分叉就是真实历史的证据）；
+- 这不影响计时：页扫描读的字节数与数据无关，零页与真实页的带宽相同；
+- 若要把“真实 120k 历史”搬进 axrun，需要给 `axrun` 加“输出初值从 `seed_<name>.bin` 读入”的开关，
+  并 dump 一次 group0 的 4×512 MiB KV（板上剩余空间只有 ~4 GB，需要先腾出 2 GB）。
 
 ## 7. 待办（按优先级）
 

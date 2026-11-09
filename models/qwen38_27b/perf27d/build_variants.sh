@@ -14,7 +14,7 @@ SKIP=$skip KV8=2 NAMESFX=_prof_${skip}_g$G KVX=1 DEC_SPLIT=1 LMAX=262144 STEPS=1
   DUMP=$out/o nice python "$D/decode/q35_group.py" "$out/pack" > "$out/build.log" 2>&1 &
 p=$!
 while kill -0 $p 2>/dev/null; do
-  if ls "$out"/o/grp/cache/group_kernel.*.compiled.axmodel >/dev/null 2>&1; then
+  if ls "$out"/o/grp/cache/group_kernel.*.compiled.axmodel "$out"/o/grp/compiled.axmodel >/dev/null 2>&1; then
     sleep 30
     kill -TERM $p 2>/dev/null
     break
@@ -22,5 +22,5 @@ while kill -0 $p 2>/dev/null; do
   sleep 10
 done
 wait $p 2>/dev/null || true
-f=$(ls -t "$out"/o/grp/cache/group_kernel.*.compiled.axmodel 2>/dev/null | head -1)
-if [ -n "$f" ]; then cp "$f" "$out/qwen38_27b_group${G}_prof_${skip}_u${KV_UNROLL:-1}.axmodel"; echo "DONE skip=$skip G=$G u=${KV_UNROLL:-1} rc=0 $(( $(date +%s) - s ))s $f" >> "$out/build.log"; else echo "FAILED skip=$skip G=$G $(( $(date +%s) - s ))s" >> "$out/build.log"; fi
+f=$(ls -t "$out"/o/grp/cache/group_kernel.*.compiled.axmodel "$out"/o/grp/compiled.axmodel 2>/dev/null | head -1)
+if [ -n "$f" ]; then cp "$f" "$out/qwen38_27b_group${G}_prof_${skip}_u${KV_UNROLL:-1}.axmodel"; echo "DONE skip=$skip G=$G u=${KV_UNROLL:-1} sim=${SIM:-1} rc=0 $(( $(date +%s) - s ))s $f" >> "$out/build.log"; else echo "FAILED skip=$skip G=$G $(( $(date +%s) - s ))s" >> "$out/build.log"; fi
