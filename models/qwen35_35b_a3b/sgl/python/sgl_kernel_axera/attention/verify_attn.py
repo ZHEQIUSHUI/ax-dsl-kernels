@@ -7,6 +7,8 @@ without splitting the call.
 """
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 import axnn.dsl as ax
@@ -211,15 +213,10 @@ def verify_attention_impl(
     normalizer = ax.dsl.zeros((1, query_rows), dtype=ax.fp32)
     accumulator = ax.dsl.zeros((1, query_rows, head_dim), dtype=x.dtype)
     page_index = ax.dsl.zeros((1,), ax.int32)
-    page_step = ax.dsl.full((1,), ax.int32, 1)
     page_count = load_tile(indptr[1:2], banks=banks) - load_tile(indptr[:1], banks=banks)
 
-    def page_body(page_index, max_state, normalizer, accumulator):
-        physical = gather_rows(indices, page_index, dim=0, banks=banks)
-        k_parts, v_parts = _gather_history_page_tiles(
-            paged_kv_cache, physical, PAGE_SIZE, kv_head_start, head_dim, value_tile=32, banks=banks
-        )
-        global_slot = ax.dsl.add(ax.dsl.mul(page_index, page_size_scalar), page_slots)
+    def history_page(logical_page, k_parts, v_parts, max_state, normalizer, accumulator):
+        global_slot = ax.dsl.add(ax.dsl.mul(logical_page, page_size_scalar), page_slots)
         diff = ax.dsl.sub(pos_query.reshape(query_rows, 1), global_slot.reshape(1, PAGE_SIZE),
                           output_dtype=ax.fp32)
         # A query sees the cells up to and including its own (decode merges the
@@ -234,8 +231,40 @@ def verify_attention_impl(
         )
         return (max_state, normalizer, accumulator)
 
+    unroll = max(1, int(os.environ.get("VERIFY_HISTORY_UNROLL", "4")))
+    if unroll not in (1, 2, 4):
+        raise AssertionError(f"unsupported VERIFY_HISTORY_UNROLL={unroll}")
+    one_i32 = ax.dsl.from_numpy(np.array([1], dtype=np.int32))
+    two_i32 = ax.dsl.from_numpy(np.array([2], dtype=np.int32))
+    three_i32 = ax.dsl.from_numpy(np.array([3], dtype=np.int32))
+    offsets = (None,) if unroll == 1 else (
+        (None, one_i32) if unroll == 2 else (None, one_i32, two_i32, three_i32)
+    )
+    last_page = ax.dsl.sub(page_count, one_i32)
+
+    def page_body(page_index, max_state, normalizer, accumulator):
+        # Issue all page-index and K/V gathers before the first page's math so
+        # the DMA of later pages overlaps this page's softmax update.  Clamp
+        # the gather to the last valid page; the logical (unclamped) index
+        # masks a whole unused page out of the scores.
+        loaded = []
+        for offset in offsets:
+            logical_page = page_index if offset is None else ax.dsl.add(page_index, offset)
+            gather_page = ax.dsl.minimum(logical_page, last_page)
+            physical = gather_rows(indices, gather_page, dim=0, banks=banks)
+            k_parts, v_parts = _gather_history_page_tiles(
+                paged_kv_cache, physical, PAGE_SIZE, kv_head_start, head_dim, value_tile=32, banks=banks
+            )
+            loaded.append((logical_page, k_parts, v_parts))
+        for logical_page, k_parts, v_parts in loaded:
+            max_state, normalizer, accumulator = history_page(
+                logical_page, k_parts, v_parts, max_state, normalizer, accumulator
+            )
+        return (max_state, normalizer, accumulator)
+
     max_state, normalizer, accumulator = ax.dsl.range(
-        page_index, ax.dsl.zeros((1,), ax.int32), page_count, page_step, page_body,
+        page_index, ax.dsl.zeros((1,), ax.int32), page_count,
+        ax.dsl.full((1,), ax.int32, unroll), page_body,
         max_state, normalizer, accumulator, unroll_factor=1,
     )[-3:]
     attn = ax.dsl.div(accumulator, normalizer.reshape(1, query_rows, 1)).reshape(
