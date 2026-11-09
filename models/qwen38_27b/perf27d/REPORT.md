@@ -660,3 +660,7 @@ release/full 均从 40.6 °C 起跑；full = decode-u4 + verify4-u4 + mtp.t1-u4�
 - `a0ebaf2` qwen38_27b: port bit-exact two-page KV prefetch to verify4 and mtp.t1
   （`attention_split_qa_rows_u4`、`attention_split_qa_pre_u4`、`SRC_KS` 构建路径；本轮 verify4 曲线、
   MTP 端到端与 §6.8 全部数据）。
+- `a63ec85` qwen38_27b: measure verify4/MTP u4 (64k -9.2%, 120k -13.8% round) and gates
+  （§6.8 实测表、PPL/贪心/needle 门禁与报告）。
+- `e340aa7` qwen38_27b: note bounded MTP comparison vs unbounded acceptance drift
+  （固定 `n_predict=1024` 与无限生成的接受率漂移说明）。
