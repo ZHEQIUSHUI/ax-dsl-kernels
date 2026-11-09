@@ -32,6 +32,7 @@ GDN_MAX_SEQ_LEN = 256
 # part of the fused decode layer while every other operand and weight stays the
 # same, so a board delta can be attributed without changing the weight pack.
 _GDN_DECODE_SKIP = {s for s in os.environ.get("GDN_DECODE_SKIP", "").split(",") if s}
+_GDN_OPROJ_NMC = os.environ.get("GDN_OPROJ_NMC", "0") not in ("", "0")
 
 
 _REQUIRED_WEIGHTS = frozenset(
@@ -491,6 +492,130 @@ def store_row_parallel_o_proj_residual_nmc(
             store_tile(x=residual_value, r=output[:, :, owned_hidden], banks=banks)
     else:
         rows = residual_value.reshape(tile_seq_len, hidden_per_core)
+        scatter_rows(
+            rows,
+            token_indices,
+            dim=0,
+            r=residual_out.reshape(-1, hidden)[:, owned_hidden],
+            banks=banks,
+        )
+        if output is not None:
+            scatter_rows(
+                rows,
+                token_indices,
+                dim=0,
+                r=output.reshape(-1, hidden)[:, owned_hidden],
+                banks=banks,
+            )
+
+
+
+def store_output_parallel_o_proj_residual(
+    input_fc,
+    w_o,
+    w_o_scale,
+    w_o_scale2,
+    residual_base,
+    output,
+    residual_out,
+    slice_ic,
+    core_id,
+    core_num,
+    name_prefix,
+    oc_tile=None,
+    token_indices=None,
+    banks=None,
+):
+    """Broadcast the row-parallel activation once, then project disjoint output shards.
+
+    The NMC form rotates four partial hidden shards through one shared
+    accumulator.  This form instead publishes the complete K vector once and
+    lets each core consume all K for the output shard it owns.  Bytes read from
+    the output weight are unchanged, but the decode path loses three
+    accumulator barriers and one local input copy.
+    """
+    batch, tile_seq_len, hidden = residual_base.shape
+    hidden_per_core = hidden // core_num
+    local_input_width = input_fc.shape[-1]
+    total_input_width = local_input_width * core_num
+    assert hidden % core_num == 0
+    assert input_fc.shape == (batch * tile_seq_len, local_input_width)
+    assert slice_ic.start is not None and slice_ic.stop is not None
+    assert slice_ic.stop - slice_ic.start == local_input_width
+    if token_indices is None:
+        assert residual_base.shape == residual_out.shape
+    else:
+        assert token_indices.shape_size == tile_seq_len
+
+    shared_input = ax.dsl.create_tensor(
+        (batch, tile_seq_len, total_input_width),
+        input_fc.dtype,
+        ax.MemoryType.SHARED_OCM,
+        name=f"{name_prefix}_o_proj_input",
+    )
+    ax.dsl.move(
+        x=input_fc.reshape(batch, tile_seq_len, local_input_width),
+        r=shared_input[:, :, slice_ic],
+    )
+    axd.pub(shared_input)
+    axd.sub(shared_input)
+
+    owned_hidden_start = core_id * hidden_per_core
+    owned_hidden = slice(owned_hidden_start, owned_hidden_start + hidden_per_core)
+    oc_slices = (
+        [slice(0, hidden_per_core)]
+        if oc_tile is None
+        else balanced_aligned_tile_slices(hidden_per_core, oc_tile, 128)
+    )
+    projected = ax.dsl.create_tensor(
+        (batch, tile_seq_len, hidden_per_core),
+        residual_out.dtype,
+        name=f"{name_prefix}_o_proj",
+    )
+    input_2d = shared_input.reshape(-1, total_input_width)
+    projected_2d = projected.reshape(-1, hidden_per_core)
+    scale2 = None if w_o_scale2 is None else load_tile(w_o_scale2, banks=banks)
+    for oc_slice in oc_slices:
+        global_oc = slice(owned_hidden_start + oc_slice.start, owned_hidden_start + oc_slice.stop)
+        staged_weight = load_tile(w_o[global_oc, :], banks=banks)
+        staged_scale = None
+        if w_o_scale is not None:
+            staged_scale = scale_for_matmul(
+                load_tile(w_o_scale[global_oc, :], banks=banks),
+                2,
+            )
+        ax.dsl.matmul(
+            input_2d,
+            staged_weight,
+            w_scale=staged_scale,
+            w_scale2=scale2,
+            transposed=True,
+            output_dtype=residual_out.dtype,
+            r=projected_2d[:, oc_slice],
+        )
+
+    if token_indices is None:
+        if residual_out.memory_type == ax.MemoryType.DDR:
+            bank_sum = ax.dsl.add(
+                residual_base[:, :, owned_hidden], projected, output_dtype=residual_out.dtype
+            )
+            store_tile(x=bank_sum, r=residual_out[:, :, owned_hidden], banks=banks)
+            if output is not None:
+                store_tile(x=bank_sum, r=output[:, :, owned_hidden], banks=banks)
+        else:
+            ax.dsl.add(
+                residual_base[:, :, owned_hidden],
+                projected,
+                output_dtype=residual_out.dtype,
+                r=residual_out[:, :, owned_hidden],
+            )
+            if output is not None and output is not residual_out:
+                ax.dsl.move(
+                    x=residual_out[:, :, owned_hidden],
+                    r=output[:, :, owned_hidden],
+                )
+    else:
+        rows = projected.reshape(tile_seq_len, hidden_per_core)
         scatter_rows(
             rows,
             token_indices,
@@ -2136,21 +2261,37 @@ def gdn_decode_impl(
         else:
             ax.dsl.move(pre_attn, r=output)
     else:
-        store_row_parallel_o_proj_residual_nmc(
-            normed.reshape(batch, local_value_width),
-            w_o,
-            w_o_scale,
-            w_o_scale2,
-            pre_attn,
-            output,
-            residual_out,
-            slice_value,
-            core_id,
-            core_num,
-            name_prefix="gdn_decode",
-            ic_tile=512 if is_nvfp4_weight(w_o) else None,
-            banks=banks,
-        )
+        if _GDN_OPROJ_NMC:
+            store_row_parallel_o_proj_residual_nmc(
+                normed.reshape(batch, local_value_width),
+                w_o,
+                w_o_scale,
+                w_o_scale2,
+                pre_attn,
+                output,
+                residual_out,
+                slice_value,
+                core_id,
+                core_num,
+                name_prefix="gdn_decode",
+                ic_tile=512 if is_nvfp4_weight(w_o) else None,
+                banks=banks,
+            )
+        else:
+            store_output_parallel_o_proj_residual(
+                normed.reshape(batch, local_value_width),
+                w_o,
+                w_o_scale,
+                w_o_scale2,
+                pre_attn,
+                output,
+                residual_out,
+                slice_value,
+                core_id,
+                core_num,
+                name_prefix="gdn_decode",
+                banks=banks,
+            )
     return (
         output,
         state_out,
