@@ -28,6 +28,11 @@ from sgl_kernel_axera.attention.attn_utils import (
 
 GDN_MAX_SEQ_LEN = 256
 
+# Localization-only switches (empty in production).  They let a build drop one
+# part of the fused decode layer while every other operand and weight stays the
+# same, so a board delta can be attributed without changing the weight pack.
+_GDN_DECODE_SKIP = {s for s in os.environ.get("GDN_DECODE_SKIP", "").split(",") if s}
+
 
 _REQUIRED_WEIGHTS = frozenset(
     {
@@ -1961,7 +1966,14 @@ def gdn_decode_impl(
     )
     local_pre_width = 2 * local_key_width + 2 * local_value_width + 2 * value_heads_per_core
     pre_slice = slice(core_id * local_pre_width, (core_id + 1) * local_pre_width)
-    if all(scale is None for scale in pre_scales):
+    if "inproj" in _GDN_DECODE_SKIP:
+        q_projected = ax.dsl.zeros((batch, 1, local_key_width), x.dtype)
+        k_projected = ax.dsl.zeros((batch, 1, local_key_width), x.dtype)
+        v_projected = ax.dsl.zeros((batch, 1, local_value_width), x.dtype)
+        z = ax.dsl.zeros((batch, 1, value_heads_per_core, value_dim), x.dtype)
+        a = ax.dsl.zeros((batch, 1, value_heads_per_core), x.dtype)
+        b = ax.dsl.zeros((batch, 1, value_heads_per_core), x.dtype)
+    elif all(scale is None for scale in pre_scales):
         (q_projected, k_projected, v_projected, z, a, b,) = project_normed_inputs_unscaled(
             x_scaled,
             x_rstd,
@@ -2034,92 +2046,111 @@ def gdn_decode_impl(
             banks=banks,
         )
 
-    q = stateful_causal_depthwise_conv1d_silu(
-        q_projected,
-        w_q_conv[slice_key, :],
-        q_conv_state_in[:, :, slice_key],
-        q_conv_state_out[:, :, slice_key],
-        conv_size,
-        "gdn_decode_q",
-        banks=banks,
-    ).reshape(batch, 1, key_heads_per_core, key_dim)
-    k = stateful_causal_depthwise_conv1d_silu(
-        k_projected,
-        w_k_conv[slice_key, :],
-        k_conv_state_in[:, :, slice_key],
-        k_conv_state_out[:, :, slice_key],
-        conv_size,
-        "gdn_decode_k",
-        banks=banks,
-    ).reshape(batch, 1, key_heads_per_core, key_dim)
-    v = stateful_causal_depthwise_conv1d_silu(
-        v_projected,
-        w_v_conv[slice_value, :],
-        v_conv_state_in[:, :, slice_value],
-        v_conv_state_out[:, :, slice_value],
-        conv_size,
-        "gdn_decode_v",
-        banks=banks,
-    ).reshape(batch, 1, value_heads_per_core, value_dim)
+    if "conv" in _GDN_DECODE_SKIP:
+        q = q_projected.reshape(batch, 1, key_heads_per_core, key_dim)
+        k = k_projected.reshape(batch, 1, key_heads_per_core, key_dim)
+        v = v_projected.reshape(batch, 1, value_heads_per_core, value_dim)
+    else:
+        q = stateful_causal_depthwise_conv1d_silu(
+            q_projected,
+            w_q_conv[slice_key, :],
+            q_conv_state_in[:, :, slice_key],
+            q_conv_state_out[:, :, slice_key],
+            conv_size,
+            "gdn_decode_q",
+            banks=banks,
+        ).reshape(batch, 1, key_heads_per_core, key_dim)
+        k = stateful_causal_depthwise_conv1d_silu(
+            k_projected,
+            w_k_conv[slice_key, :],
+            k_conv_state_in[:, :, slice_key],
+            k_conv_state_out[:, :, slice_key],
+            conv_size,
+            "gdn_decode_k",
+            banks=banks,
+        ).reshape(batch, 1, key_heads_per_core, key_dim)
+        v = stateful_causal_depthwise_conv1d_silu(
+            v_projected,
+            w_v_conv[slice_value, :],
+            v_conv_state_in[:, :, slice_value],
+            v_conv_state_out[:, :, slice_value],
+            conv_size,
+            "gdn_decode_v",
+            banks=banks,
+        ).reshape(batch, 1, value_heads_per_core, value_dim)
 
-    a_log_shared, dt_bias_shared = load_shared_gate_parameters(a_log, dt_bias, core_id, banks=banks)
-    q_scale = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=key_dim**-0.5)
-    # Batch all independently owned heads: Q/K [HKc, R, D] expands each
-    # key head to its R value heads; recurrent state is [HVc, K, V] FP32.
-    q_token = ax.dsl.mul(l2norm_lastdim(q), q_scale, output_dtype=x.dtype)
-    k_token = l2norm_lastdim(k)
-    q_token = ax.dsl.expand(
-        q_token.reshape(key_heads_per_core, 1, key_dim),
-        shape=(key_heads_per_core, value_heads_per_key, key_dim),
-    ).reshape(value_heads_per_core, 1, key_dim)
-    k_token = ax.dsl.expand(
-        k_token.reshape(key_heads_per_core, 1, key_dim),
-        shape=(key_heads_per_core, value_heads_per_key, key_dim),
-    ).reshape(value_heads_per_core, 1, key_dim)
-    g, beta = gdn_gate(
-        a.reshape(value_heads_per_core, 1, 1),
-        b.reshape(value_heads_per_core, 1, 1),
-        a_log_shared[slice_value_head].reshape(value_heads_per_core, 1, 1),
-        dt_bias_shared[slice_value_head].reshape(value_heads_per_core, 1, 1),
-    )
-    state = load_tile(state_in[:, slice_value_head, :, :], banks=banks).reshape(
-        value_heads_per_core, key_dim, value_dim
-    )
-    core_output, state = gdn_recurrent_step(
-        q_token,
-        k_token,
-        v.reshape(value_heads_per_core, 1, value_dim),
-        g,
-        beta,
-        state,
-        x.dtype,
-    )
-    core_output = core_output.reshape(batch, 1, value_heads_per_core, value_dim)
-    store_tile(
-        state.reshape(batch, value_heads_per_core, key_dim, value_dim),
-        r=state_out[:, slice_value_head, :, :],
-        banks=banks,
-    )
+    if "rec" in _GDN_DECODE_SKIP:
+        # Keep the o-projection working on a same-shaped value without touching
+        # the 2 MiB FP32 recurrent state or its recurrence arithmetic.
+        core_output = v.reshape(batch, 1, value_heads_per_core, value_dim)
+    else:
+        a_log_shared, dt_bias_shared = load_shared_gate_parameters(a_log, dt_bias, core_id, banks=banks)
+        q_scale = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=key_dim**-0.5)
+        # Batch all independently owned heads: Q/K [HKc, R, D] expands each
+        # key head to its R value heads; recurrent state is [HVc, K, V] FP32.
+        q_token = ax.dsl.mul(l2norm_lastdim(q), q_scale, output_dtype=x.dtype)
+        k_token = l2norm_lastdim(k)
+        q_token = ax.dsl.expand(
+            q_token.reshape(key_heads_per_core, 1, key_dim),
+            shape=(key_heads_per_core, value_heads_per_key, key_dim),
+        ).reshape(value_heads_per_core, 1, key_dim)
+        k_token = ax.dsl.expand(
+            k_token.reshape(key_heads_per_core, 1, key_dim),
+            shape=(key_heads_per_core, value_heads_per_key, key_dim),
+        ).reshape(value_heads_per_core, 1, key_dim)
+        g, beta = gdn_gate(
+            a.reshape(value_heads_per_core, 1, 1),
+            b.reshape(value_heads_per_core, 1, 1),
+            a_log_shared[slice_value_head].reshape(value_heads_per_core, 1, 1),
+            dt_bias_shared[slice_value_head].reshape(value_heads_per_core, 1, 1),
+        )
+        state = load_tile(state_in[:, slice_value_head, :, :], banks=banks).reshape(
+            value_heads_per_core, key_dim, value_dim
+        )
+        core_output, state = gdn_recurrent_step(
+            q_token,
+            k_token,
+            v.reshape(value_heads_per_core, 1, value_dim),
+            g,
+            beta,
+            state,
+            x.dtype,
+        )
+        core_output = core_output.reshape(batch, 1, value_heads_per_core, value_dim)
+        store_tile(
+            state.reshape(batch, value_heads_per_core, key_dim, value_dim),
+            r=state_out[:, slice_value_head, :, :],
+            banks=banks,
+        )
 
-    o_norm_scale = load_tile(o_norm_w, banks=banks).reshape(1, 1, 1, value_dim)
-    # Gated RMSNorm keeps FP32 vectors until the completed gate product.
-    normed = rmsnorm(ax.dsl.cast(core_output, dtype=ax.fp32), o_norm_scale, eps=o_norm_eps)
-    normed = ax.dsl.mul(normed, ax.dsl.silu(z, output_dtype=ax.fp32), output_dtype=x.dtype)
-    store_row_parallel_o_proj_residual_nmc(
-        normed.reshape(batch, local_value_width),
-        w_o,
-        w_o_scale,
-        w_o_scale2,
-        pre_attn,
-        output,
-        residual_out,
-        slice_value,
-        core_id,
-        core_num,
-        name_prefix="gdn_decode",
-        ic_tile=512 if is_nvfp4_weight(w_o) else None,
-        banks=banks,
-    )
+    if "onorm" in _GDN_DECODE_SKIP:
+        normed = core_output.reshape(batch, local_value_width)
+    else:
+        o_norm_scale = load_tile(o_norm_w, banks=banks).reshape(1, 1, 1, value_dim)
+        # Gated RMSNorm keeps FP32 vectors until the completed gate product.
+        normed = rmsnorm(ax.dsl.cast(core_output, dtype=ax.fp32), o_norm_scale, eps=o_norm_eps)
+        normed = ax.dsl.mul(normed, ax.dsl.silu(z, output_dtype=ax.fp32), output_dtype=x.dtype)
+    if "oproj" in _GDN_DECODE_SKIP:
+        if residual_out is not None:
+            ax.dsl.move(pre_attn, r=residual_out)
+        else:
+            ax.dsl.move(pre_attn, r=output)
+    else:
+        store_row_parallel_o_proj_residual_nmc(
+            normed.reshape(batch, local_value_width),
+            w_o,
+            w_o_scale,
+            w_o_scale2,
+            pre_attn,
+            output,
+            residual_out,
+            slice_value,
+            core_id,
+            core_num,
+            name_prefix="gdn_decode",
+            ic_tile=512 if is_nvfp4_weight(w_o) else None,
+            banks=banks,
+        )
     return (
         output,
         state_out,

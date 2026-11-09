@@ -48,6 +48,8 @@ _ATTENTION_OC_TILE = 64
 _PROJECTION_WEIGHT_OC_LOAD_TILE = 512
 _OUTPUT_PROJECTION_WEIGHT_IC_LOAD_TILE = 512
 _OUTPUT_PROJECTION_WEIGHT_OC_LOAD_TILE = 512
+# Localization-only decode switches (empty in production).
+_ATTN_DECODE_SKIP = {s for s in os.environ.get("ATTN_DECODE_SKIP", "").split(",") if s}
 # KV8: the paged cache is E4M3, K / V x KV_FP8_SCALE fused into the KV scatter.
 # K and V are both native MX matmul operands (a constant E8M0 w_scale of
 # 1 / KV_FP8_SCALE): neither is widened when a page is read.
@@ -1470,6 +1472,32 @@ def _gather_history_page_tiles(
     page_row_stride = ax.dsl.from_numpy(np.array([2 * page_size * kv_heads], dtype=np.int32))
     page_row_base = physical_page * page_row_stride
     flat_cache = paged_kv_cache.reshape(-1, head_dim)
+    if paged_kv_cache.dtype == ax.fp8_e4m3 and os.environ.get("FLASH_KV_DYNAMIC") == "1":
+        # One dynamic contiguous page load into OCM instead of 512+ per-row
+        # gathers.  The whole [2, page, kv_head, dim] page is fetched; each of
+        # the two cores owning this KV head uses only its head half.
+        page_rows = 2 * page_size * kv_heads
+        page = ax.dsl.dynamic_ld(
+            flat_cache,
+            page_row_base,
+            ax.dsl.full((1,), ax.int32, page_rows),
+            dim=(0,),
+            output_shape=(page_rows, head_dim),
+        ).reshape(2, page_size, kv_heads, head_dim)
+        return (
+            [page[0:1, :, kv_head_index : kv_head_index + 1, :].reshape(page_size, head_dim)],
+            [page[1:2, :, kv_head_index : kv_head_index + 1, :].reshape(page_size, head_dim)],
+        )
+    if paged_kv_cache.dtype == ax.fp8_e4m3 and os.environ.get("FLASH_KV_WHOLE_PAGE") == "1":
+        # Localization/prototype path: one contiguous gather of the complete
+        # [2, page, kv_head, dim] page instead of per-head stride-2 row gathers.
+        page_rows = ax.dsl.from_numpy(np.arange(2 * page_size * kv_heads, dtype=np.int32))
+        page = gather_rows(flat_cache, page_row_base + page_rows, dim=0, banks=banks)
+        page = page.reshape(2, page_size, kv_heads, head_dim)
+        return (
+            [page[0:1, :, kv_head_index : kv_head_index + 1, :].reshape(page_size, head_dim)],
+            [page[1:2, :, kv_head_index : kv_head_index + 1, :].reshape(page_size, head_dim)],
+        )
     if paged_kv_cache.dtype == ax.fp8_e4m3:
         # One gather for the whole K page and one for the whole V page. The
         # old path gathered V in 32-column tiles, which is eight times as many
@@ -1916,29 +1944,33 @@ def decode_paged_kv_kernel(
 
     # History pages are the only dynamic-loop work. Current K/V are passed to
     # paged_attention and updated after the range finishes.
-    r_attn = ax.dsl.create_tensor((B, 1, local_query_head_count, head_dim), dtype=x.dtype)
-    # Flatten local Q heads for selecting each KV head's GQA query group.
-    q_heads = q.reshape(local_query_head_count, head_dim)
-    # Random MXFP4 projections have enough dynamic range to amplify BF16
-    # online-softmax accumulation error in the output projection.
-    attention_accumulator_dtype = (
-        ax.fp32 if datatype.DType(w_o.dtype).typename in _PACKED_FP4_WEIGHT_TYPENAMES else x.dtype
-    )
-    paged_attention(
-        q_heads,
-        paged_kv_cache,
-        indices,
-        indptr[:1],
-        indptr[1:2] - indptr[:1],
-        k.reshape(local_kv_head_count, 1, head_dim),
-        projected_v.reshape(local_kv_head_count, 1, head_dim),
-        r_attn.reshape(1, local_query_head_count, head_dim),
-        PAGE_SIZE,
-        kv_head_start,
-        attention_accumulator_dtype,
-        valid_kv_len=cached_len,
-        banks=banks,
-    )
+    if "flash" in _ATTN_DECODE_SKIP:
+        r_attn = ax.dsl.zeros((B, 1, local_query_head_count, head_dim), dtype=x.dtype)
+        gate = None
+    else:
+        r_attn = ax.dsl.create_tensor((B, 1, local_query_head_count, head_dim), dtype=x.dtype)
+        # Flatten local Q heads for selecting each KV head's GQA query group.
+        q_heads = q.reshape(local_query_head_count, head_dim)
+        # Random MXFP4 projections have enough dynamic range to amplify BF16
+        # online-softmax accumulation error in the output projection.
+        attention_accumulator_dtype = (
+            ax.fp32 if datatype.DType(w_o.dtype).typename in _PACKED_FP4_WEIGHT_TYPENAMES else x.dtype
+        )
+        paged_attention(
+            q_heads,
+            paged_kv_cache,
+            indices,
+            indptr[:1],
+            indptr[1:2] - indptr[:1],
+            k.reshape(local_kv_head_count, 1, head_dim),
+            projected_v.reshape(local_kv_head_count, 1, head_dim),
+            r_attn.reshape(1, local_query_head_count, head_dim),
+            PAGE_SIZE,
+            kv_head_start,
+            attention_accumulator_dtype,
+            valid_kv_len=cached_len,
+            banks=banks,
+        )
 
     if gate is not None:
         r_attn = ax.dsl.mul(
@@ -1947,6 +1979,13 @@ def decode_paged_kv_kernel(
             output_dtype=x.dtype,
         )
     r_attn = r_attn.reshape(B, query_projection_dim // core_num)
+
+    if "oproj" in _ATTN_DECODE_SKIP:
+        if output.memory_type == ax.MemoryType.DDR:
+            store_tile(r=output, x=x_shocm, banks=banks)
+        else:
+            ax.dsl.move(x_shocm, r=output)
+        return output, k_cache_out, v_cache_out
 
     # Project local attention heads and reduce them into each output shard.
     output_scale2 = load_tile(w_scale2_o, banks=banks)
@@ -2082,6 +2121,14 @@ def paged_attention_history(
     FP32 and accumulator [1,Qreal,D] BF16; page IDs/counts remain tensors.
     """
     query_head_count, head_dim = q.shape
+    if "flash" in _ATTN_DECODE_SKIP:
+        # Localization path: skip the page loop and every KV gather, keeping
+        # the merge/finish arithmetic so the surrounding graph is unchanged.
+        return (
+            ax.dsl.full((query_head_count, 1), dtype=q.dtype, fill_value=-3e38),
+            ax.dsl.zeros((1, query_head_count), dtype=ax.fp32),
+            ax.dsl.zeros((1, query_head_count, head_dim), dtype=q.dtype),
+        )
     slot_positions = ax.dsl.from_numpy(np.arange(page_size, dtype=np.int32))
     page_size_scalar = ax.dsl.from_numpy(np.array([page_size], dtype=np.int32))
     assert page_size % _ATTENTION_OC_TILE == 0
@@ -2148,7 +2195,7 @@ def paged_attention_history(
         max_state,
         normalizer,
         accumulator,
-        unroll_factor=1,
+        unroll_factor=_PAGE_UNROLL_FACTOR,
     )
     max_state, normalizer, accumulator = history_results[-3:]
     if real_query_head_count != query_head_count:
@@ -2567,6 +2614,13 @@ def decode_paged_kv_shared_kv_kernel(
             output_dtype=x.dtype,
             r=r_attn,
         )
+
+    if "oproj" in _ATTN_DECODE_SKIP:
+        if output.memory_type == ax.MemoryType.DDR:
+            store_tile(r=output, x=x_shocm, banks=banks)
+        else:
+            ax.dsl.move(x_shocm, r=output)
+        return output, k_cache_out, v_cache_out
 
     # All-gather the small attention rows once, then compute disjoint final
     # output channels. Full-IC weight rows need no partial-output reduction.
