@@ -254,6 +254,9 @@ def layout_lines(kind, sizes, prefix=""):
 # IOMIN=1 (decode): fewer IO: the recurrent state and conv state as one output each (read and written in place, as
 # the attention's kc / vc), cos / sin as one input cs [2, ROT/2], pos / nblk as one input pn [2]
 IOMIN = os.environ.get("IOMIN", "0") == "1" and L.P == 1
+# IO_ONLY=1: compile only the single-core layer descriptor the manifest reads its parameter shapes from. The decode
+# group carries the executable parameters; this descriptor is not called by the runtime.
+IO_ONLY = os.environ.get("IO_ONLY", "0") == "1"
 
 
 def gdn_layer_mx_pk2(x, pw, ps, pf, pb, out, state, conv):
@@ -294,6 +297,31 @@ def check(kind, W, out_dir):
         FULL_COLS[kind] = {n: a[n].shape[1] * (2 if a[n].dtype == torch.float4_e2m1fn_x2 else 1) for n in BW if n in a}
     else:
         FULL_COLS[kind] = {n: a[n].shape[1] for n in BW if n in a}
+    if IO_ONLY:
+        names = L.order(single)
+        k1 = L.kern(single, f"{kind}1")
+        case = dict(a, x=L.tokens(W, 0), out=torch.zeros((1, L.P, L.H), dtype=torch.bfloat16))
+        if kind == "gdn":
+            case.update(state_in=torch.zeros((L.NV, L.DK, L.DV)),
+                        conv_in=torch.zeros((1, L.CONV - 1, 2 * L.KD + L.VD), dtype=torch.bfloat16),
+                        state_out=torch.zeros((L.NV, L.DK, L.DV)),
+                        conv_out=torch.zeros((1, L.CONV - 1, 2 * L.KD + L.VD), dtype=torch.bfloat16))
+        else:
+            cs, sn = L.rope_rows(0)
+            case.update(cos=cs, sin=sn, kc=torch.zeros((L.LMAX, L.HKV * L.D), dtype=torch.half),
+                        vc=torch.zeros((L.LMAX, L.HKV * L.D), dtype=torch.half), pos=torch.tensor([0], dtype=torch.int32),
+                        nblk=torch.tensor([1], dtype=torch.int32), mask=L.mask_rows(0))
+            q.RESIDENT.update(kc=case["kc"].clone(), vc=case["vc"].clone())
+        L.run(k1, 1, case, names)
+        q.RESIDENT.clear()
+        path = max(glob.glob(f"{L.BUILD}/{kind}1/cache/{single.__name__}.*.compiled.axmodel"), key=os.path.getmtime)
+        pre = f"_prefill{L.P}" if L.P > 1 else ""
+        n1 = f"{q.KP}_gdn{pre}{FMT}" if kind == "gdn" else f"{q.KP}_attn{pre}{FMT}_kvc_c{L.LMAX}"
+        dst = board_io.kernel_file(out_dir, n1, 1)
+        shutil.copy(path, dst)
+        board_io.fix(dst)
+        logger.info(f"wrote layer IO descriptor {dst}")
+        return
     ab = block_args(a)  # a stays the single-core reference's
     sizes = layout(kind, ab, names)
     pk = packed(ab, kind, sizes)

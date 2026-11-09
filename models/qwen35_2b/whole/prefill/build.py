@@ -139,14 +139,11 @@ def main():
     kinds = ["linear_attention" if i % 4 < 3 else "full_attention" for i in range(4 * blocks)]
     assert kinds == C["layer_types"][: 4 * blocks]
     layers = [gdn() if i % 4 < 3 else gqa() for i in range(4 * blocks)]
-    # Phase-major state pools, the same layout the adapter's decode groups write (phase p, block b -> p * blocks + b).
-    # The kernel's b0 bank is one such pool per call; keeping calls' pools contiguous lets the host bind a call's
-    # [3 * blocks] rows with one offset.
-    order = [4 * b + p for p in range(3) for b in range(blocks)]
+    linear = [a for kv, a, _ in layers if kv is None]
     for name in ("state", "q_conv_state", "k_conv_state", "v_conv_state"):
-        pool = torch.stack([layers[il][1][name + "_in"] for il in order])
-        for i, il in enumerate(order):
-            layers[il][1][name + "_in"] = layers[il][1][name + "_out"] = pool[i]
+        pool = torch.stack([a[name + "_in"] for a in linear])
+        for i, a in enumerate(linear):
+            a[name + "_in"] = a[name + "_out"] = pool[i]
     kv_pool = torch.stack([kv for kv, _, _ in layers if kv is not None])
     j = 0
     for i, (kv, a, m) in enumerate(layers):
@@ -166,7 +163,7 @@ def main():
         print(f"rows {rows}: done finite={bool(torch.isfinite(x).all())}", flush=True)
     compiled = sorted(glob.glob(str(out / "forward_qwen38_blocks.*.compiled.axmodel")), key=os.path.getmtime)
     assert compiled, f"no compiled axmodel under {out}"
-    name = os.environ.get("KNAME", "qwen35_2b_prefill256_mx4_kvc_c16384_npu4")
+    name = os.environ.get("KNAME", "qwen35_2b_prefill256_mx8_kvc_c16384_npu4")
     dst = out / f"{name}.axmodel"
     shutil.copyfile(compiled[-1], dst)
     print("board io:", board_io.fix(str(dst)), flush=True)

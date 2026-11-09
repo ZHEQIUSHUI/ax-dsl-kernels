@@ -9,7 +9,8 @@ group's output), per gated delta net layer j its recurrent state st<j> and conv 
 per attention layer j its kc<j> / vc<j>. Written as <KP>_group<G>_<kinds>_mx8_kvc_c<LMAX>_npu<C> with a .layout file
 ("member pack offset bytes [blk rows cols bw]" per line, the packs as "pack - 0 bytes"); kinds: g / a per layer.
 
-Usage: MODEL=<hf dir> KVL=cell LMAX=4096 BC=256 CORES=4 WFMT=mx8 G=4 FIRST=0 python q35_group.py <dir>
+Usage: MODEL=<hf dir> KVL=cell LMAX=16384 BC=256 CORES=4 WFMT=mx8 G=12 FIRST=0 BANKS=1 KSTRIDE=1 \
+       python q35_group.py <dir>
 """
 import glob
 import math
@@ -61,7 +62,7 @@ def base(p):
 
 # BANKS=1: the row-split projection weights read from the prefill kernel's banks (b<phase>_<group>_<name> [blocks, ..],
 # layer j of the group in block j // 4 of phase j % 4: inputs k_<bank name> holding the group's 4 blocks), not packed;
-# the column-split ones (w_down, w_out, w_o) and the small parameters stay in the packs
+# KSTRIDE=1 moves the column-split ones (w_down, w_out, w_o) to the banks too; otherwise they stay in the packs
 BANKS = os.environ.get("BANKS", "0") == "1"
 BANK_OF = {  # kind -> member name -> bank name (without b<phase>_)
     "gdn": {"w_gq": "attn_w_q", "s_gq": "attn_w_q_scale", "w_gk": "attn_w_k", "s_gk": "attn_w_k_scale",
@@ -72,7 +73,27 @@ BANK_OF = {  # kind -> member name -> bank name (without b<phase>_)
              "w_v": "attn_w_v", "s_v": "attn_w_scale_v", "w_gate": "mlp_w1", "s_gate": "mlp_w_scale1",
              "w_up": "mlp_w2", "s_up": "mlp_w_scale2"},
 }
+# KSTRIDE=1 (with BANKS): every projection reads the prefill banks. Each core's column strip of w_down / w_out / w_o
+# comes straight from the row-major bank (a strided read), with the same K split and reduction as a packed strip.
+KSTRIDE = BANKS and os.environ.get("KSTRIDE", "0") == "1"
+# KS_DOWN_ONLY=1: only w_down is read from the banks (w_out / w_o stay packed, column-blocked).
+KS_DOWN_ONLY = KSTRIDE and os.environ.get("KS_DOWN_ONLY", "0") == "1"
+if KSTRIDE:
+    BANK_OF["gdn"].update(w_down="mlp_w3", s_down="mlp_w_scale3")
+    BANK_OF["attn"].update(w_down="mlp_w3", s_down="mlp_w_scale3")
+    K.BW.pop("w_down")
+    if not KS_DOWN_ONLY:
+        BANK_OF["gdn"].update(w_out="attn_w_o", s_out="attn_w_o_scale")
+        BANK_OF["attn"].update(w_o="attn_w_o", s_o="attn_w_scale_o")
+        K.BW.clear()  # row-major bank rows, not column-blocked pack strips
 BANK_NAMES = []  # the bank inputs k_<name>, in kernel-input order
+
+
+def strip(w, c0, c1):
+    """KSTRIDE: input columns [c0, c1) of a row-major MX weight (FP4 tensors in logical columns), with its scales."""
+    ws = w[:, c0:c1]
+    mb.SCALES[id(ws)] = mb.SCALES[id(w)][:, c0 // mb.GROUP : c1 // mb.GROUP]
+    return ws
 
 
 def bank_split(a, kind):
@@ -110,7 +131,8 @@ def mlp(c, x1, m, t):
     act = silu_mul(q.proj(h2, q.slice_w(m["w_gate"], rows=fs), t + "mlp_gate"),
                    q.proj(h2, q.slice_w(m["w_up"], rows=fs), t + "mlp_up"), activation_output_dtype=ax.fp32,
                    output_dtype=ax.bf16)
-    d = q.proj(act, q.slice_w(m["w_down"], cols=fs), t + "mlp_down", output_dtype=ax.fp32)
+    wd = strip(m["w_down"], fs.start, fs.stop) if KSTRIDE else q.slice_w(m["w_down"], cols=fs)
+    d = q.proj(act, wd, t + "mlp_down", output_dtype=ax.fp32)
     return reduce(c, x1, d, t + "m")
 
 
@@ -155,8 +177,9 @@ def gdn_layer(c, xt, m, state, cq, ck, cv_, t):
         ax.dsl.store(x=st.reshape(1, DK, DV), r=state[vh : vh + 1])
     normed = rmsnorm(core, ax.dsl.load(m["norm_w"]).reshape(1, 1, 1, DV), eps=EPS)
     gated = silu_gate(normed, z, activation_output_dtype=ax.fp32, output_dtype=ax.bf16).reshape(1, 1, VC * DV)
-    o = q.proj(gated, q.slice_w(m["w_out"], cols=slice(c * VC * DV, (c + 1) * VC * DV)), t + "gdn_out",
-               output_dtype=ax.fp32)
+    wo = (strip(m["w_out"], c * VC * DV, (c + 1) * VC * DV) if KSTRIDE and not KS_DOWN_ONLY
+          else q.slice_w(m["w_out"], cols=slice(c * VC * DV, (c + 1) * VC * DV)))
+    o = q.proj(gated, wo, t + "gdn_out", output_dtype=ax.fp32)
     return mlp(c, reduce(c, xt, o, t + "a"), m, t)
 
 
@@ -175,7 +198,7 @@ def kv_write_paged(kv, k, v, krow):
 
 
 def attn_layer(c, xt, m, cs, pn, mask, kv, t):
-    assert L.DEC_SPLIT  # the cache blocks over the cores, their partials merged through shared OCM
+    assert L.DEC_SPLIT
     QH, QW, D, G_, HKV, ROT, LMAX = L.QH, L.QW, L.D, L.G, L.HKV, L.ROT, L.LMAX
     cos_t, sin_t = ax.dsl.load(cs[0:1]), ax.dsl.load(cs[1:2])
     h = rmsnorm(xt, ax.dsl.load(m["ln1"]).reshape(1, 1, H), eps=EPS)
@@ -225,8 +248,8 @@ def attn_layer(c, xt, m, cs, pn, mask, kv, t):
         k = rope(k, cos_t, sin_t, rotary_dim=ROT)
         v = q.proj(h, m["w_v"], t + "attn_v").reshape(1, HKV, D)
         zero = kv_write_paged(kv, k, v, ax.dsl.load(pn[2:3])).reshape(1, 1)
-        # each core has only its QH query heads: gather all cores' heads (as q35_layer_mc.attention_split does),
-        # because the block-split attention computes every head per block and merges the cores' partials
+        # each core has only its QH query heads: gather all cores' heads, because the block-split attention computes
+        # every head per block and merges the cores' partials
         qs = ax.dsl.mul(qh.reshape(QH, D), scale, output_dtype=ax.bf16)
         q_all = L.shm_tensor((CORES, QH, D), ax.bf16, name=t + "q_all")
         ax.dsl.move(r=q_all[c : c + 1], x=qs.reshape(1, QH, D))
@@ -238,7 +261,9 @@ def attn_layer(c, xt, m, cs, pn, mask, kv, t):
         attention_split_qa(c, qa, kv, pn[1:2], mask, attn, t)
     gated = (sigmoid_mul(attn, qg[:, :, D : 2 * D], activation_output_dtype=ax.fp32, output_dtype=ax.bf16) if q.GATE
              else attn).reshape(1, 1, QH * D)
-    o = q.proj(gated, q.slice_w(m["w_o"], cols=slice(c * QH * D, (c + 1) * QH * D)), t + "attn_o", output_dtype=ax.fp32)
+    wo = (strip(m["w_o"], c * QH * D, (c + 1) * QH * D) if KSTRIDE and not KS_DOWN_ONLY
+          else q.slice_w(m["w_o"], cols=slice(c * QH * D, (c + 1) * QH * D)))
+    o = q.proj(gated, wo, t + "attn_o", output_dtype=ax.fp32)
     return mlp(c, reduce(c, xt, o, t + "a"), m, t)
 
 
@@ -307,6 +332,88 @@ def attention_split_qa(c, qa, kv, nblk, mask, attn, tag=""):
         l_sum = lw if l_sum is None else ax.dsl.add(l_sum, lw, output_dtype=ax.fp32)
         o_sum = ow if o_sum is None else ax.dsl.add(o_sum, ow, output_dtype=ax.fp32)
     ax.dsl.div(o_sum, l_sum, output_dtype=ax.bf16, r=attn.reshape(QH, D))
+
+
+def attention_split_qa_rows_nonkvx(c, qa, kv, nblk, masks, attn, tag=""):
+    """attention_split_qa for T query rows when HKV < CORES (Qwen3.5-2B): qa [HKV, T, G, D] holds every head's scaled
+    queries (the caller gathered them), masks the T rows' [NBLK, BC] masks.  Every core scans its own cache blocks for
+    all rows and the partials merge; this core stores the T rows of its own QH query heads to attn [T, QH, D].
+    bf16 KV cache."""
+    import ml_dtypes
+    HQ, QH, D, HKV, BC, NBLK, G_ = L.HQ, L.QH, L.D, L.HKV, L.BC, L.NBLK, L.G
+    T = len(masks)
+    RT = T * G_  # rows per KV head: [t][g]
+    R = HKV * RT  # all rows: [hk][t][g]
+    minus_1 = ax.dsl.from_numpy(np.full(shape=(1,), dtype=ml_dtypes.bfloat16, fill_value=-1))
+    range_start = ax.dsl.from_numpy(np.array([c], dtype=np.int32), prefix=f"{tag}split_start")
+    range_step = ax.dsl.from_numpy(np.array([CORES], dtype=np.int32), prefix=f"{tag}split_step")
+    range_stop = ax.dsl.load(nblk)
+    qa2 = qa.reshape(R, D)
+    oi = ax.dsl.zeros(shape=(R, D), dtype=ax.bf16)
+    li = ax.dsl.zeros(shape=(R,), dtype=ax.fp32)
+    mi = ax.dsl.full(shape=(R, 1), dtype=ax.bf16, fill_value=-3e38)
+    zero_col = ax.dsl.zeros(shape=(R, 1), dtype=ax.bf16)
+    index = ax.dsl.zeros(shape=(1,), dtype=ax.int32)
+
+    def body(index, kv, qa2, mi, li, oi, zero_col, minus_1, *rest):
+        loop_mi, loop_li, loop_oi = mi, li, oi
+        row_masks = rest
+        page = ax.dsl.index_select(kv.reshape(NBLK, 2 * BC * HKV * D), index, dim=0).reshape(2 * BC, HKV * D)
+        kb, vb = page[0:BC], page[BC : 2 * BC]
+        mj = [L.mask_block(mk, index, 1) for mk in row_masks]
+        m_s = ax.dsl.create_tensor(shape=(R, 1 + BC + 1), dtype=ax.bf16)
+        ax.dsl.move(r=m_s[:, :1], x=mi)
+        ax.dsl.move(r=m_s[:, -1:], x=zero_col)
+        for hk in range(HKV):
+            sj = ax.dsl.matmul(qa2[hk * RT : (hk + 1) * RT, :], kb[:, hk * D : (hk + 1) * D], transposed=True,
+                               output_dtype=ax.bf16)
+            for t in range(T):
+                r0 = hk * RT + t * G_
+                ax.dsl.add(sj[t * G_ : (t + 1) * G_, :], mj[t], output_dtype=ax.bf16, r=m_s[r0 : r0 + G_, 1 : 1 + BC])
+        m_next = ax.dsl.max(m_s[:, : 1 + BC], dim=-1, keepdim=True)
+        m_s = ax.dsl.sub(m_s, m_next, r=m_s)
+        pj = ax.dsl.exp(m_s[:, 1 : 1 + BC])
+        p32 = ax.dsl.exp(m_s[:, 1 : 1 + BC], output_dtype=ax.fp32)
+        lij = ax.dsl.sum(p32, dim=-1, output_dtype=ax.fp32)
+        ratio = ax.dsl.exp(m_s[:, :1], output_dtype=ax.fp32).reshape(R)
+        ratio_li = ax.dsl.mul(li, ratio, output_dtype=ax.fp32)
+        ax.dsl.add(ratio_li, lij, r=loop_li, output_dtype=ax.fp32)
+        oij = ax.dsl.create_tensor(shape=(R, D), dtype=ax.fp32)
+        for hk in range(HKV):
+            ax.dsl.matmul(pj[hk * RT : (hk + 1) * RT, :], vb[:, hk * D : (hk + 1) * D], output_dtype=ax.fp32,
+                          r=oij[hk * RT : (hk + 1) * RT, :])
+        ratio_oi = ax.dsl.mul(ratio.reshape(R, 1), oi, output_dtype=ax.fp32)
+        ax.dsl.add(ratio_oi, oij, r=loop_oi, output_dtype=ax.bf16)
+        ax.dsl.mul(m_s[:, -1:], minus_1, r=loop_mi)
+        return (kv, qa2, loop_mi, loop_li, loop_oi, zero_col, minus_1, *rest)
+
+    (kv, qa2, mi, li, oi, zero_col, minus_1, *rest) = ax.dsl.range(
+        index, range_start, range_stop, range_step, body, kv, qa2, mi, li, oi, zero_col, minus_1, *masks)
+    part = L.shm_tensor((CORES, R, 2 + D), ax.fp32, name=tag + "attn_part")
+    ax.dsl.move(r=part[c : c + 1, :, 0:1], x=ax.dsl.cast(mi, dtype=ax.fp32).reshape(1, R, 1))
+    ax.dsl.move(r=part[c : c + 1, :, 1:2], x=li.reshape(1, R, 1))
+    ax.dsl.move(r=part[c : c + 1, :, 2:], x=ax.dsl.cast(oi, dtype=ax.fp32).reshape(1, R, D))
+    axd.pub(part)
+    axd.sub(part)
+    # this core's QH query heads (global head h = c * QH + j) live at row hk * RT + t * G + g
+    for j in range(QH):
+        h = c * QH + j
+        hk = h // G_
+        g = h % G_
+        for t in range(T):
+            r = hk * RT + t * G_ + g
+            m_all = part[0:1, r : r + 1, 0:1].reshape(1, 1)
+            for k_ in range(1, CORES):
+                m_all = ax.dsl.maximum(m_all, part[k_ : k_ + 1, r : r + 1, 0:1].reshape(1, 1))
+            l_sum, o_sum = None, None
+            for k_ in range(CORES):
+                w = ax.dsl.exp(ax.dsl.sub(part[k_ : k_ + 1, r : r + 1, 0:1].reshape(1, 1), m_all,
+                                          output_dtype=ax.fp32), output_dtype=ax.fp32)
+                lw = ax.dsl.mul(part[k_ : k_ + 1, r : r + 1, 1:2].reshape(1, 1), w, output_dtype=ax.fp32)
+                ow = ax.dsl.mul(part[k_ : k_ + 1, r : r + 1, 2:].reshape(1, D), w, output_dtype=ax.fp32)
+                l_sum = lw if l_sum is None else ax.dsl.add(l_sum, lw, output_dtype=ax.fp32)
+                o_sum = ow if o_sum is None else ax.dsl.add(o_sum, ow, output_dtype=ax.fp32)
+            ax.dsl.div(o_sum, l_sum, output_dtype=ax.bf16, r=attn[t : t + 1, j : j + 1, :].reshape(1, D))
 
 
 def members(src, j, banks=None):
@@ -496,9 +603,7 @@ def main():
     logger.info(f"wrote {dst[: -len('.axmodel')]}.layout (before the simulation)")
     # INIT_PT / SAVE_PT: chain two groups (the full model): start from a previous group's kernel / reference x and
     # states, then save both at the end. Default: start from the token embedding and zero states, save nothing.
-    init_pt = os.path.abspath(os.environ["INIT_PT"]) if os.environ.get("INIT_PT") else None
-    save_pt = os.path.abspath(os.environ["SAVE_PT"]) if os.environ.get("SAVE_PT") else None
-    init = torch.load(init_pt) if init_pt else None
+    init = torch.load(os.path.abspath(os.environ["INIT_PT"])) if os.environ.get("INIT_PT") else None
     if init and os.environ.get("INIT_STATE", "carry") != "zero":
         state["1"] = [t.clone() for t in init["ref_state"]]
         conv["1"] = [t.clone() for t in init["ref_conv"]]
@@ -567,12 +672,12 @@ def main():
         logger.info(f"group step {step}: worst K cache cos {kvc:.6f}")
         logger.info(f"group {tag} step {step}: out cos {cval:.6f} (bitwise {same}), worst gdn state cos {sc:.6f}")
         worst = min(worst, cval)
-    if save_pt:
+    if os.environ.get("SAVE_PT"):
         torch.save({"x": o, "ref_x": ref,
                     "k_gio": [[t.detach().cpu() for t in gio[j]] for j in range(len(KINDS))],
                     "ref_state": [t.detach().cpu() for t in state["1"]],
-                    "ref_conv": [t.detach().cpu() for t in conv["1"]]}, save_pt)
-        logger.info(f"saved chain state {save_pt}")
+                    "ref_conv": [t.detach().cpu() for t in conv["1"]]}, os.path.abspath(os.environ["SAVE_PT"]))
+        logger.info(f"saved chain state {os.environ['SAVE_PT']}")
     path = max(glob.glob(f"{build}/grp/cache/group_kernel.*.compiled.axmodel"), key=os.path.getmtime)
     shutil.copy(path, dst)
     logger.info(f"wrote {dst} ({os.path.getsize(dst)} bytes) and its layout (worst cos {worst:.6f})")

@@ -1,0 +1,40 @@
+{
+  "kernel": "mul_mat_mx8_n65536_k2048",
+  "run_mode": "CRUN",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        1,
+        2048
+      ],
+      "dtype": "bfloat16"
+    },
+    {
+      "name": "w",
+      "shape": [
+        65536,
+        2048
+      ],
+      "dtype": "float8_e4m3fn"
+    },
+    {
+      "name": "s",
+      "shape": [
+        65536,
+        64
+      ],
+      "dtype": "float8_e8m0fnu"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "out",
+      "shape": [
+        1,
+        65536
+      ],
+      "dtype": "float32"
+    }
+  ]
+}

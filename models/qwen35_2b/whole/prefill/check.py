@@ -1,5 +1,6 @@
 """A Qwen3.5 dense model through the whole-model fused forward with weights quantized as the adapter quantizes them
-(MXFP4), against transformers' Qwen3_5DecoderLayer on the same GGUF values.
+(MXFP8: E4M3 elements and one E8M0 scale per 32 inputs), against transformers' Qwen3_5DecoderLayer on the same GGUF
+values.
 MODEL=<hf dir> GG=<gguf> HF=<hf dir> FULL=1 (all layers; default: block 0) NORM1=1: the kernel's norm weights are
 GGUF's (1 + w); NORM1=0: w (GGUF - 1). PRODUCE=1 copies the compiled kernel to KNAME (the production prefill file)."""
 import os
@@ -21,31 +22,29 @@ from sgl_kernel_axera.attention.gdn import runtime_weights, split_conv_state  # 
 from sgl_kernel_axera.models.qwen38_27b import forward as qwen_forward  # noqa: E402
 from sgl_kernel_axera.models.qwen38_27b.forward import prepare  # noqa: E402
 
-# The shared 27B forward reuses the per-core hidden shard as Q/K projection scratch; a 2048/4 shard is too small.
+# The shared 27B forward reuses each core's hidden shard as Q/K projection scratch; 1024/4 is too small.
 _gdn_func = qwen_forward.GDNKernel.func
 
 
-def _gdn_func_2b(*args, **kwargs):
+def _gdn_func_small_shard(*args, **kwargs):
     kwargs["projection_buffer"] = None
     return _gdn_func(*args, **kwargs)
 
 
-qwen_forward.GDNKernel.func = _gdn_func_2b
+qwen_forward.GDNKernel.func = _gdn_func_small_shard
 
 MODEL = os.environ["MODEL"]
-GG = os.environ.get("GG", "/data/junda/hf/Qwen3.5-2B-GGUF/Qwen3.5-2B-Q4_K_M.gguf")
+GG = os.environ.get("GG", "gguf/qwen3.5-2b-q8_0.gguf")
 HF = os.environ.get("HF", MODEL)
 C = __import__("json").load(open(f"{MODEL}/config.json"))["text_config"]
 H, I, HEADS, KVH, HD = C["hidden_size"], C["intermediate_size"], C["num_attention_heads"], C["num_key_value_heads"], C["head_dim"]
 KH, VH, KD, VD = C["linear_num_key_heads"], C["linear_num_value_heads"], C["linear_key_head_dim"], C["linear_value_head_dim"]
 REP = VH // KH
 T = 256
-CTX = int(os.environ.get("CTX", "16384"))
-ROPE_CTX = int(os.environ.get("ROPE_CTX", str(CTX)))
-CACHE_CTX = int(os.environ.get("CACHE_CTX", str(CTX)))
 NORM1 = os.getenv("NORM1", "1") == "1"
 FULL = os.getenv("FULL", "0") == "1"
 NL = int(C["num_hidden_layers"]) if FULL else 4
+TAG = os.getenv("CHECK_TAG", "mx8")
 R = gguf.GGUFReader(GG)
 TS = {t.name: t for t in R.tensors}
 
@@ -60,30 +59,32 @@ def f32(name):
     return torch.from_numpy(np.ascontiguousarray(a.reshape([int(x) for x in reversed(t.shape)]))).float()
 
 
-def mx4(name, row_perm=None, col_perm=None):
-    """dequantized GGUF [N, K] -> MXFP4 codes/scales after the same row/column reorder (per-row quantization commutes
+def mx8(name, row_perm=None, col_perm=None):
+    """dequantized GGUF [N, K] -> MXFP8 E4M3/scales after the same row/column reorder (per-row quantization commutes
     with row permutations and with column permutations whose blocks are whole 32-value groups)"""
     w = f32(name)
     if col_perm is not None:
         w = w[:, torch.from_numpy(np.ascontiguousarray(col_perm)).long()]
     if row_perm is not None:
         w = w[torch.from_numpy(np.ascontiguousarray(row_perm)).long()]
-    return quantize_mxfp4(w)
+    return quantize_mxfp8(w)
 
 
-from mx4patch import quantize_mxfp4  # noqa: E402
+def quantize_mxfp8(w):
+    """[N, K] -> (E4M3 [N, K], E8M0 [N, K/32], scale2 [1]) with the adapter's exponent rule."""
+    g = w.float().reshape(w.shape[0], -1, 32)
+    amax = g.abs().amax(-1, keepdim=True).clamp_min(2.0**-126)
+    e = torch.ceil(torch.log2(amax / 448.0)).clamp(-127, 127)
+    q8 = (g / torch.exp2(e)).to(torch.float8_e4m3fn).reshape(w.shape).contiguous()
+    s = (e.squeeze(-1) + 127).to(torch.uint8).view(torch.float8_e8m0fnu).contiguous()
+    return q8, s, torch.ones(1, dtype=torch.float32)
 
-E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
 
-
-def deq_mx4(name):
-    """the adapter's MXFP4 quantization of a GGUF [N, K] tensor, dequantized for the reference"""
+def deq_mx8(name):
+    """the adapter's MXFP8 quantization of a GGUF [N, K] tensor, dequantized for the reference"""
     w = f32(name)
-    p, s, _ = quantize_mxfp4(w)
-    u = p.view(torch.uint8)
-    code = torch.stack([u & 15, u >> 4], dim=-1).reshape(w.shape)
-    v = E2M1[(code & 7).long()] * torch.where(code >= 8, -1.0, 1.0)
-    return v * torch.exp2(s.view(torch.uint8).float() - 127).repeat_interleave(32, dim=-1)
+    q8, s, _ = quantize_mxfp8(w)
+    return q8.float() * torch.exp2(s.view(torch.uint8).float() - 127).repeat_interleave(32, dim=-1)
 
 
 def vperm(head_dim):
@@ -100,7 +101,7 @@ def nrm(name):
 def mlp_w(L):
     r = {"w_norm": nrm(f"blk.{L}.post_attention_norm.weight"), "input_permutation": torch.zeros(1, dtype=torch.int32)}
     for i, n in enumerate(("ffn_gate", "ffn_up", "ffn_down"), 1):
-        p, s, s2 = mx4(f"blk.{L}.{n}.weight")
+        p, s, s2 = mx8(f"blk.{L}.{n}.weight")
         r.update({f"w{i}": p, f"w_scale{i}": s, f"w_scale2_{i}": s2, f"w_zp_scale{i}": torch.zeros(1, dtype=torch.bfloat16)})
     return r
 
@@ -110,16 +111,16 @@ def gdn_w(L):
     _, _, w, state, conv = random_case(1, hidden=H, key_heads=KH, value_heads=VH, key_dim=KD, value_dim=VD)
     vp = vperm(VD)
     qkv_perm = np.concatenate([np.arange(2 * KH * KD), 2 * KH * KD + vp])
-    p, s, s2 = mx4(f"blk.{L}.attn_qkv.weight", row_perm=qkv_perm)
+    p, s, s2 = mx8(f"blk.{L}.attn_qkv.weight", row_perm=qkv_perm)
     nq = KH * KD
     w["w_q"], w["w_k"], w["w_v"] = p[:nq], p[nq:2 * nq], p[2 * nq:]
     w["w_q_scale"], w["w_k_scale"], w["w_v_scale"] = s[:nq], s[nq:2 * nq], s[2 * nq:]
     for n in ("w_q", "w_k", "w_v"): w[n + "_scale2"] = s2
-    w["w_z"], w["w_z_scale"], w["w_z_scale2"] = mx4(f"blk.{L}.attn_gate.weight", row_perm=vp)
-    w["w_o"], w["w_o_scale"], w["w_o_scale2"] = mx4(f"blk.{L}.ssm_out.weight", col_perm=vp)
+    w["w_z"], w["w_z_scale"], w["w_z_scale2"] = mx8(f"blk.{L}.attn_gate.weight", row_perm=vp)
+    w["w_o"], w["w_o_scale"], w["w_o_scale2"] = mx8(f"blk.{L}.ssm_out.weight", col_perm=vp)
     hp = vperm(1)
     for n, g in (("w_a", "ssm_alpha"), ("w_b", "ssm_beta")):
-        w[n], w[n + "_scale"], w[n + "_scale2"] = quantize_mxfp4(f32(f"blk.{L}.{g}.weight")[hp])
+        w[n], w[n + "_scale"], w[n + "_scale2"] = quantize_mxfp8(f32(f"blk.{L}.{g}.weight")[hp])
     w["A_log" if "A_log" in w else "a_log"] = torch.log(-f32(f"blk.{L}.ssm_a")[hp])
     w["dt_bias"] = f32(f"blk.{L}.ssm_dt.bias")[hp]
     conv_w = f32(f"blk.{L}.ssm_conv1d.weight")                              # [10240, 4]
@@ -133,35 +134,35 @@ def gdn_w(L):
 def gqa_w(L):
     w = {}
     for n, g in (("q", "attn_q"), ("k", "attn_k"), ("v", "attn_v"), ("o", "attn_output")):
-        w["w_" + n], w["w_scale_" + n], w["w_scale2_" + n] = mx4(f"blk.{L}.{g}.weight")
+        w["w_" + n], w["w_scale_" + n], w["w_scale2_" + n] = mx8(f"blk.{L}.{g}.weight")
         w["w_zeropoint_" + n] = torch.zeros(1, dtype=torch.bfloat16)
     rot = int(HD * C.get("partial_rotary_factor", 0.25))
-    ang = torch.arange(ROPE_CTX)[:, None].double() / (1e7 ** (torch.arange(0, rot, 2).double() / rot))[None, :]
+    ang = torch.arange(16384)[:, None].double() / (1e7 ** (torch.arange(0, rot, 2).double() / rot))[None, :]
     w.update(w_norm_attn=nrm(f"blk.{L}.attn_norm.weight"), w_norm_q=f32(f"blk.{L}.attn_q_norm.weight") / HD**0.5,
              w_norm_k=f32(f"blk.{L}.attn_k_norm.weight").bfloat16(), cos=ang.cos().float(), sin=ang.sin().float(),
              partial_rotary_factor=0.25)
-    return torch.zeros(CACHE_CTX // 256, 2, 256, KVH, HD, dtype=torch.bfloat16), w, mlp_w(L)
+    return torch.zeros(64, 2, 256, KVH, HD, dtype=torch.bfloat16), w, mlp_w(L)
 
 
 def gguf_into_hf(sd, L):
-    """the HF layer's projection weights replaced by the GGUF's, quantized exactly as the adapter (MXFP4, value heads
+    """the HF layer's projection weights replaced by the GGUF's, quantized exactly as the adapter (MXFP8, value heads
     back in HF order): the reference has the kernel's weights"""
     vp, hp = vperm(VD), vperm(1)
     def put(k, v):
         assert sd[k].shape == v.shape, (k, sd[k].shape, v.shape)
         sd[k] = v.float()
     if f"linear_attn.in_proj_qkv.weight" in sd:
-        q = deq_mx4(f"blk.{L}.attn_qkv.weight"); nq = KH * KD
+        q = deq_mx8(f"blk.{L}.attn_qkv.weight"); nq = KH * KD
         put("linear_attn.in_proj_qkv.weight", torch.cat([q[:2 * nq], q[2 * nq:][vp]]))
-        put("linear_attn.in_proj_z.weight", deq_mx4(f"blk.{L}.attn_gate.weight")[vp])
-        put("linear_attn.in_proj_a.weight", deq_mx4(f"blk.{L}.ssm_alpha.weight")[hp])
-        put("linear_attn.in_proj_b.weight", deq_mx4(f"blk.{L}.ssm_beta.weight")[hp])
-        put("linear_attn.out_proj.weight", deq_mx4(f"blk.{L}.ssm_out.weight")[:, vp])
+        put("linear_attn.in_proj_z.weight", deq_mx8(f"blk.{L}.attn_gate.weight")[vp])
+        put("linear_attn.in_proj_a.weight", deq_mx8(f"blk.{L}.ssm_alpha.weight")[hp])
+        put("linear_attn.in_proj_b.weight", deq_mx8(f"blk.{L}.ssm_beta.weight")[hp])
+        put("linear_attn.out_proj.weight", deq_mx8(f"blk.{L}.ssm_out.weight")[:, vp])
     else:
         for n, g in (("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")):
-            put(f"self_attn.{n}.weight", deq_mx4(f"blk.{L}.{g}.weight"))
+            put(f"self_attn.{n}.weight", deq_mx8(f"blk.{L}.{g}.weight"))
     for n, g in (("gate_proj", "ffn_gate"), ("up_proj", "ffn_up"), ("down_proj", "ffn_down")):
-        put(f"mlp.{n}.weight", deq_mx4(f"blk.{L}.{g}.weight"))
+        put(f"mlp.{n}.weight", deq_mx8(f"blk.{L}.{g}.weight"))
 
 
 def hf_block(x):
@@ -202,7 +203,7 @@ def main():
     x = f32("token_embd.weight")[ids].bfloat16()                             # [T, H]
     if os.getenv("REF_ONLY") == "1":
         ref = hf_block(x)
-        rp = ROOT / "build" / "2b" / f"check_ref_{H}_{NL}.pt"
+        rp = ROOT / "build" / "2b" / f"check_ref_{H}_{NL}_{TAG}.pt"
         torch.save(ref, rp)
         print("reference", rp, flush=True)
         return
@@ -220,7 +221,7 @@ def main():
         layers.append((None, w, mlp_w(L)))
     # One state pool for every delta-net layer, in the adapter's phase-major order (phase p's block b is
     # layer 4 b + p). The kernel then has four state inputs (27B's form), not one bank per phase: the known-good
-    # 27B prefill keeps its recurrent state in one bank, and the 9B kernel is the same graph at 9B shapes.
+    # 27B prefill keeps its recurrent state in one bank; this is the same graph at the 0.8B shapes.
     if os.getenv("SHARED_STATE", "1") == "1":
         order = [4 * b + p for p in range(3) for b in range(NL // 4)]
         for name in ("state", "q_conv_state", "k_conv_state", "v_conv_state"):
@@ -228,7 +229,7 @@ def main():
             pool = torch.stack(rows)
             for index, il in enumerate(order):
                 layers[il][1][name + "_in"] = layers[il][1][name + "_out"] = pool[index]
-    saved = ROOT / "build" / "2b" / f"check_y_{H}_{NL}.pt"
+    saved = ROOT / "build" / "2b" / f"check_y_{H}_{NL}_{TAG}.pt"
     if os.path.exists(saved):
         y = torch.load(saved)
         return finish(x, y)
@@ -237,8 +238,7 @@ def main():
                                run_mode=os.getenv("RUN_MODE", "PYRUN"))
     y = x.clone()
     meta = (torch.arange(T, dtype=torch.int32).expand(3, -1).contiguous(), torch.tensor([0, 0], dtype=torch.int32),
-            torch.arange(CACHE_CTX // 256, dtype=torch.int32), torch.tensor([T], dtype=torch.int32),
-            torch.tensor([0, 0], dtype=torch.int32))
+            torch.arange(64, dtype=torch.int32), torch.tensor([T], dtype=torch.int32), torch.tensor([0, 0], dtype=torch.int32))
     kernels[T][4, 4](y, *meta, y, valid_tokens=torch.tensor([T], dtype=torch.int32), **weights)
     print("kernel done", flush=True)
     torch.save(y, saved)
@@ -248,7 +248,7 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
         compiled = sorted(glob.glob(str(out / "forward_qwen38_blocks.*.compiled.axmodel")), key=os.path.getmtime)
         assert compiled, f"no compiled axmodel under {out}"
-        dst = out / f"{os.environ.get('KNAME', 'qwen35_2b_prefill256_mx4_kvc_c16384_npu4')}.axmodel"
+        dst = out / f"{os.environ.get('KNAME', 'qwen35_2b_prefill256_mx8_kvc_c16384_npu4')}.axmodel"
         shutil.copyfile(compiled[-1], dst)
         import board_io
         print("board io:", board_io.fix(str(dst)), flush=True)
@@ -256,21 +256,22 @@ def main():
 
 
 def finish(x, y):
-    rp = ROOT / "build" / "2b" / f"check_ref_{H}_{NL}.pt"
+    rp = ROOT / "build" / "2b" / f"check_ref_{H}_{NL}_{TAG}.pt"
     ref = torch.load(rp) if os.path.exists(rp) else hf_block(x)
     a, b = y.float(), ref.float()
     cos = torch.nn.functional.cosine_similarity(a, b, dim=-1)
     print(f"NORM1={int(NORM1)} cos mean {cos.mean():.5f} min {cos.min():.5f}; rows 0/1/255 {cos[0]:.4f} {cos[1]:.4f} {cos[255]:.4f}; "
           f"|y| {a.abs().mean():.3f} |ref| {b.abs().mean():.3f}")
-    print(f"ACCEPT rows cos mean {cos.mean():.6f} min {cos.min():.6f} "
-          f"({'PASS' if cos.mean() >= 0.9995 and cos.min() >= 0.999 else 'FAIL'})", flush=True)
+    mcos = float(os.environ.get("MINCOS", "0.999"))
+    print(f"ACCEPT rows cos mean {cos.mean():.6f} min {cos.min():.6f} (min gate {mcos}) "
+          f"({'PASS' if cos.mean() >= 0.9995 and cos.min() >= mcos else 'FAIL'})", flush=True)
     da, db = a - x.float(), b - x.float()
     dc = torch.nn.functional.cosine_similarity(da, db, dim=-1)
     print(f"delta (block output - input): cos mean {dc.mean():.5f} min {dc.min():.5f}; |d_y| {da.abs().mean():.4f} "
           f"|d_ref| {db.abs().mean():.4f}; ratio of norms per row mean {(da.norm(dim=-1) / db.norm(dim=-1)).mean():.4f}")
     torch.save(b, rp)
     if FULL:
-        assert cos.mean() >= 0.9995 and cos.min() >= 0.999, (float(cos.mean()), float(cos.min()))
+        assert cos.mean() >= 0.9995 and cos.min() >= mcos, (float(cos.mean()), float(cos.min()))
 
 
 if __name__ == "__main__":
