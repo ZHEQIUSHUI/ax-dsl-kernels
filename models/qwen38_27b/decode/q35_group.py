@@ -64,6 +64,9 @@ SKIP = set(filter(None, os.environ.get("SKIP", "").split(",")))
 # KV_UNROLL=2 (prototype, default 1): process two cache pages per loop iteration. The pages and their order are
 # unchanged; only the loop overhead and the page-to-page dependency exposure change. KVF8 only.
 KV_UNROLL = int(os.environ.get("KV_UNROLL", "1"))
+# SIM=0 (build only): skip the single-core layer reference runs and the group simulation, compile the kernel directly
+# from the same input shapes. The compiled model does not depend on the input values.
+SIM = os.environ.get("SIM", "1") == "1"
 KINDS = ["gdn" if q.LAYERS[FIRST + j] == "linear_attention" else "attn" for j in range(G)]
 CORES, H, EPS = L.CORES, L.H, L.EPS
 SPEC = {}  # "L<j>.<name>" -> (pack, element offset, shape)
@@ -718,7 +721,8 @@ def main():
             f.write(f"{key} {p} {off * es[p]} {numel * es[p]}{blk}\n")
     logger.info(f"wrote {dst[: -len('.axmodel')]}.layout (before the simulation)")
     worst = 1.0
-    for step in range(L.STEPS):
+    case = None
+    for step in range(L.STEPS if SIM else 0):
         x0 = L.tokens(W, step)
         cs, sn = L.rope_rows(step)
         att = dict(cos=cs, sin=sn, pos=torch.tensor([step], dtype=torch.int32),
@@ -782,7 +786,19 @@ def main():
         logger.info(f"group step {step}: worst K cache cos {kvc:.6f}")
         logger.info(f"group {tag} step {step}: out cos {cval:.6f} (bitwise {same}), worst gdn state cos {sc:.6f}")
         worst = min(worst, cval)
-    found = glob.glob(f"{build}/grp/cache/group_kernel.*.compiled.axmodel")
+    if case is None:  # SIM=0: the same group inputs (shapes only; the weights are runtime packs)
+        step = 0
+        x0 = L.tokens(W, step)
+        cs, sn = L.rope_rows(step)
+        case = dict(pk, **bank_t, x=x0, out=torch.zeros((1, 1, H), dtype=torch.bfloat16), cs=torch.cat([cs, sn]),
+                    pn=torch.tensor([step, step // BC + 1, step % BC], dtype=torch.int32), mask=L.mask_rows(step))
+        if LMHEAD:
+            case["logits"] = torch.zeros((1, lm["w_lm"].shape[0]))
+        names = iter(outs)
+        for j in range(len(KINDS)):
+            for t_ in gio[j]:
+                case[next(names)] = t_
+    found = glob.glob(f"{build}/grp/cache/group_kernel.*.compiled.axmodel") if SIM else []
     if found:
         path = max(found, key=os.path.getmtime)
     else:  # the newer axnn keeps no cache dir under CRUN: an explicit compile (same arguments) writes the model

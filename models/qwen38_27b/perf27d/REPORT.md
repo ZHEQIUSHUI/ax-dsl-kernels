@@ -6,8 +6,8 @@
 kernel 源：`ax-dsl-kernels/models/qwen38_27b`（分支 `perf27d`，base `b60fc30`）；
 host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
 
-状态：**进行中**。已完成理论下限、上下文曲线、`nblk=0` 历史扫描隔离、实现审阅；
-待完成：GDN/MLP/attention 其余/骨架的分段变体、verify4、MTP、端到端 64k/120k、原型。
+状态：**进行中（测量已完成，原型验证中）**。已完成理论下限、上下文曲线、五段拆解、
+verify4/MTP/输出头、端到端 64k/120k、实现审阅；页循环展开原型已实现并编译，待板上数值+速度验收。
 
 ---
 
@@ -17,16 +17,19 @@ host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
   `lm_head` 实测 3.26 ms、host 约 2 ms，合计与发布 4k 13.5–13.8 tok/s（72–74 ms/token）一致。
 - 长上下文的唯一显著增量是 **KV 历史页扫描**：实测 **29.2 µs / 256-token page / group**（= **0.117 ms / cached token**），
   即 **7.3 µs/page-layer**；每 page-layer 读 512 KiB，边际有效带宽只有 **~72 GB/s**，
-  约为无历史时有效权重流 **~194 GB/s** 的 **37%**。
-- 换算成每 token：4k **1.9 ms（2.7%）**、64k **29.5 ms（30.6%）**、120k **54.7 ms（45.1%）**。
-  分段实测（4k）：MLP **10.42 ms/group（60.8%）**、GDN+attention 投影/state **5.81（33.9%）**、
+  约为无历史整组实测 **198.6 GB/s**（3.234 GB / 16.67 ms）的 **36%**，或 MLP 段 **218 GB/s** 的 **33%**。
+- 换算成每 token：4k **1.9 ms（2.7%）**、64k **29.5 ms（30.6%）**、120k **54.6 ms（45.1%）**。
+  分段实测（4k，五段相减闭合到 ±0.03 ms）：MLP **10.44 ms/group（60.9%）**、
+  GDN 分支（投影+recurrent/conv state）**4.54（26.5%）**、
+  attention 分支（qkv/o 投影+score/value+KV 写，不含历史）**1.28（7.5%）**、
   KV 历史 **0.47（2.7%）**、骨架 **0.43（2.5%）**。
 - 线性拟合 `t(nblk) ≈ 16.65 ms + 0.0292 ms × nblk`（每 group），
   与 4k/16k/32k/64k/128k/256k 实测偏差 <0.5%。
-  外推 120k（nblk=469）：**~30.35 ms/group → ~121.4 ms kernel + 3.3 ms lm_head + ~6.8 ms host ≈ 131.5 ms/token ≈ 7.6 tok/s**；
+  外推 120k（nblk=468）：**~30.32 ms/group → ~121.3 ms kernel + 3.3 ms lm_head + ~6.9 ms host ≈ 131.5 ms/token ≈ 7.6 tok/s**；
   实测 plain 120k **131.5 ms/token（7.60 tok/s）**，与发布 7.7 一致。
 - 实现上的直接原因：每页一次 `index_select` 拉整页 `2*256*4*256 = 512 KiB`，
-  **每页固定开销约 3 µs**（35B 同结论；27B 尚未单独拟合），且页循环无展开/无显式预取重叠；
+  7.29 µs/page-layer 中数据搬运按 218 GB/s 只需 2.4 µs，**每页固定/依赖开销约 4.9 µs**
+  （35B 同法测得固定约 3 µs），且页循环无展开/无显式预取重叠；
   4 核按页号 `c, c+4, ...` 切分，每核仍对全部 24 个 Q head 做 score/value（4× 冗余计算），
   但 KV 字节没有重复读。verify4 每页只读一次，4 行共享同一页；KV 读不随行数翻倍，计算随行数增加。
 
@@ -42,31 +45,41 @@ host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
 |---|---:|---:|
 | 16 层 bank 权重（MXFP4 + E8M0 scale） | 4 group × 3,233,873,920 B | **12,935,495,680** |
 | 小 pack（p4/pw/ps/pf/pb）+ x/cs/pn/mask | 4 × 2,376,334 B | **9,505,336** |
-| GDN recurrent + conv state 读写 | 12 层 × 2 × 3,207,168 B × 4 group | **76,972,032** |
+| GDN recurrent + conv state 读写 | 12 层 × 2 × 3,207,168 B × 4 group | **307,888,128** |
 | KV 新行写入 | 32 层行 × 4 head × 256 dim × 1 B | **32,768** |
 | `lm_head`（MXFP4 248320×5120 + scale） | 635,699,200 + 39,731,200 | **675,471,364** |
-| **合计（不含 KV 历史）** | | **13,697,477,180 (13.70 GB)** |
+| `lm_head` logits 写（248320 f32） | 248320 × 4 | **993,280** |
+| **合计（不含 KV 历史）** | | **13,929,386,556 (13.93 GB)** |
 | KV 历史 | ctx × 32,768 B | **ctx × 32 KiB** |
 
 > 每 cached token：16 个 attention 层 × 2(K/V) × 4 KV head × 256 dim × 1 B = **32,768 B**。
 > 每 page（256 token）全模型：16 × 512 KiB = **8 MiB**。
+> GDN state 每层读+写 = 2 × [(48×128×128 f32) + (3×10240 bf16)] = 6,414,336 B，12 层 × 4 group 即上表 307.9 MB。
+> 小 pack 的 mask 按 256k 的 512 KiB 计；4k 时少约 2 MB，对结论无影响。
+
+按 manifest/布局逐段核对（每 group）：
+**MLP 2,272.8 MB + GDN 738.4 MB + attention 222.8 MB = 3,234.0 MB**，与 16 层 bank 字节一致。
 
 ### 1.2 下限表
 
-以实测无历史 group 的有效流率 **194 GB/s**（3.236 GB / 16.66 ms）作为“已达峰值”参考线；
-另列发布 4k 反推的 187 GB/s，二者差异来自温度/统计口径，结论不变。
+三个参考带宽都来自本次实测：**218 GB/s** 是 MLP 段（最大连续权重流，2.2728 GB / 10.44 ms），
+**198.6 GB/s** 是无历史整组（3.234 GB / 16.67 ms），**194 GB/s** 是保守值。
+注意：218 已是目前观测到的最好段，不能假设 GDN/attention 也能达到；整组 198.6 才是现成路径的现实上限。
 
-| ctx | KV 历史字节 | 总字节 | 下限 @194 GB/s | 下限 @187 GB/s | nblk/group |
-|---:|---:|---:|---:|---:|---:|
-| 4k | 134.2 MB | 13.832 GB | **71.3 ms** | 74.0 ms | 16 |
-| 16k | 536.9 MB | 14.234 GB | **73.4 ms** | 76.1 ms | 64 |
-| 32k | 1.074 GB | 14.771 GB | **76.1 ms** | 79.0 ms | 128 |
-| 64k | 2.147 GB | 15.845 GB | **81.7 ms** | 84.7 ms | 256 |
-| 128k | 4.295 GB | 17.992 GB | **92.8 ms** | 96.2 ms | 512 |
-| 256k | 8.590 GB | 22.287 GB | **114.9 ms** | 119.2 ms | 1024 |
+| ctx | KV 历史字节 | 总字节 | 下限 @218 GB/s | @198.6 GB/s | @194 GB/s | nblk/group |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4k | 134.2 MB | 14.064 GB | **64.5 ms** | 70.8 ms | 72.5 ms | 16 |
+| 16k | 536.9 MB | 14.466 GB | **66.4 ms** | 72.8 ms | 74.6 ms | 64 |
+| 32k | 1.074 GB | 15.003 GB | **68.8 ms** | 75.5 ms | 77.3 ms | 128 |
+| 64k | 2.147 GB | 16.077 GB | **73.8 ms** | 80.9 ms | 82.9 ms | 256 |
+| 128k | 4.295 GB | 18.224 GB | **83.6 ms** | 91.8 ms | 93.9 ms | 512 |
+| 256k | 8.590 GB | 22.518 GB | **103.3 ms** | 113.4 ms | 116.1 ms | 1024 |
 
 发布实测（团队数字）：plain 4k 13.4–13.6 tok/s（73.5–74.6 ms）、64k 8.9（112 ms）、120k 7.7（130 ms）。
-4k 已接近 187–194 GB/s 线；64k/120k 明显高于下限，差额正是 KV 页扫描低效（见 §2）。
+本次实测 4k kernel 68.7 ms + lm_head 3.3 + host ~2 = 74 ms，正好落在 194 GB/s 线上；
+64k/120k 明显高于下限（96.6 / 121.3 ms kernel），差额正是 KV 页扫描低效（见 §2）。
+4k 仍有约 4–5 ms/token 的“把 GDN/attention 也提到 218 GB/s”的理论空间，但 GDN 含串行 recurrent，
+不能全靠带宽解释（见 §5）。
 
 ---
 
@@ -114,10 +127,14 @@ host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
 
 - 每 page-layer：`2 × 256 × 4 × 256 = 524,288 B`。
 - 7.29 µs → **71.9 GB/s**；4 layer/group → 2 MiB / 29.16 µs = **72.0 GB/s**。
-- 对比无历史权重流：3.236 GB / 16.66 ms = **194 GB/s**。
-- 每页固定开销参照 35B：约 **3 µs**（35B 4.78 µs/page-layer、53.6 GB/s）。
-  27B 的 7.4 µs 中约 **4.4 µs** 是数据搬运（512 KiB @ 194 GB/s = 2.7 µs，实际搬运效率 71 GB/s 时 7.4 µs 全部算搬运）。
-  更准确地说：若固定开销 3 µs，则搬运 4.4 µs → **119 GB/s 搬运段**，仍有约 1.6× 空间。
+- 对比同板同包实测的分段有效带宽：
+  MLP **217.7 GB/s**（2.2728 GB / 10.44 ms）、无历史整组 **198.6 GB/s**、
+  GDN 分支 **179.4 GB/s**（(738.4+77.0) MB / 4.544 ms）、attention 分支 **174.2 GB/s**（222.8 MB / 1.28 ms）。
+  KV 扫描只有最好段的 **33%**。
+- 512 KiB @ 218 GB/s 只需 **2.40 µs**，实测 7.29 µs，即每 page-layer 有 **4.9 µs** 的固定/依赖开销
+  没有与搬运重叠。35B 同法测得固定开销约 3 µs；27B 的 page 是 35B 的 2 倍，
+  若固定开销同为 3 µs，则搬运段只有 (7.29−3)=4.29 µs → 122 GB/s，
+  说明页内 gather→score→softmax→value 的串行依赖仍在关键路径上。
   35B 的“固定 3 µs + 1.8 µs 搬运”对应 256 KiB/page-layer；27B 是 512 KiB/page-layer，
   所以固定开销占比应更低，但实测仍只有 71 GB/s，说明页内 gather/softmax 依赖链也在关键路径上。
 
@@ -142,6 +159,13 @@ host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
   value matmul、online-softmax 更新依次依赖；**没有页级 unroll、没有下一頁预取、
   没有把 gather 与上一页的 matmul 重叠**。
 - `nblk` 从 `pn[1]` 读入，所有 4 个 attention 层共用同一个 `nblk`。
+- 每页每核的实际工作量：`kv_page` 拉 512 KiB → 4 个 KV head × 24 个 Q head 的 score
+  （4×256×256 MAC）→ 行 max/exp/sum → 4 个 KV head × 24 Q head 的 value matmul → 重标定并累加。
+  这些都在同一个 range body 里串行，编译器只能在本页内调度；页与页之间没有可重叠的独立工作。
+- **o_proj 是普通 GEMV，不是 35B 的 NMC 路径**：`wo = strip(m["w_o"], c*QH*D, (c+1)*QH*D)`，
+  `q.proj(gated, wo)` 后交给 `reduce()` 做 4 核 fp32 求和。GDN 的 `w_out` 同构。
+  这与 MLP down-projection 的 `strip(w_down, fs)` + `reduce` 完全一样，而 MLP 段实测 217.7 GB/s；
+  所以 35B 的 o_proj 低效结论**不适用于 27B**。
 
 ### verify4（MTP 4 行）
 
@@ -152,7 +176,12 @@ host：`llama`（分支 `perf27d`，base `8f0e59a2e`）。
 - **KV 历史读不随行数翻倍**：4 行共享同一页，每页仍是 512 KiB。
 - score/value 计算约 **4×**；online-softmax 状态也是 4 份。
 - 权重（qkv/o/mlp）在 4 行间共享（一次 matmul 的 M=4），这也是 MTP 的主要收益来源。
-- 待板上量化：verify4 的 page 边际是否与 decode 相同、计算项增加多少（§6 待办）。
+- 实测（§4.3）：verify4 的页边际 = **32.42 µs/nblk/group → 64.7 GB/s**，比 decode 的 71.9 GB/s
+  低 11%，增量正是 4 行 score/value；ntok=1..4 的固定成本相同（18.7 ms/group，±0.8%），
+  证明“每页读一次、4 行共享”在硬件上也成立。
+- `mtp.t1` 不走 `attention_split_qa_rows`，而是 `mtp/mtp_kernel.py` 自己的
+  `attention_split_qa_pre`；它的 KV 是 **bf16 1 MiB/page**（`mtp/build_mtp.py` 的 `kv` dtype），
+  单页循环，实测 8.17 µs/nblk → **128 GB/s**（bf16 页更大，固定开销占比更低）。
 
 ---
 
@@ -207,7 +236,10 @@ mtp.t1（真实 4k 输入 + 页数等价）：
 |---|---:|---:|---:|---:|---:|
 | ms/call | 1.849 | 1.847 | 2.246 | 3.815 | 5.905 |
 
-拟合：**1.723 ms + 0.00817 ms × nblk**；边际 8.17 µs/nblk（512 KiB/page-layer → **64.1 GB/s**）。
+拟合：**1.723 ms + 0.00817 ms × nblk**。**MTP 的 KV 是 bf16**（`mtp/build_mtp.py` 的 `kv` 是
+`(NBLK, 2, BC, HKV*D)` bf16），每 page **1 MiB**，所以边际有效带宽是 **128.4 GB/s**，
+不是 decode 的 512 KiB/page 口径；这也说明 bf16 MTP cache 的扫描效率反而是 decode fp8 cache 的 1.8 倍，
+进一步支持“decode 的 72 GB/s 不是硬件限制，而是每页固定开销/依赖链”的判断。
 固定 1.723 ms 对应 225.7 MB 权重流 → 131 GB/s（小 kernel，效率低于 decode group）。
 
 ### 4.4 端到端（真实长文本，同发布包；板温 40→52/59 °C）
@@ -239,7 +271,7 @@ T_token = T_round / (1 + accepted_per_round)
 ```
 
 4k（nblk=16）：≈ 74.9 + 5.5 + 2.9 + 3.3 + host ≈ 94.6 + host；实测 4k MTP 轮 ~103 ms（host ~8）。
-120k（nblk=469）：≈ 133.8 + 16.7 + 2.9 + 3.3 + host ≈ 156.7 + host；
+120k（nblk=468）：≈ 133.6 + 16.7 + 2.9 + 3.3 + host ≈ 156.5 + host；
 实测轮 ~201 ms（host/其他 ~44 ms，待真实 `REPEAT_ROLE` 复核）。
 
 ---
@@ -248,48 +280,88 @@ T_token = T_round / (1 + accepted_per_round)
 
 ### 5.1 已实测的分段（4k / 64k，真实 4k dump + 页数等价输入）
 
-变体均用同一份发布 bank/pack、同一真实 4k 权重/x/cs/mask；`skipmlp` 去掉 16 层 MLP，
-`bare` 去掉全部子图（只保留 x 拷贝）。相减不严格可加，但下面几项与总量闭合，标为**可靠**。
+变体均用同一份发布 bank/pack、同一真实 4k 权重/x/cs/mask。SKIP 的语义是“去掉该层的那一段、保留该层的 MLP”：
+`skipgdn` 把 12 个 GDN 层换成纯 MLP，`skipattn` 把 4 个 attention 层换成纯 MLP，
+`skipmlp` 去掉 16 层 MLP，`bare` 去掉全部子图。相减不严格可加，但下面五段闭合到 ±0.03 ms，标为**可靠**。
 
 | 段 | 4k ms/group | 64k ms/group | 4k 占比 | 64k 占比 | 依据 |
 |---|---:|---:|---:|---:|---|
 | **全部** | 17.13 | 24.12 | 100% | 100% | 曲线 |
-| **MLP**（16 层 gate/up/down） | **10.42** | **10.42** | 60.8% | 43.2% | full − skipmlp |
-| **GDN + attention 投影/state**（不含历史） | **5.81** | **5.81** | 33.9% | 24.1% | skipmlp(nblk0) − bare |
+| **MLP**（16 层 gate/up/down） | **10.44** | **10.44** | 60.9% | 43.3% | full − skipmlp |
+| **GDN 分支**（qkv/z/b/a/out 投影、conv、recurrent state 读写） | **4.54** | **4.54** | 26.5% | 18.8% | full − skipgdn |
+| **attention 分支**（qkv/o 投影、score/value、KV 写；不含历史） | **1.28** | **1.30** | 7.5% | 5.4% | full − skipattn − KV |
 | **KV 历史页扫描** | **0.47** | **7.45** | 2.7% | 30.9% | full − full(nblk0) |
 | **骨架/launch** | **0.43** | **0.43** | 2.5% | 1.8% | bare |
-| 合计 | 17.13 | 24.12 | | | 闭合 |
+| 合计 | 17.16 | 24.16 | | | 相减非严格，闭合 ±0.03 |
 
-`skipmlp` 实测：nblk=0 **6.2375 ms**，nblk=16 **6.713 ms**，nblk=256 **13.746 ms**；
-即历史扫描斜率 29.3–29.7 µs/nblk，与 full 的 29.165 µs/nblk 一致（**可靠**）。
+原始变体（同温 39–42 °C）：
+
+| 变体 | 4k ms/group | 64k ms/group | 说明 |
+|---|---:|---:|---|
+| full | 17.133 | 24.123 | 曲线 |
+| `skipgdn` | **12.588** | **19.565** | 差 4.54 ms 与 ctx 无关 → GDN 分支纯固定成本 |
+| `skipattn` | **15.383** | **15.374** | 差 1.75 / 8.75 ms；64k 多出的 7.0 ms 全是历史扫描 |
+| `skipmlp` | 6.713 | 13.746 | nblk=0 6.2375；历史斜率 29.3–29.7 µs/nblk |
+| `bare` | 0.429 | 0.429 | 只保留 x 拷贝 |
+
+`skipattn` 在 4k 与 64k 几乎相同（15.383 / 15.374），直接证明**上下文相关成本 100% 在 attention 历史页扫描**；
+`skipgdn` 在两 ctx 也相同（12.588 / 19.565 的差 = full 的 KV 增量），说明 GDN 与上下文无关。
+`skipmlp` 的 nblk 斜率 29.3–29.7 µs 与 full 的 29.165 µs 一致（**可靠**）。
 
 ### 5.2 每 token（×4 group）与长上下文外推
 
 | 段 | 4k ms/token | 64k ms/token | 120k ms/token | 120k 占比 |
 |---|---:|---:|---:|---:|
-| MLP | 41.7 | 41.7 | 41.7 | 34.3% |
-| GDN + attention 投影/state | 23.2 | 23.2 | 23.2 | 19.1% |
-| KV 历史页扫描 | 1.9 | 29.5 | 54.7 | 45.1% |
+| MLP | 41.8 | 41.8 | 41.8 | 34.4% |
+| GDN 分支 | 18.2 | 18.2 | 18.2 | 15.0% |
+| attention 分支（不含历史） | 5.1 | 5.2 | 5.2 | 4.3% |
+| KV 历史页扫描 | 1.9 | 29.5 | 54.6 | 45.0% |
 | 骨架 | 1.7 | 1.7 | 1.7 | 1.4% |
-| **group kernel 合计** | **68.5** | **96.5** | **121.4** | |
+| **group kernel 合计（实测曲线）** | **68.5** | **96.5** | **121.3** | |
 | `lm_head` | 3.3 | 3.3 | 3.3 | |
 | host/其他（实测端到端 − kernel − lm_head） | ~2 | ~4 | ~7 | |
-| **端到端预测** | **~73.8** | **~103.8** | **~131.7** | |
+| **端到端预测** | **~73.8** | **~103.8** | **~131.6** | |
 
 端到端实测：plain 64,562 tokens **104.17 ms/token（9.60 tok/s）**、
 119,784 tokens **131.54 ms/token（7.60 tok/s）**。预测与实测差 <1%，**可靠**。
 
-> 结论：**4k 时 MLP 是大头（60.8%），长上下文时 KV 页扫描成为第一大头（120k 45.1%）**。
-> GDN/attention 投影合计 23.2 ms/token，是第二块固定成本；MLP 41.7 ms/token 是最大固定成本。
-> 短上下文优化 MLP/GDN 的有效带宽，长上下文优先 KV 页扫描。
+> 结论：**4k 时 MLP 是大头（60.9%），长上下文时 KV 页扫描成为第一大头（120k 45.0%）**。
+> GDN 18.2 + attention 5.2 = 23.4 ms/token 是第二块固定成本；MLP 41.8 ms/token 是最大固定成本。
+> 短上下文只能优化 GDN/attention 与 MLP 的有效带宽（上限约 4 ms/token），长上下文优先 KV 页扫描。
 
-### 5.3 还没单独隔离的项（推测）
+### 5.3 分段带宽与 o_proj 结论
 
-- GDN 投影 vs attention 投影：按字节 738.3 MB vs 222.8 MB，若同效率则约 **4.5 ms vs 1.3 ms/group**
-  （18.0 / 5.2 ms/token）；attention 历史 0.47/7.45 ms/group 另计。等 `skipattn`/`skipgdn` 编译完成后替换。
-- GDN o_proj / attention o_proj 的 NMC 效率：27B 尚未单独测；35B 的 o_proj 只有 77–81 GB/s，
-  若 27B 相同，GDN+attention 这 5.81 ms/group 里可能有 0.6–0.9 ms/group 空间。
-- 骨架 0.43 ms/group 是 1-core 的 `bare` 上界；16 层 group 的实际 launch/handoff 可能更低。
+| 段 | 每 group 字节 | 实测 ms/group | 有效带宽 | 同 218 GB/s 应为 | 差额 |
+|---|---:|---:|---:|---:|---:|
+| MLP | 2,272.8 MB | 10.44 | **217.7 GB/s** | 10.44 | 0 |
+| GDN（权重 738.4 + state 77.0） | 815.4 MB | 4.54 | **179.4 GB/s** | 3.74 | 0.80 |
+| attention（权重 222.8，不含历史） | 222.8 MB | 1.28 | **174.2 GB/s** | 1.02 | 0.26 |
+| KV 历史（每 nblk） | 2 MiB | 0.0292 | **71.9 GB/s** | 0.0096 | 0.0196 |
+| 骨架 | — | 0.43 | — | — | — |
+
+**o_proj 不是 35B 那个 NMC 问题**：27B decode 的 `q35_group.py` 里 GDN `w_out` 和 attention `w_o` 都是
+`q.proj(gated, strip(w, c*K, (c+1)*K))` + 4 核 fp32 `reduce`——每核读 1/4 的 K 行、算完整 5120 输出、
+共享 OCM 求和。这和 MLP 的 `down` 投影是**同一个结构**（`strip(w_down, fs)` + `reduce`），
+而 MLP 段整体跑到 217.7 GB/s。所以 35B 的 “o_proj 只有 77–81 GB/s” 结论**不能迁移到 27B**；
+27B 的 o_proj 没有单独的低效证据。
+
+GDN 的 0.80 ms/group 差额更可能是 **144 次串行 `gdn_recurrent_step`**（每核每 group 12 层 × 12 个 value head）
+及 conv/norm 的延迟，而不是带宽：state 本身只有 77 MB/group（@218 为 0.35 ms）。
+attention 的 0.26 ms/group 里包含 score/value 的 4× 冗余计算（每核对全部 24 个 Q head 做）。
+
+骨架 0.43 ms/group 是 `bare`（所有子图都跳过、只留 x 拷贝）的上界；16 层 group 的真实 launch/handoff 已包含在
+各段里，不额外重复计。
+
+### 5.4 prof 构建的等价性（防止“变体本身改变了 kernel”）
+
+- `build_variants.sh` 用同一份源、同一 pack 布局、同一 `G=16` 形状构建；`KV_UNROLL=1`、`SKIP=` 为空时，
+  与发布 kernel 的差别只有 kernel 名。
+- 实测：`prof_none` 在真实 4k dump 上 `out_out.bin` 与发布 kernel **逐 bit 相同**
+  （md5 `fcfaece6befecf4a0875e36f69334086`）；用时 **17.098 / 24.108 ms/group**
+  对比发布 17.133 / 24.123（−0.2% / −0.06%，温 41.3→42.8 °C）。
+- 因此后续变体（skipgdn / skipattn / skipmlp / bare / KV_UNROLL=2）与它的差就是改动本身。
+- **陷阱**：`dump_4k_full/out_out.bin` 是抓取进程的**另一次**调用的输出（与本 dump 的 pn 不对应；
+  直接比较 cos 只有 0.556），不能当数值基线。基线必须用同一批输入重跑发布 kernel 得到。
 
 ---
 
