@@ -31,6 +31,16 @@ def load(name):
     return torch.from_numpy(np.array(raw)).view(DTYPE[item["dtype"]]).reshape(item["shape"])
 
 bank = {n: load(n) for n in MAN}
+# KV and RoPE are runtime state. A larger release bucket only changes their IO
+# shapes, so compile against zeros of the requested page count instead of the
+# pack's own (smaller) test-pack size.
+PAGES = int(os.environ.get("PAGES", "0"))
+if PAGES and PAGES != MAN["b3_kv0"]["shape"][0]:
+    for n in list(bank):
+        if n.startswith("b3_kv"):
+            bank[n] = torch.zeros((PAGES, *MAN[n]["shape"][1:]), dtype=DTYPE[MAN[n]["dtype"]])
+        elif n == "b3_attn_cos_sin_cache":
+            bank[n] = torch.zeros((1, PAGES * 256, MAN[n]["shape"][2]), dtype=DTYPE[MAN[n]["dtype"]])
 NB = MAN["b0_attn_input_norm_w"]["shape"][0]
 state_names = ("state", "q_conv_state", "k_conv_state", "v_conv_state")
 state_bank_names = {f"{n}_in" for n in state_names}
@@ -96,7 +106,7 @@ x = torch.zeros(1, T, 2048, dtype=torch.bfloat16)
 positions = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
 position_ids = torch.stack([positions] * 3)
 indptr = torch.tensor([0, 1], dtype=torch.int32)
-indices = torch.arange(MAN["b3_kv0"]["shape"][0], dtype=torch.int32)
+indices = torch.arange(PAGES or MAN["b3_kv0"]["shape"][0], dtype=torch.int32)
 loc = torch.tensor([[0, 1], [0, 2], [0, 3], [0, 4]], dtype=torch.int32)
 out = torch.zeros(1, T, 2048, dtype=torch.bfloat16)
 # Per-row rank-1 deltas: u / k for every value head, g per head.  Two sets so
