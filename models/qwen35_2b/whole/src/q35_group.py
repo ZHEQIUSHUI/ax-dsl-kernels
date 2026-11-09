@@ -914,11 +914,11 @@ def main():
             od = f"{old}/qwen35_2b_group12_gggagggaggga_mx8_kvc_c16384_npu4.axmodel"
             om, _, _ = precompiled.load(od)
             oi = [v.name for v in om.graph.input]
-            o = precompiled.run(od, {n: case[n] for n in oi}, verbose=False)
+            oo = precompiled.run(od, {n: case[n] for n in oi}, verbose=False)
             hc = precompiled.run(f"{old}/lm_head_combined_n248320_k2048_c4_npu4.axmodel",
-                                 dict(x=o["out"].reshape(1, H), norm_w=lm["norm"], w=lm["w_lm"], s=lm["s_lm"]),
+                                 dict(x=oo["out"].reshape(1, H), norm_w=lm["norm"], w=lm["w_lm"], s=lm["s_lm"]),
                                  verbose=False)
-            hf = o["out"].float().reshape(1, H)
+            hf = oo["out"].float().reshape(1, H)
             hn = (hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + EPS) * lm["norm"]).bfloat16()
             tk = precompiled.run(f"{old}/lm_head_topk_n248320_k2048_t1024_c4_npu4.axmodel",
                                  dict(x=hn, w=lm["w_lm"], s=lm["s_lm"], bias=lm["bias"],
@@ -926,7 +926,7 @@ def main():
             a, b = case["logits"].float().flatten(), hc["out"].float().flatten()
             cos = float((a * b).sum() / (a.norm() * b.norm()).clamp_min(1e-20))
             ov = len(set(tk["ids"].tolist()) & set(int(v) for v in case["kids"][0]))
-            logger.info(f"CHAIN step {step}: old(out cos {L.cos(o['out'], case['out']):.6f}) "
+            logger.info(f"CHAIN step {step}: old(out cos {L.cos(oo['out'], case['out']):.6f}) "
                         f"head logits cos {cos:.9f} max|d| {float((a-b).abs().max()):.3e} "
                         f"id old={int(hc['ids'][0])} merged={int(case['ids'][0])} "
                         f"topk overlap {ov}/{TOPK} vmax d {abs(float(tk['vmax'][0])-float(case['vmax'][0])):.3e} "
