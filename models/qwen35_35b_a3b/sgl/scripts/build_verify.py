@@ -75,6 +75,12 @@ def layer_weights(il):
 
 NLAYERS = int(os.environ.get("NLAYERS", 4 * NB))
 layers = [layer_weights(i % (4 * NB)) for i in range(NLAYERS)]
+kvp = torch.stack([kv for kv, _, _ in layers if kv is not None])
+j = 0
+for i in range(len(layers)):
+    if layers[i][0] is not None:
+        layers[i] = (kvp[j], layers[i][1], layers[i][2])
+        j += 1
 ax.init(chip_num=1, core_num=4)
 prepare = prepare_verify_fast if os.environ.get("VERIFY_FAST") else prepare_verify
 kernel, weights = prepare(layers, mrope_section=(11, 11, 10), cache_path=OUT / "cache")
