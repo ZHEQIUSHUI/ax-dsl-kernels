@@ -13,7 +13,7 @@ from __future__ import annotations
 import glob
 import os
 import sys
-sys.path.insert(0, "/data/junda/work/q27m/src_ks")
+sys.path.insert(0, os.environ.get("SRC_KS", "/data/junda/work/q27m/src_ks"))
 import shutil
 import sys
 from pathlib import Path

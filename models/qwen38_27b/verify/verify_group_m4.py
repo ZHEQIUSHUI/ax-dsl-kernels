@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import sys
 
-sys.path.insert(0, "/data/junda/work/q27m/src_ks")
+sys.path.insert(0, os.environ.get("SRC_KS", "/data/junda/work/q27m/src_ks"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np

@@ -1104,6 +1104,9 @@ def attention_split_qa_rows(c, qa, kv, nblk, masks, attn, tag="", kvs=None):
     heads, exchanged already, + 0 after the rows' KV writes), masks the T rows' masks ([NBLK, BC] each: a row sees the
     cells up to its own), nblk the last row's block count; one pass over the cache blocks for all rows (the scores of
     the T * G rows of a KV head in one matmul); attn [HC, T, G, D] = this core's heads"""
+    if KV_UNROLL == 4 and KVF8 and kvs is None:
+        attention_split_qa_rows_u4(c, qa, kv, nblk, masks, attn, tag, kvs)
+        return
     import ml_dtypes
     HQ, QH, D, HKV, BC, NBLK, G_ = L.HQ, L.QH, L.D, L.HKV, L.BC, L.NBLK, L.G
     T = len(masks)
@@ -1158,6 +1161,124 @@ def attention_split_qa_rows(c, qa, kv, nblk, masks, attn, tag="", kvs=None):
     rest = tuple(masks) + ((kvs,) if kvs is not None else ())
     (kv, qa2, mi, li, oi, zero_col, minus_1, *rest) = ax.dsl.range(
         index, range_start, range_stop, range_step, body, kv, qa2, mi, li, oi, zero_col, minus_1, *rest)
+    part = L.shm_tensor((CORES, R, 2 + D), ax.fp32, name=tag + "attn_part")
+    ax.dsl.move(r=part[c : c + 1, :, 0:1], x=ax.dsl.cast(mi, dtype=ax.fp32).reshape(1, R, 1))
+    ax.dsl.move(r=part[c : c + 1, :, 1:2], x=li.reshape(1, R, 1))
+    ax.dsl.move(r=part[c : c + 1, :, 2:], x=ax.dsl.cast(oi, dtype=ax.fp32).reshape(1, R, D))
+    axd.pub(part)
+    axd.sub(part)
+    RQ = QH * T  # this core's rows: its KV heads' [t][g] blocks are contiguous in [hk][t][g]
+    hs = slice(c * RQ, (c + 1) * RQ)
+    m_all = part[0:1, hs, 0:1].reshape(RQ, 1)
+    for k_ in range(1, CORES):
+        m_all = ax.dsl.maximum(m_all, part[k_ : k_ + 1, hs, 0:1].reshape(RQ, 1))
+    l_sum, o_sum = None, None
+    for k_ in range(CORES):
+        w = ax.dsl.exp(ax.dsl.sub(part[k_ : k_ + 1, hs, 0:1].reshape(RQ, 1), m_all, output_dtype=ax.fp32),
+                       output_dtype=ax.fp32)
+        lw = ax.dsl.mul(part[k_ : k_ + 1, hs, 1:2].reshape(RQ, 1), w, output_dtype=ax.fp32)
+        ow = ax.dsl.mul(part[k_ : k_ + 1, hs, 2:].reshape(RQ, D), w, output_dtype=ax.fp32)
+        l_sum = lw if l_sum is None else ax.dsl.add(l_sum, lw, output_dtype=ax.fp32)
+        o_sum = ow if o_sum is None else ax.dsl.add(o_sum, ow, output_dtype=ax.fp32)
+    ax.dsl.div(o_sum, l_sum, output_dtype=ax.bf16, r=attn.reshape(RQ, D))
+
+
+def attention_split_qa_rows_u4(c, qa, kv, nblk, masks, attn, tag="", kvs=None):
+    """attention_split_qa_rows with two KV pages *prefetched* per iteration and two sequential one-page updates
+    (KV_UNROLL=4, KVF8 only).
+
+    Both gathers are issued before any math, so the second page's DDR read overlaps the first page's scores and value
+    matmul.  The two pages then enter the online-softmax state in exactly the one-page loop's op order; the main range
+    covers the largest multiple-of-8 page prefix and the remainder (<8 pages) uses the original one-page body.
+    Core c takes the page pairs (c, c+4), (c+8, c+12), ... .  The T rows still share one read of each page.
+    """
+    import ml_dtypes
+    HQ, QH, D, HKV, BC, NBLK, G_ = L.HQ, L.QH, L.D, L.HKV, L.BC, L.NBLK, L.G
+    T = len(masks)
+    RT = T * G_  # rows per KV head: [t][g]
+    R = HKV * RT  # all rows: [hk][t][g]
+    minus_1 = ax.dsl.from_numpy(np.full(shape=(1,), dtype=ml_dtypes.bfloat16, fill_value=-1))
+    range_start = ax.dsl.from_numpy(np.array([c], dtype=np.int32), prefix=f"{tag}split_start")
+    range_step = ax.dsl.from_numpy(np.array([CORES], dtype=np.int32), prefix=f"{tag}split_step")
+    range_step2 = ax.dsl.from_numpy(np.array([2 * CORES], dtype=np.int32), prefix=f"{tag}split_step2")
+    range_stop = ax.dsl.load(nblk)
+    qa2 = qa.reshape(R, D)
+    oi = ax.dsl.zeros(shape=(R, D), dtype=ax.bf16)
+    li = ax.dsl.zeros(shape=(R,), dtype=ax.fp32)
+    mi = ax.dsl.full(shape=(R, 1), dtype=ax.bf16, fill_value=-3e38)
+    zero_col = ax.dsl.zeros(shape=(R, 1), dtype=ax.bf16)
+    index = ax.dsl.zeros(shape=(1,), dtype=ax.int32)
+    index2 = ax.dsl.zeros(shape=(1,), dtype=ax.int32)
+    ks = kv_kscale(tag)
+    inv_scale = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=1.0 / KV8_SCALE)
+    four = ax.dsl.from_numpy(np.array([4], dtype=np.int32))
+    two = ax.dsl.from_numpy(np.array([2], dtype=np.int32))
+
+    def split_rest(rest):
+        return (rest[:-1], rest[-1]) if len(rest) > T else (rest, None)
+
+    def gather(kv, idx, rest):
+        masks_, kvs_ = split_rest(rest)
+        kb, vb = kv_page(kv, kvs_, idx)
+        return kb, vb, [L.mask_block(mk, idx, 1) for mk in masks_]
+
+    def fold(kb, vb, mj, mi, li, oi, zero_col, minus_1):
+        loop_mi, loop_li, loop_oi = mi, li, oi
+        m_s = ax.dsl.create_tensor(shape=(R, 1 + BC + 1), dtype=ax.bf16)
+        ax.dsl.move(r=m_s[:, :1], x=mi)
+        ax.dsl.move(r=m_s[:, -1:], x=zero_col)
+        for hk in range(HKV):
+            sj = kv_scores(qa2[hk * RT : (hk + 1) * RT, :], kb, hk, ks)
+            for t in range(T):
+                r0 = hk * RT + t * G_
+                ax.dsl.add(sj[t * G_ : (t + 1) * G_, :], mj[t], output_dtype=ax.bf16,
+                           r=m_s[r0 : r0 + G_, 1 : 1 + BC])
+        m_next = ax.dsl.max(m_s[:, : 1 + BC], dim=-1, keepdim=True)
+        m_s = ax.dsl.sub(m_s, m_next, r=m_s)
+        pj = ax.dsl.exp(m_s[:, 1 : 1 + BC])
+        p32 = ax.dsl.exp(m_s[:, 1 : 1 + BC], output_dtype=ax.fp32)
+        lij = ax.dsl.sum(p32, dim=-1, output_dtype=ax.fp32)
+        ratio = ax.dsl.exp(m_s[:, :1], output_dtype=ax.fp32).reshape(R)
+        ratio_li = ax.dsl.mul(li, ratio, output_dtype=ax.fp32)
+        ax.dsl.add(ratio_li, lij, r=loop_li, output_dtype=ax.fp32)
+        oij = ax.dsl.create_tensor(shape=(R, D), dtype=ax.fp32)
+        for hk in range(HKV):
+            ax.dsl.matmul(pj[hk * RT : (hk + 1) * RT, :], vb[:, hk * D : (hk + 1) * D], output_dtype=ax.fp32,
+                          r=oij[hk * RT : (hk + 1) * RT, :])
+        ax.dsl.mul(oij, inv_scale, r=oij)
+        ratio_oi = ax.dsl.mul(ratio.reshape(R, 1), oi, output_dtype=ax.fp32)
+        ax.dsl.add(ratio_oi, oij, r=loop_oi, output_dtype=ax.bf16)
+        ax.dsl.mul(m_s[:, -1:], minus_1, r=loop_mi)
+        return loop_mi, loop_li, loop_oi
+
+    def body1(idx, kv, qa2, mi, li, oi, zero_col, minus_1, *rest):
+        kb, vb, mj = gather(kv, idx, rest)
+        loop_mi, loop_li, loop_oi = fold(kb, vb, mj, mi, li, oi, zero_col, minus_1)
+        return (kv, qa2, loop_mi, loop_li, loop_oi, zero_col, minus_1, *rest)
+
+    def body2(idx, kv, qa2, mi, li, oi, zero_col, minus_1, *rest):
+        idx_b = ax.dsl.add(idx, four, output_dtype=ax.int32)
+        kb1, vb1, mj1 = gather(kv, idx, rest)
+        kb2, vb2, mj2 = gather(kv, idx_b, rest)
+        mi_a, li_a, oi_a = fold(kb1, vb1, mj1, mi, li, oi, zero_col, minus_1)
+        mi_a, li_a, oi_a = fold(kb2, vb2, mj2, mi_a, li_a, oi_a, zero_col, minus_1)
+        return (kv, qa2, mi_a, li_a, oi_a, zero_col, minus_1, *rest)
+
+    nblk_f = ax.dsl.cast(range_stop, dtype=ax.fp32)
+    four_f = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=4.0)
+    two_f = ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=2.0)
+    nstep = ax.dsl.cast(ax.dsl.floor(ax.dsl.div(nblk_f, four_f, output_dtype=ax.fp32, high_precision=True)),
+                        dtype=ax.int32, output_rounding=1)
+    half = ax.dsl.cast(ax.dsl.floor(ax.dsl.div(ax.dsl.cast(nstep, dtype=ax.fp32), two_f, output_dtype=ax.fp32,
+                                                high_precision=True)), dtype=ax.int32, output_rounding=1)
+    nstep_even = ax.dsl.mul(half, two, output_dtype=ax.int32)
+    main_stop = ax.dsl.mul(nstep_even, four, output_dtype=ax.int32)
+    rest = tuple(masks) + ((kvs,) if kvs is not None else ())
+    (kv, qa2, mi, li, oi, zero_col, minus_1, *rest) = ax.dsl.range(
+        index, range_start, main_stop, range_step2, body2, kv, qa2, mi, li, oi, zero_col, minus_1, *rest)
+    tail_start = ax.dsl.add(main_stop, range_start, output_dtype=ax.int32)
+    (kv, qa2, mi, li, oi, zero_col, minus_1, *rest) = ax.dsl.range(
+        index2, tail_start, range_stop, range_step, body1, kv, qa2, mi, li, oi, zero_col, minus_1, *rest)
     part = L.shm_tensor((CORES, R, 2 + D), ax.fp32, name=tag + "attn_part")
     ax.dsl.move(r=part[c : c + 1, :, 0:1], x=ax.dsl.cast(mi, dtype=ax.fp32).reshape(1, R, 1))
     ax.dsl.move(r=part[c : c + 1, :, 1:2], x=li.reshape(1, R, 1))
