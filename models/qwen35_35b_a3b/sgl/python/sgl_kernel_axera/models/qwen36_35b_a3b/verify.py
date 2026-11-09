@@ -16,6 +16,7 @@ import axnn.dsl as ax
 from axnn.dsl import parallel as axd
 from sgl_kernel_axera.models.weights import block_arguments, block_stages, block_layer
 from sgl_kernel_axera.attention.gdn_verify import gdn_verify_impl
+from sgl_kernel_axera.attention.head35 import verify_head4
 from sgl_kernel_axera.attention.verify_attn import verify_attention_impl
 from sgl_kernel_axera.attention.flash_attn import ATTENTION_WEIGHT_NAMES
 from sgl_kernel_axera.moe.m_qwen3 import moe_kernel_expert_parallel_v2_scf
@@ -45,6 +46,13 @@ def verify_qwen35_blocks(
     ntok,
     layout,
     mrope_section,
+    norm_w=None,
+    w_lm=None,
+    s_lm=None,
+    m=None,
+    ids=None,
+    top_logits=None,
+    logits=None,
     route_debug=None,
     **weights,
 ):
@@ -149,9 +157,20 @@ def verify_qwen35_blocks(
             current = moe_out.reshape(1, rows, x.shape[-1])
         ax.dsl.move(current[:, :, owned], r=hidden)
     ax.dsl.store(hidden, r=output[:, :, owned])
+    if w_lm is not None:
+        final_hidden = ax.dsl.create_tensor(
+            x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name="verify_final_hidden"
+        )
+        ax.dsl.move(hidden, r=final_hidden[:, :, owned])
+        axd.pub(final_hidden)
+        axd.sub(final_hidden)
+        verify_head4(
+            final_hidden.reshape(rows, x.shape[-1]), norm_w, w_lm, s_lm, m,
+            ids, top_logits, logits, cores=cores, rows=rows,
+        )
     if route_buffer is not None:
         ax.dsl.store(route_buffer, r=route_debug)
-    return output, route_debug
+    return output, ids, top_logits, logits
 
 
 

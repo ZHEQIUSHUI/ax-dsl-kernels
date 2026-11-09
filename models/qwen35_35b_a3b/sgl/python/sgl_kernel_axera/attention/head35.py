@@ -29,7 +29,7 @@ UNROLL_N = 2
 def combined_head(hidden, norm_w, w, s, ids, top_logits, out, cores=4, rows=1):
     """hidden [rows,H] bf16 is readable in full by every core."""
     core_id, core_num = ax.program_id(0), ax.num_programs(0)
-    assert core_num == cores and rows == 1
+    assert core_num == cores
     assert hidden.shape == (rows, H) and norm_w.shape == (H,) and w.shape[0] == V
 
     shared = ax.MemoryType.SHARED_OCM
@@ -164,3 +164,24 @@ def combined_head_gated(hidden, head_on, norm_w, w, s, ids, top_logits, out, cor
 
     ax.dsl.if_op(gate, None, head_true, head_false, gate, hidden, norm_w, w, s, ids,
                  top_logits, out)
+
+
+def verify_head4(hidden, norm_w, w, s, m, ids, top_logits, out, cores=4, rows=4):
+    """Final norm + four-row combined head, then mask the rows past the live count."""
+    core_id = ax.program_id(0)
+    combined_head(hidden, norm_w, w, s, ids, top_logits, out, cores=cores, rows=rows)
+    if core_id == 0:
+        idx = ax.dsl.from_numpy(np.arange(1, rows + 1, dtype=np.int32))
+        one = ax.dsl.full((1,), ax.int32, fill_value=1)
+        zero = ax.dsl.zeros((1,), ax.int32)
+        valid = ax.dsl.minimum(
+            ax.dsl.maximum(ax.dsl.load(m) - idx + one, zero), one, output_dtype=ax.uint8
+        ).reshape(rows)
+        ax.dsl.store(
+            ax.dsl.mul(ax.dsl.load(ids), ax.dsl.cast(valid, dtype=ax.int32), output_dtype=ax.int32),
+            r=ids,
+        )
+        ax.dsl.store(
+            ax.dsl.mul(ax.dsl.load(top_logits), ax.dsl.cast(valid, dtype=ax.fp32), output_dtype=ax.fp32),
+            r=top_logits,
+        )

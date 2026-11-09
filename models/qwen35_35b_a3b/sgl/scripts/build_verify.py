@@ -8,6 +8,8 @@ import axnn.dsl as ax
 from axnn.dsl import builder_ as B
 from sgl_kernel_axera.models.qwen36_35b_a3b.verify import prepare_verify, prepare_verify_fast
 
+import board_io
+
 PACK, OUT = Path(sys.argv[1]), Path(sys.argv[2])
 OUT.mkdir(parents=True, exist_ok=True)
 MAN = json.load(open(PACK / "manifest.json"))
@@ -110,13 +112,26 @@ cq = torch.zeros(T, NB * 3, 3, 2048, dtype=torch.bfloat16)
 ck = torch.zeros_like(cq)
 cv = torch.zeros(T, NB * 3, 3, 4096, dtype=torch.bfloat16)
 ntok = torch.tensor([T], dtype=torch.int32)
+HEAD = os.environ.get("VERIFY_HEAD", "1") not in ("", "0")
+V = int(os.environ.get("HEAD_V", "248320"))
+norm_w = torch.zeros(2048, dtype=torch.float32)
+w_lm = torch.zeros((V, 1024), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+s_lm = torch.zeros((V, 64), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+head_m = torch.tensor([T], dtype=torch.int32)
+ids = torch.zeros(T, dtype=torch.int32)
+top_logits = torch.zeros(T, dtype=torch.float32)
+logits = torch.zeros((T, V), dtype=torch.float32)
 try:
     if os.environ.get("VERIFY_FAST"):
+        head_args = dict(norm_w=norm_w, w_lm=w_lm, s_lm=s_lm, m=head_m, ids=ids,
+                         top_logits=top_logits, logits=logits) if HEAD else {}
         kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out,
-                     du, dk, dg, cq, ck, cv, ntok, **weights)
+                     du, dk, dg, cq, ck, cv, ntok, **head_args, **weights)
     else:
+        head_args = dict(norm_w=norm_w, w_lm=w_lm, s_lm=s_lm, m=head_m, ids=ids,
+                         top_logits=top_logits, logits=logits) if HEAD else {}
         kernel[4, 4](x, position_ids, positions, indptr, indices, loc, out,
-                     du, dk, dg, pu, pk, pg, nprev, cq, ck, cv, ntok, **weights)
+                     du, dk, dg, pu, pk, pg, nprev, cq, ck, cv, ntok, **head_args, **weights)
 except Compiled:
     pass
 if os.environ.get("PRINT_DESC"):
@@ -124,9 +139,11 @@ if os.environ.get("PRINT_DESC"):
     print("DESC IN", len(c.input_names))
     for name in c.input_names:
         t = c.tensors[name]
-        print(" IN", name, t.nbytes, tuple(t.shape))
-    print("DESC OUT", [(name, c.tensors[name].nbytes, tuple(c.tensors[name].shape)) for name in c.output_names])
-files = glob.glob(str(OUT / "cache" / "**" / "*.compiled.axmodel"), recursive=True)
-assert len(files) == 1, files
-shutil.copy(files[0], OUT / "qwen35_verify_t4.axmodel")
-print("compiled", files[0], os.path.getsize(files[0]))
+        print(" IN", name, tuple(t.shape), t.dtype)
+    print("DESC OUT", [(name, tuple(c.tensors[name].shape), c.tensors[name].dtype) for name in c.output_names])
+files = sorted(glob.glob(str(OUT / "cache" / "**" / "*.compiled.axmodel"), recursive=True),
+               key=os.path.getmtime)
+assert files, glob.glob(str(OUT / "cache" / "**" / "*"), recursive=True)
+shutil.copy(files[-1], OUT / "qwen35_verify_t4.axmodel")
+print("fixed:", board_io.fix(str(OUT / "qwen35_verify_t4.axmodel")))
+print("compiled", files[-1], os.path.getsize(files[-1]))
