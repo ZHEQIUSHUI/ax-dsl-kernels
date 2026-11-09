@@ -84,6 +84,8 @@ for i in range(len(layers)):
 ax.init(chip_num=1, core_num=4)
 prepare = prepare_verify_fast if os.environ.get("VERIFY_FAST") else prepare_verify
 kernel, weights = prepare(layers, mrope_section=(11, 11, 10), cache_path=OUT / "cache")
+if os.environ.get("VERIFY_ROUTE"):
+    weights["route_debug"] = torch.zeros((NLAYERS * 4, 8), dtype=torch.int32)
 del layers, bank
 gc.collect()
 

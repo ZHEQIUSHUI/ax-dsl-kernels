@@ -56,6 +56,11 @@ def verify_qwen35_blocks(
     width = x.shape[-1] // cores
     owned = slice(core * width, (core + 1) * width)
     assert cores == 4
+    route_buffer = None
+    if route_debug is not None:
+        route_buffer = ax.dsl.create_tensor(
+            (blocks * 4 * rows, 8), ax.int32, ax.MemoryType.SHARED_OCM, name="route_debug_buffer"
+        )
 
     hidden = ax.dsl.load(x[:, :, owned])
     for block in range(blocks):
@@ -68,7 +73,7 @@ def verify_qwen35_blocks(
         for phase, stage in enumerate(stages):
             (kv, stage_weights, moe_weights), banks = block_layer(stage, block_index, input_banks)
             stage = block * 4 + phase
-            route_slot = None if route_debug is None else route_debug[stage * rows : (stage + 1) * rows]
+            route_slot = None if route_buffer is None else route_buffer[stage * rows : (stage + 1) * rows]
             layer_index = ax.dsl.add(
                 ax.dsl.mul(block_index, ax.dsl.full((1,), ax.int32, 3), output_dtype=ax.int32),
                 ax.dsl.full((1,), ax.int32, phase),
@@ -144,7 +149,9 @@ def verify_qwen35_blocks(
             current = moe_out.reshape(1, rows, x.shape[-1])
         ax.dsl.move(current[:, :, owned], r=hidden)
     ax.dsl.store(hidden, r=output[:, :, owned])
-    return output
+    if route_buffer is not None:
+        ax.dsl.store(route_buffer, r=route_debug)
+    return output, route_debug
 
 
 
