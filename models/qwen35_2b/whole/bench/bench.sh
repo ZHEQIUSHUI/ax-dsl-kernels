@@ -2,14 +2,13 @@
 # Reproduce the README performance table on an AX8860 board.
 #   sh bench.sh          plain release benchmark (short / chat / 4k / sampled)
 #   sh bench.sh mtp      10-scene MTP benchmark (plain, adaptive, forced)
-#   sh bench.sh ppl      perplexity gate (-ub 1 and -ub 4, plain and MTP kernels)
+#   sh bench.sh ppl      perplexity gate (-ub 1 and -ub 4, single kernels directory)
 set -u
 H=$(cd "$(dirname "$0")" && pwd)
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/opt/lib}
 G=${GGUF:-$H/qwen3.5-2b-q8_0.gguf}
 PPL=${PPL:-$H/ppl_zh.txt}
-KPLAIN=${KPLAIN:-$H/kernels}
-KMTP=${KMTP:-$H/kernels_mtp}
+K=${K:-$H/kernels}
 BIN=$H/bin/llama-completion
 BINPPL=$H/bin/llama-perplexity
 SRV=$H/bin/llama-server
@@ -65,7 +64,7 @@ run_case() {
     before=$(hot_mc)
     log=$D/$tag.log
     start=$(date +%s)
-    GGML_AXERA_KERNEL_DIR=$KPLAIN "$BIN" -m "$G" -ngl 99 -c "$ctx" -b 4096 -ub 4096 -f "$prompt" \
+    GGML_AXERA_KERNEL_DIR=$K "$BIN" -m "$G" -ngl 99 -c "$ctx" -b 4096 -ub 4096 -f "$prompt" \
         -n 128 --seed 1234 -no-cnv --no-display-prompt "$@" > "$log" 2>&1
     rc=$?
     elapsed=$(( $(date +%s) - start ))
@@ -104,18 +103,19 @@ run_health() {
 }
 
 run_mtp_mode() {
-    mode=$1; port=$2; kdir=$3
+    mode=$1; port=$2
     case "$mode" in
         plain)  spec=""; envext="" ;;
         adapt)  spec="--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling greedy"
-                envext="LLAMA_SPEC_STRUCT_EXTRA=翻译,译文,translate,列出,列表,list" ;;
+                # Match run.sh's adaptive default: sampled requests start dormant, structured greedy prompts draft.
+                envext="LLAMA_SPEC_SAMPLE_DORMANT=1 LLAMA_SPEC_STRUCT_EXTRA=翻译,译文,translate,列出,列表,list" ;;
         forced) spec="--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling greedy"
                 envext="LLAMA_SPEC_ADAPTIVE=0" ;;
     esac
     slog=$D/mtp.$mode.server.log
     rows=$D/mtp.$mode.rows
     : > "$rows"
-    GGML_AXERA_KERNEL_DIR=$kdir env $envext "$SRV" -m "$G" -ngl 99 -c 16384 -b 4096 -ub 4096 \
+    GGML_AXERA_KERNEL_DIR=$K env $envext "$SRV" -m "$G" -ngl 99 -c 16384 -b 4096 -ub 4096 \
         -np 1 --cache-ram 0 --jinja --chat-template-file "$CHAT_TEMPLATE" \
         --reasoning off --host 127.0.0.1 --port "$port" $spec > "$slog" 2>&1 &
     sp=$!
@@ -152,13 +152,13 @@ run_mtp_mode() {
 run_mtp_bench() {
     echo "BENCH_META package=$H"
     echo "BENCH_META mode=mtp scenes=$MTP_SCENES"
-    echo "BENCH_META kernels_plain=$KPLAIN kernels_mtp=$KMTP"
-    echo "BENCH_META kernels_mtp_md5=$(md5sum "$KMTP/manifest.json" 2>/dev/null | awk '{print $1}')"
+    echo "BENCH_META kernels=$K"
+    echo "BENCH_META kernels_manifest_md5=$(md5sum "$K/manifest.json" 2>/dev/null | awk '{print $1}')"
     echo "BENCH_META completion_md5=$(md5sum "$SRV" 2>/dev/null | awk '{print $1}')"
     echo "BENCH_META bin_commit=$(cat "$H/BIN_COMMIT" 2>/dev/null | tr -d '\n')"
-    run_mtp_mode plain  18130 "$KPLAIN" || return 1
-    run_mtp_mode adapt  18131 "$KMTP"   || return 1
-    run_mtp_mode forced 18132 "$KMTP"   || return 1
+    run_mtp_mode plain  18130 || return 1
+    run_mtp_mode adapt  18131 || return 1
+    run_mtp_mode forced 18132 || return 1
     echo "MTP_TABLE_BEGIN"
     echo '| scene | plain | adapt | forced | adapt/plain | forced/plain | adapt acc | adapt tok/round | adapt ms/round | forced acc | forced ms/round |'
     echo '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
@@ -180,17 +180,14 @@ run_mtp_bench() {
 run_ppl() {
     [ -f "$PPL" ] || { echo "PPL_FILE_MISSING $PPL"; return 1; }
     echo "BENCH_META ppl=$PPL md5=$(md5sum "$PPL" | awk '{print $1}')"
-    for k in plain mtp; do
-        if [ "$k" = plain ]; then kdir=$KPLAIN; else kdir=$KMTP; fi
-        for ub in 1 4; do
-            log=$D/ppl.$k.ub$ub.log
-            GGML_AXERA_KERNEL_DIR=$kdir "$BINPPL" -m "$G" -ngl 99 -c 512 --chunks 2 -b 512 -ub "$ub" \
-                -f "$PPL" > "$log" 2>&1
-            rc=$?
-            ppl=$(grep -a 'Final estimate: PPL' "$log" | tail -1 | sed -n 's/.*PPL = *\([0-9][0-9.]*\).*/\1/p')
-            [ -n "$ppl" ] || ppl=NA
-            printf 'PPL_RESULT kernels=%-5s ub=%s ppl=%s rc=%s\n' "$k" "$ub" "$ppl" "$rc"
-        done
+    for ub in 1 4; do
+        log=$D/ppl.ub$ub.log
+        GGML_AXERA_KERNEL_DIR=$K "$BINPPL" -m "$G" -ngl 99 -c 512 --chunks 2 -b 512 -ub "$ub" \
+            -f "$PPL" > "$log" 2>&1
+        rc=$?
+        ppl=$(grep -a 'Final estimate: PPL' "$log" | tail -1 | sed -n 's/.*PPL = *\([0-9][0-9.]*\).*/\1/p')
+        [ -n "$ppl" ] || ppl=NA
+        printf 'PPL_RESULT ub=%s ppl=%s rc=%s\n' "$ub" "$ppl" "$rc"
     done
 }
 
@@ -201,12 +198,12 @@ esac
 
 echo "BENCH_META package=$H"
 echo "BENCH_META libax_engine_md5=$(md5sum /opt/lib/libax_engine.so 2>/dev/null | awk '{print $1}')"
-echo "BENCH_META kernels_md5_md5=$(md5sum "$KPLAIN/kernels.md5" 2>/dev/null | awk '{print $1}')"
+echo "BENCH_META kernels_md5_md5=$(md5sum "$K/kernels.md5" 2>/dev/null | awk '{print $1}')"
 echo "BENCH_META completion_md5=$(md5sum "$BIN" 2>/dev/null | awk '{print $1}')"
 echo "BENCH_META bin_commit=$(cat "$H/BIN_COMMIT" 2>/dev/null | tr -d '\n')"
 echo "BENCH_META llama_version=$("$BIN" --version 2>&1 | tr '\n' ' ' | sed 's/  */ /g')"
 echo "BENCH_WARMUP one unmeasured 4k run, 8 tokens"
-GGML_AXERA_KERNEL_DIR=$KPLAIN "$BIN" -m "$G" -ngl 99 -c 8192 -b 4096 -ub 4096 -f "$H/p4k.txt" \
+GGML_AXERA_KERNEL_DIR=$K "$BIN" -m "$G" -ngl 99 -c 8192 -b 4096 -ub 4096 -f "$H/p4k.txt" \
     -n 8 --temp 0 -no-cnv --no-display-prompt > "$D/warmup.log" 2>&1
 echo "BENCH_WARMUP rc=$?"
 
