@@ -179,9 +179,10 @@ def qwen35_whole_roles(io, tag, ctx=CONTEXT):
     row-split projections from those banks, the output head, the whole ViT in one kernel. `tag` is the model's kernel
     file prefix (qwen35_9b / qwen35_2b / qwen35_08b); the weight format (mx4 / mx8) follows the prefill kernel."""
     fmt = r"(?:mx4|mx8)"
-    groups = sorted(f[:-8] for f in io if re.fullmatch(rf"{tag}_group\d+_[ga]+_{fmt}_kvc_c{ctx}_npu4\.axmodel", f))
+    groups = sorted(f[:-8] for f in io
+                    if re.fullmatch(rf"{tag}_group\d+_[ga]+_{fmt}(?:_lm[48](?:topk)?)?_kvc_c{ctx}_npu4\.axmodel", f))
     pres = sorted(f[:-8] for f in io
-                  if re.fullmatch(rf"{tag}_prefill256(?:_b\d+)?_{fmt}_kvc_c{ctx}(?:_b\d+)?_npu4\.axmodel", f))
+                  if re.fullmatch(rf"{tag}_prefill256(?:_b\d+)?_{fmt}(?:_lm[48])?_kvc_c{ctx}(?:_b\d+)?_npu4\.axmodel", f))
     vits = sorted(f[:-8] for f in io if re.fullmatch(rf"{tag}_vit\d+_npu4\.axmodel", f))
     if not groups or not pres or not vits:
         sys.exit(f"qwen35_whole {tag}: decode {len(groups)}, prefill {len(pres)}, vit {len(vits)} kernels")
@@ -192,14 +193,17 @@ def qwen35_whole_roles(io, tag, ctx=CONTEXT):
     attn = f"{tag}_attn_{kind}_kvc_c16384_npu1"
     gdn = gdn if gdn + ".axmodel" in io else f"qwen35_gdn_{kind}_npu1"  # 9B reuses the shared descriptors
     attn = attn if attn + ".axmodel" in io else f"qwen35_attn_{kind}_kvc_c16384_npu1"
-    return {
+    roles = {
         "layer.gdn": gdn,       # IO only: the parameters of a GDN layer
         "layer.attn": attn,  # IO only: the parameters of an attention layer
         "decode.group": groups[-1],
         "prefill": pres[0],
-        "lm_head": f"mul_mat_{kind}_n248320_k{H}_npu4",
         "vit": vits[0],
     }
+    head = f"mul_mat_{kind}_n248320_k{H}_npu4"
+    if head + ".axmodel" in io:  # (a merged head in the layer kernels has no separate kernel)
+        roles["lm_head"] = head
+    return roles
 
 def vperm(ins, n, vh=48):
     """the value-head reorder of a delta-net parameter (GGUF tiled -> HF grouped) for the decode group of qwen38_27b:

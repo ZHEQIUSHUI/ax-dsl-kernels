@@ -27,9 +27,10 @@ from loguru import logger
 import axnn.dsl as ax
 import q35_group as G
 import q35_layer_mc as L
+import q35_mx_build as mb
 import q35_step as q
 from group_common import compare_layout, dump_json, make_group_bundle
-from verify_group_m4 import T, make_source, snapshot_shapes, layer_io_names
+from verify_group_m4 import LMHEAD4, T, make_source, snapshot_shapes, layer_io_names
 
 MODEL = os.environ["MODEL"]
 FIRST = int(os.environ.get("FIRST", "0"))
@@ -121,6 +122,18 @@ def main():
     for j, kind in enumerate(G.KINDS):
         for name, t in zip(layer_io_names(kind, j), ios4[j]):
             case4[name] = t
+    if LMHEAD4:
+        emb = W("embed_tokens.weight")
+        if G.LMFMT == "mx4":
+            wq, sq = G.K.quant_mxfp4(emb.float())
+            wq = wq.view(torch.float4_e2m1fn_x2)
+        else:
+            wq, sq = mb.quant_mxfp8(emb)
+        case4.update(head=torch.tensor([1], dtype=torch.int32),
+                     norm_w=torch.randn(L.H).float() * 0.1 + 1,
+                     w_lm=wq, s_lm=sq.view(torch.float8_e8m0fnu),
+                     ids=torch.zeros((T,), dtype=torch.int32), top_logits=torch.zeros((T,)),
+                     logits=torch.zeros((T, wq.shape[0])))
     init_resident(ios4)
 
     def write_meta():
@@ -129,7 +142,7 @@ def main():
                 f.write(f"{p} - 0 {case4[p].numel() * case4[p].element_size()}\n")
             f.write("\n".join(bundle.lines) + "\n")
         outs = ["out"] + [n for j, kind in enumerate(G.KINDS) for n in layer_io_names(kind, j)] + \
-               ["ssnap", "cqsnap", "cksnap", "cvsnap"]
+               ["ssnap", "cqsnap", "cksnap", "cvsnap"] + (["ids", "top_logits", "logits"] if LMHEAD4 else [])
         io = {"kernel": NAME, "run_mode": RUN_MODE,
               "inputs": [desc(case4[n], n) for n in order if case4[n] is not None],
               "outputs": [desc(case4[n], n) for n in outs],
@@ -152,6 +165,18 @@ def main():
     k = ax.builder(run_mode=ax.RunMode(RUN_MODE), enable_cache=RUN_MODE == "CRUN", dump_path=f"{sub}/run")(fn)
     k[CORES](*[case4[n] for n in order])
     q.RESIDENT.clear()
+
+    if LMHEAD4:
+        hf = case4["out"].float().reshape(T, L.H)
+        hn = (hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + L.EPS) * case4["norm_w"].float()).bfloat16().float()
+        dq = case4["w_lm"].float() * torch.exp2(case4["s_lm"].view(torch.uint8).float() - 127).repeat_interleave(32, -1)
+        lr = hn @ dq.T
+        lg = case4["logits"].float()
+        cos = torch.nn.functional.cosine_similarity(lr, lg, dim=-1)
+        ids = lr.argmax(-1)
+        logger.info(f"verify merged head rows cos {[round(float(c), 6) for c in cos]} "
+                    f"ids got {case4['ids'].tolist()} ref {ids.tolist()}")
+        assert float(cos.min()) > 0.999, cos
 
     if RUN_MODE == "CRUN":
         paths = glob.glob(f"{sub}/run/cache/{fn.__name__}.*.compiled.axmodel")

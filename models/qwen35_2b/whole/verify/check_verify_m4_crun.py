@@ -28,11 +28,12 @@ from loguru import logger
 import axnn.dsl as ax
 import q35_group as G
 import q35_layer_mc as L
+import q35_mx_build as mb
 import q35_step as q
 from board_common import dump_json
 from group_common import make_group_bundle
 import resident_pyrun as rp
-from verify_group_m4 import T, snapshot_shapes, layer_io_names
+from verify_group_m4 import LMHEAD4, T, snapshot_shapes, layer_io_names
 
 POS0 = int(os.environ.get("POS0", "254"))
 FIRST = int(os.environ.get("FIRST", "0"))
@@ -130,6 +131,18 @@ def main():
                 cksnap=torch.zeros(sh[2], dtype=torch.bfloat16),
                 cvsnap=torch.zeros(sh[3], dtype=torch.bfloat16))
     case.update(names_ios(ios))
+    if LMHEAD4:
+        emb = W("embed_tokens.weight")
+        if G.LMFMT == "mx4":
+            wq, sq = G.K.quant_mxfp4(emb.float())
+            wq = wq.view(torch.float4_e2m1fn_x2)
+        else:
+            wq, sq = mb.quant_mxfp8(emb)
+        case.update(head=torch.tensor([1], dtype=torch.int32),
+                    norm_w=torch.randn(L.H, dtype=torch.float32) * 0.1 + 1,
+                    w_lm=wq, s_lm=sq.view(torch.float8_e8m0fnu),
+                    ids=torch.zeros((T,), dtype=torch.int32), top_logits=torch.zeros((T,)),
+                    logits=torch.zeros((T, wq.shape[0])))
     if RUN_MODE == "PYRUN":
         seed = names_ios(ios)
         seed.update({n: case[n] for n in ("out", "ssnap", "cqsnap", "cksnap", "cvsnap")})
@@ -143,6 +156,19 @@ def main():
         rp.clear()
         q.RESIDENT.clear()
     logger.info(f"{RUN_MODE} verifier T={T} wall {time.time()-t0:.1f}s")
+    if os.environ.get("CHAIN") == "1" and LMHEAD4 and RUN_MODE == "CRUN":
+        import precompiled
+        old = os.environ.get("OLD_KERNELS", "/data/junda/work/qsmall/mtp2b/kernels_mtp_old")
+        hc = precompiled.run(f"{old}/lm_head_combined_n248320_k2048_c4_m4_npu4.axmodel",
+                             dict(x=case["out"].reshape(T, L.H), norm_w=case["norm_w"], w=case["w_lm"],
+                                  s=case["s_lm"], m=torch.tensor([T], dtype=torch.int32)), verbose=False)
+        lc, idm = [], []
+        for r in range(T):
+            a, b = case["logits"][r].float(), hc["out"][r].float()
+            lc.append(float((a * b).sum() / (a.norm() * b.norm()).clamp_min(1e-20)))
+            idm.append(int(hc["ids"][r]) == int(case["ids"][r]))
+        logger.info(f"CHAIN verify: old m4 head cos {[round(c, 8) for c in lc]} ids match {idm} "
+                    f"old {hc['ids'].tolist()} merged {case['ids'].tolist()}")
 
     dump_dir = os.environ.get("DUMP_BOARD")
     if dump_dir:
@@ -151,13 +177,23 @@ def main():
         for n in order:
             (d / f"{n}.bin").write_bytes(case[n].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
         outs_all = ["out"] + [n for j, kind in enumerate(G.KINDS) for n in layer_io_names(kind, j)] + \
-                   ["ssnap", "cqsnap", "cksnap", "cvsnap"]
+                   ["ssnap", "cqsnap", "cksnap", "cvsnap"] + (["ids", "top_logits", "logits"] if LMHEAD4 else [])
         torch.save({n: case[n].detach().cpu().clone() for n in outs_all}, d / "crun.pt")
         dump_json(d / "meta.json", {"outputs": {n: {"shape": list(case[n].shape),
                                                     "dtype": str(case[n].dtype).removeprefix("torch."),
                                                     "bytes": case[n].numel() * case[n].element_size()}
                                                 for n in outs_all}})
         logger.info(f"board inputs and CRUN outputs written to {d}")
+
+    if LMHEAD4:
+        hf = case["out"].float().reshape(T, L.H)
+        hn = (hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + L.EPS) * case["norm_w"].float()).bfloat16().float()
+        dq = case["w_lm"].float() * torch.exp2(case["s_lm"].view(torch.uint8).float() - 127).repeat_interleave(32, -1)
+        lr = hn @ dq.T
+        lc = [cos(case["logits"][r], lr[r]) for r in range(T)]
+        logger.info(f"merged verify head row cos {[round(float(c), 7) for c in lc]} "
+                    f"ids got {case['ids'].tolist()} ref {lr.argmax(-1).tolist()}")
+        assert min(lc) > 0.999, lc
 
     allres = {}
     for nt in NT:

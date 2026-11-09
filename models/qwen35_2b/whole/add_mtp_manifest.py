@@ -82,7 +82,7 @@ def main():
     ver_packs, ver_members = parse_layout(args.verify_layout)
 
     for name in (args.verify_name, args.mtp_t1, args.mtp_prompt, args.draft_name, args.verify_head):
-        if name + ".axmodel" not in io:
+        if name and name + ".axmodel" not in io:
             sys.exit(f"{args.io}: no IO entry for {name}.axmodel")
 
     norms = {
@@ -123,10 +123,12 @@ def main():
     add_kernel("decode.verify", args.verify_name, (ver_packs, ver_members))
     add_kernel("mtp.t1", args.mtp_t1, (mtp_packs, mtp_members))
     add_kernel("mtp.prompt", args.mtp_prompt, (mtp_packs, mtp_members))
-    ins, outs = kernel_io(io, args.draft_name)
-    man["kernels"]["lm_head.draft"] = {"file": args.draft_name + ".axmodel", "in": ins, "out": outs}
-    ins, outs = kernel_io(io, args.verify_head)
-    man["kernels"]["lm_head.verify"] = {"file": args.verify_head + ".axmodel", "in": ins, "out": outs}
+    if args.draft_name:
+        ins, outs = kernel_io(io, args.draft_name)
+        man["kernels"]["lm_head.draft"] = {"file": args.draft_name + ".axmodel", "in": ins, "out": outs}
+    if args.verify_head:
+        ins, outs = kernel_io(io, args.verify_head)
+        man["kernels"]["lm_head.verify"] = {"file": args.verify_head + ".axmodel", "in": ins, "out": outs}
 
     with open(args.out, "w") as f:
         json.dump(man, f, indent=1)

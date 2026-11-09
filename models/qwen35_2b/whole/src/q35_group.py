@@ -45,7 +45,15 @@ KVX = os.environ.get("KVX", "0") == "1"
 # LMHEAD=1 (the group covers every layer): also the final norm and the output projection (tied embedding rows, in the
 # layers' weight format, or LMFMT=mx8 / mx4), logits [1, V] f32 as one more output; V / CORES rows per core
 LMHEAD = os.environ.get("LMHEAD", "0") == "1"
+# LMTOPK=1 (any group): a final RMSNorm + combined output head (full logits, greedy id/logit) and the fused
+# penalties + exact top-K.  Both halves are gated by runtime scalars (head, topk_on), so the host runs the head
+# only on the last group and top-K only for the NPU sampler.  The head weight and norm are direct inputs, not
+# pack members.
+LMTOPK = os.environ.get("LMTOPK", "0") == "1"
+assert not (LMHEAD and LMTOPK)
 LMFMT = os.environ.get("LMFMT", "mx4" if K.MX4 and not K.MIX else "mx8")
+TOPK = int(os.environ.get("TOPK", "1024"))
+LMCHUNKS = int(os.environ.get("LMCHUNKS", "8"))
 FIRST = int(os.environ.get("FIRST", 0))
 KINDS = ["gdn" if q.LAYERS[FIRST + j] == "linear_attention" else "attn" for j in range(G)]
 CORES, H, EPS = L.CORES, L.H, L.EPS
@@ -441,8 +449,225 @@ def members(src, j, banks=None):
     return m
 
 
-def group_body(x, packs, cs, pn, mask, out, io, banks=None):
-    """packs: name -> pack; io: per layer j its state / conv or kc / vc tensors"""
+def _ld(t):
+    return t if t.memory_type == ax.MemoryType.OCM else ax.dsl.load(t)
+
+
+def _head_rmsnorm(x, weight, rows):
+    """The released combined head's final norm: fp32 square/sum/div, fp32 weight, bf16 projection input."""
+    squared = ax.dsl.mul(x, x, output_dtype=ax.fp32)
+    square_sum = ax.dsl.sum(squared, dim=-1, keepdim=True, output_dtype=ax.fp32)
+    hidden = ax.dsl.full((1,), ax.fp32, fill_value=H)
+    eps = ax.dsl.full((1,), ax.fp32, fill_value=EPS)
+    denom = ax.dsl.sqrt(ax.dsl.add(ax.dsl.div(square_sum, hidden), eps))
+    normalized = ax.dsl.div(x, denom, output_dtype=ax.fp32)
+    return ax.dsl.mul(normalized, weight.reshape(1, H), output_dtype=ax.bf16)
+
+
+def _positive_mask(x):
+    return ax.dsl.clip(ax.dsl.mul(x, ax.dsl.full((1,), ax.fp32, fill_value=1e30),
+                                  output_dtype=ax.fp32), min=0.0, max=1.0)
+
+
+def _penalised(raw, bias_c, pos_c, neg_c, sl, name):
+    p = ax.dsl.create_tensor(raw.shape, ax.fp32, ax.MemoryType.OCM, name=name)
+    pos = _positive_mask(raw)
+    scale = ax.dsl.add(neg_c[sl],
+                       ax.dsl.mul(ax.dsl.sub(pos_c[sl], neg_c[sl], output_dtype=ax.fp32),
+                                  pos, output_dtype=ax.fp32),
+                       output_dtype=ax.fp32)
+    ax.dsl.mul(raw, scale, output_dtype=ax.fp32, r=p)
+    ax.dsl.add(p, bias_c[sl], output_dtype=ax.fp32, r=p)
+    return p
+
+
+def _head_combined(c, x, norm_w, w, s, rows, ids, top_logits, out):
+    """Final norm + output projection + greedy argmax, exactly the released lm_head combined kernel."""
+    V = w.shape[0]
+    per_core = V // CORES
+    chunk_rows = per_core // LMCHUNKS
+    rows0 = c * per_core
+    xh = _head_rmsnorm(x, _ld(norm_w), rows)
+    tile = max(16, min(1024, ((512 if LMFMT == "mx8" else 256) * 1024) //
+                       (H if LMFMT == "mx8" else H // 2)))
+    chunk_max = ax.dsl.create_tensor((rows, LMCHUNKS), ax.fp32, ax.MemoryType.OCM,
+                                     name="merged_chunk_max")
+    chunk_id = ax.dsl.create_tensor((rows, LMCHUNKS), ax.int32, ax.MemoryType.OCM,
+                                    name="merged_chunk_id")
+    for ci in range(LMCHUNKS):
+        cols = slice(rows0 + ci * chunk_rows, rows0 + (ci + 1) * chunk_rows)
+        raw = ax.dsl.create_tensor((rows, chunk_rows), ax.fp32, ax.MemoryType.OCM,
+                                   name=f"merged_raw_{ci}")
+        linear(xh, w[cols], s[cols], f"merged_lm_{ci}", output_dtype=ax.fp32,
+               oc_tile_size=tile, r=raw)
+        ax.dsl.store(raw, r=out[:, cols])
+        for r in range(rows):
+            ax.dsl.max(raw[r:r + 1], dim=-1, keepdim=True,
+                       r=chunk_max[r:r + 1, ci:ci + 1])
+            ax.dsl.argmax(raw[r:r + 1], dim=-1, keepdim=True,
+                          r=chunk_id[r:r + 1, ci:ci + 1])
+    local_pos = ax.dsl.create_tensor((rows, 1), ax.int32, ax.MemoryType.OCM,
+                                     name="merged_local_pos")
+    local_v = ax.dsl.create_tensor((rows, 1), ax.fp32, ax.MemoryType.OCM,
+                                   name="merged_local_value")
+    local_i = ax.dsl.create_tensor((rows, 1), ax.int32, ax.MemoryType.OCM,
+                                   name="merged_local_id")
+    for r in range(rows):
+        ax.dsl.max(chunk_max[r:r + 1], dim=-1, keepdim=True, r=local_v[r:r + 1])
+        ax.dsl.argmax(chunk_max[r:r + 1], dim=-1, keepdim=True, r=local_pos[r:r + 1])
+        ax.dsl.gather(chunk_id[r:r + 1], local_pos[r:r + 1], dim=-1,
+                      r=local_i[r:r + 1])
+    chunk_step = ax.dsl.full((rows, 1), ax.int32, fill_value=chunk_rows)
+    chunk_off = ax.dsl.create_tensor((rows, 1), ax.int32, ax.MemoryType.OCM,
+                                     name="merged_chunk_offset")
+    ax.dsl.mul(local_pos, chunk_step, r=chunk_off)
+    ax.dsl.add(local_i, chunk_off, r=local_i)
+    off = ax.dsl.full((rows, 1), ax.int32, fill_value=rows0)
+    ax.dsl.add(local_i, off, r=local_i)
+
+    cross_v = ax.dsl.create_tensor((rows, CORES), ax.fp32, ax.MemoryType.SHARED_OCM,
+                                   name="merged_cross_values")
+    cross_i = ax.dsl.create_tensor((rows, CORES), ax.int32, ax.MemoryType.SHARED_OCM,
+                                   name="merged_cross_ids")
+    ax.dsl.move(local_v, r=cross_v[:, c:c + 1])
+    ax.dsl.move(local_i, r=cross_i[:, c:c + 1])
+    axd.pub(cross_v)
+    axd.pub(cross_i)
+    axd.sub(cross_v)
+    axd.sub(cross_i)
+    if c == 0:
+        final_pos = ax.dsl.create_tensor((rows, 1), ax.int32, ax.MemoryType.OCM,
+                                         name="merged_final_pos")
+        final_i = ax.dsl.create_tensor((rows, 1), ax.int32, ax.MemoryType.OCM,
+                                       name="merged_final_id")
+        final_v = ax.dsl.create_tensor((rows, 1), ax.fp32, ax.MemoryType.OCM,
+                                       name="merged_final_value")
+        for r in range(rows):
+            ax.dsl.argmax(cross_v[r:r + 1], dim=-1, keepdim=True,
+                          r=final_pos[r:r + 1])
+            ax.dsl.gather(cross_i[r:r + 1], final_pos[r:r + 1], dim=-1,
+                          r=final_i[r:r + 1])
+            ax.dsl.max(cross_v[r:r + 1], dim=-1, keepdim=True,
+                       r=final_v[r:r + 1])
+        ax.dsl.store(final_i.reshape(rows), r=ids)
+        ax.dsl.store(final_v.reshape(rows), r=top_logits)
+
+
+def _head_topk(c, out, bias, mul_pos, mul_neg, temp, values, ids, vmax, sumexp):
+    """Penalised exact top-K + full-vocabulary max/sumexp, exactly the released lm_head.topk kernel."""
+    V = out.shape[-1]
+    K_ = TOPK
+    per_core = V // CORES
+    chunk_rows = per_core // LMCHUNKS
+    rows0 = c * per_core
+    bias_c = ax.dsl.load(bias[rows0:rows0 + per_core])
+    pos_c = ax.dsl.load(mul_pos[rows0:rows0 + per_core])
+    neg_c = ax.dsl.load(mul_neg[rows0:rows0 + per_core])
+    temp_o = ax.dsl.load(temp)
+
+    cand_v = ax.dsl.create_tensor((1, LMCHUNKS * K_), ax.fp32, ax.MemoryType.OCM,
+                                  name="topk_chunk_values")
+    cand_i = ax.dsl.create_tensor((1, LMCHUNKS * K_), ax.int32, ax.MemoryType.OCM,
+                                  name="topk_chunk_ids")
+    local_logits = ax.dsl.create_tensor((1, per_core), ax.fp32, ax.MemoryType.OCM,
+                                        name="topk_local_logits")
+    for ci in range(LMCHUNKS):
+        sl = slice(ci * chunk_rows, (ci + 1) * chunk_rows)
+        raw = _ld(out[:, rows0 + ci * chunk_rows:rows0 + (ci + 1) * chunk_rows]).reshape(1, chunk_rows)
+        p = _penalised(raw, bias_c, pos_c, neg_c, sl, f"topk_pen_{ci}")
+        ax.dsl.move(p, r=local_logits[:, sl])
+        chunk_pos = ax.dsl.create_tensor((1, K_), ax.int32, ax.MemoryType.OCM,
+                                         name=f"topk_chunk_pos_{ci}")
+        ax.dsl.topk(p, k=K_, dim=-1,
+                    r_values=cand_v[:, ci * K_:(ci + 1) * K_],
+                    r_indices=chunk_pos)
+        chunk_off = ax.dsl.full((1, K_), ax.int32, fill_value=ci * chunk_rows)
+        ax.dsl.add(chunk_pos, chunk_off, r=cand_i[:, ci * K_:(ci + 1) * K_])
+    local_v = ax.dsl.create_tensor((1, K_), ax.fp32, ax.MemoryType.OCM,
+                                   name="topk_local_values")
+    local_pos = ax.dsl.create_tensor((1, K_), ax.int32, ax.MemoryType.OCM,
+                                     name="topk_local_pos")
+    local_i = ax.dsl.create_tensor((1, K_), ax.int32, ax.MemoryType.OCM,
+                                   name="topk_local_ids")
+    ax.dsl.topk(cand_v, k=K_, dim=-1, r_values=local_v, r_indices=local_pos)
+    ax.dsl.gather(cand_i, local_pos, dim=-1, r=local_i)
+    off = ax.dsl.full((1, K_), ax.int32, fill_value=rows0)
+    ax.dsl.add(local_i, off, r=local_i)
+
+    cross_v = ax.dsl.create_tensor((CORES, K_), ax.fp32, ax.MemoryType.SHARED_OCM,
+                                   name="topk_cross_values")
+    cross_i = ax.dsl.create_tensor((CORES, K_), ax.int32, ax.MemoryType.SHARED_OCM,
+                                   name="topk_cross_ids")
+    ax.dsl.move(local_v, r=cross_v[c:c + 1, :])
+    ax.dsl.move(local_i, r=cross_i[c:c + 1, :])
+
+    local_max = ax.dsl.max(local_logits, dim=-1, keepdim=True)
+    cross_max = ax.dsl.create_tensor((CORES, 1), ax.fp32, ax.MemoryType.SHARED_OCM,
+                                     name="topk_cross_max")
+    ax.dsl.move(local_max, r=cross_max[c:c + 1, :])
+    axd.pub(cross_v)
+    axd.pub(cross_i)
+    axd.pub(cross_max)
+    axd.sub(cross_v)
+    axd.sub(cross_i)
+    axd.sub(cross_max)
+    gmax = ax.dsl.max(cross_max, dim=0, keepdim=True)
+    z = ax.dsl.exp(ax.dsl.mul(ax.dsl.sub(local_logits, gmax, output_dtype=ax.fp32),
+                              ax.dsl.reciprocal(temp_o, output_dtype=ax.fp32),
+                              output_dtype=ax.fp32), output_dtype=ax.fp32)
+    local_sum = ax.dsl.sum(z, dim=-1, keepdim=True, output_dtype=ax.fp32)
+    cross_sum = ax.dsl.create_tensor((CORES, 1), ax.fp32, ax.MemoryType.SHARED_OCM,
+                                     name="topk_cross_sumexp")
+    ax.dsl.move(local_sum, r=cross_sum[c:c + 1, :])
+    axd.pub(cross_sum)
+    axd.sub(cross_sum)
+    if c == 0:
+        final_v = ax.dsl.create_tensor((1, K_), ax.fp32, ax.MemoryType.OCM,
+                                       name="topk_final_values")
+        final_i = ax.dsl.create_tensor((1, K_), ax.int32, ax.MemoryType.OCM,
+                                       name="topk_final_ids")
+        ax.dsl.topk(cross_v.reshape(1, CORES * K_), k=K_, dim=-1,
+                    r_values=final_v, r_indices=local_pos)
+        ax.dsl.gather(cross_i.reshape(1, CORES * K_), local_pos, dim=-1, r=final_i)
+        ax.dsl.store(final_v, r=values.reshape(1, K_))
+        ax.dsl.store(final_i, r=ids.reshape(1, K_))
+        ax.dsl.store(gmax.reshape(1), r=vmax)
+        ax.dsl.store(ax.dsl.sum(cross_sum, dim=0, keepdim=True).reshape(1), r=sumexp)
+
+
+def head_body(x, head, topk_on, norm_w, w, s, bias, mul_pos, mul_neg, temp,
+              ids, top_logits, values, kid, vmax, sumexp, out):
+    """The merged decode head.  ``head`` gates the projection/argmax, ``topk_on`` the sampler's top-K."""
+    c = ax.program_id(0)
+    hd = _ld(head).reshape(1)
+    tk = _ld(topk_on).reshape(1)
+
+    def head_true(cond, hv, tv, nw, wv, sv, bv, pv, nv, tempv, iv, ol, vv, ki, vm, se, ov):
+        _head_combined(c, hv.reshape(1, H), nw, wv, sv, 1, iv, ol, ov)
+
+        def topk_true(cond2, hv2, tv2, nw2, wv2, sv2, bv2, pv2, nv2, tempv2,
+                      iv2, ol2, vv2, ki2, vm2, se2, ov2):
+            _head_topk(c, ov2, bv2, pv2, nv2, tempv2, vv2, ki2, vm2, se2)
+            return (cond2, hv2, tv2, nw2, wv2, sv2, bv2, pv2, nv2, tempv2,
+                    iv2, ol2, vv2, ki2, vm2, se2, ov2)
+
+        def topk_false(*a):
+            return a
+
+        ax.dsl.if_op(tk, None, topk_true, topk_false, tk, hv, tv, nw, wv, sv, bv, pv, nv,
+                     tempv, iv, ol, vv, ki, vm, se, ov)
+        return (cond, hv, tv, nw, wv, sv, bv, pv, nv, tempv, iv, ol, vv, ki, vm, se, ov)
+
+    def head_false(*a):
+        return a
+
+    ax.dsl.if_op(hd, None, head_true, head_false, hd, x, tk, norm_w, w, s, bias, mul_pos,
+                 mul_neg, temp, ids, top_logits, values, kid, vmax, sumexp, out)
+
+
+def group_body(x, packs, cs, pn, mask, out, io, banks=None, head_args=None):
+    """packs: name -> pack; io: per layer j its state / conv or kc / vc tensors; head_args: the merged head's
+    runtime flags, norm, weights, penalties and (logits aside) outputs"""
     c = ax.program_id(0)
     mb.SCALES.clear()
     mb.SCALES2.clear()
@@ -466,6 +691,10 @@ def group_body(x, packs, cs, pn, mask, out, io, banks=None):
         tile = max(16, min(1024, (256 * 1024) // (H // 2))) if LMFMT == "mx4" else 256
         lg = linear(hn, w[rows], m["s_lm"][rows], "lm_head", output_dtype=ax.fp32, oc_tile_size=tile)
         ax.dsl.store(lg.reshape(1, V // CORES), r=io[-1][:, rows])
+    if LMTOPK:
+        hd, tk, norm_w, w_lm, s_lm, bias, mul_pos, mul_neg, temp, ids, top_logits, values, kid, vmax, sumexp, outlogits = head_args
+        head_body(xt, hd, tk, norm_w, w_lm, s_lm, bias, mul_pos, mul_neg, temp,
+                  ids, top_logits, values, kid, vmax, sumexp, outlogits)
 
 
 def kernel_source():
@@ -477,12 +706,17 @@ def kernel_source():
         ios.append("(" + ", ".join(names) + ",)")
     packs = list(PDT)
     lo = ["logits"] if LMHEAD else []
-    params = ", ".join(["x"] + packs + BANK_NAMES + ["cs", "pn", "mask", "out"] + outs + lo)
+    hp = []
+    if LMTOPK:
+        hp = ["head", "topk_on", "norm_w", "w_lm", "s_lm", "bias", "mul_pos", "mul_neg", "temp"]
+        lo = ["logits", "ids", "top_logits", "values", "kids", "vmax", "sumexp"]
+    params = ", ".join(["x"] + packs + BANK_NAMES + ["cs", "pn", "mask", "out"] + outs + hp + lo)
     pd = ", ".join(f"{p}={p}" for p in packs)
     bd = ", ".join(f"{p}={p}" for p in BANK_NAMES)
     io = ", ".join(ios + (["logits"] if LMHEAD else []))
+    ha = (f", head_args=({', '.join(hp)}, {', '.join(lo[1:])}, logits)" if LMTOPK else "")
     return (f"import q35_group as Q\n\n\ndef group_kernel({params}):\n"
-            f"    Q.group_body(x, dict({pd}), cs, pn, mask, out, [{io}], {'dict(' + bd + ')' if BANKS else 'None'})\n"
+            f"    Q.group_body(x, dict({pd}), cs, pn, mask, out, [{io}], {'dict(' + bd + ')' if BANKS else 'None'}{ha})\n"
             f"    return {', '.join(['out'] + outs + lo)}\n"), outs
 
 
@@ -509,12 +743,23 @@ def main():
         args.append(bank_split(K.block_args(a), kind) if BANKS else K.block_args(a))
     # layout: every layer's members in kernel-input order, by dtype, aligned; the layers in S pack sets
     lm = None
-    if LMHEAD:
-        assert FIRST == 0 and G == len(q.LAYERS), "LMHEAD needs the group of every layer"
+    if LMHEAD or LMTOPK:
         emb = W("embed_tokens.weight")
         wq, sq = K.quant_mxfp4(emb.float()) if LMFMT == "mx4" else mb.quant_mxfp8(emb)
         wq = wq.view(torch.float4_e2m1fn_x2) if LMFMT == "mx4" else wq
         lm = dict(norm=(torch.randn(H) * 0.1 + 1).float(), w_lm=wq, s_lm=sq.view(torch.float8_e8m0fnu))
+        if LMTOPK:  # the sampler's penalty fixture (the host replaces these every step)
+            V = wq.shape[0]
+            bias = torch.zeros(V, dtype=torch.float32)
+            mul_pos = torch.ones(V, dtype=torch.float32)
+            mul_neg = torch.ones(V, dtype=torch.float32)
+            for tid in (0, 7, 31, 255, 1024, 65535, V // 2, V - 3):
+                mul_pos[tid] = 1.0 / 1.5
+                mul_neg[tid] = 1.5
+                bias[tid] = -float((tid % 5) + 1)
+            lm.update(bias=bias, mul_pos=mul_pos, mul_neg=mul_neg, temp=torch.tensor([0.7], dtype=torch.float32))
+        if LMHEAD:
+            assert FIRST == 0 and G == len(q.LAYERS), "LMHEAD needs the group of every layer"
         if "p4" not in K.PACKS and LMFMT == "mx4":
             K.PACKS = {"p4": torch.float4_e2m1fn_x2, **K.PACKS}
         if K.NVF:  # the head's E8M0 scales: ps holds the layers' E4M3 ones
@@ -582,7 +827,8 @@ def main():
     REP_, NK_ = NV // L.NK, L.NK
     to_tiled = torch.tensor([(t % NK_) * REP_ + t // NK_ for t in range(NV)])  # tiled head t = r * NK + k <- grouped k * REP + r
     kpfx = os.environ.get("KPFX", "qwen35")
-    name = f"{kpfx}_group{G}_{tag}{K.FMT}{os.environ.get('NAMESFX', '')}{'_lm' + LMFMT[-1] if LMHEAD else ''}_kvc_c{LMAX}"
+    fmtsfx = ('_lm' + LMFMT[-1]) if LMHEAD else ('_lm' + LMFMT[-1] + 'topk' if LMTOPK else '')
+    name = f"{kpfx}_group{G}_{tag}{K.FMT}{os.environ.get('NAMESFX', '')}{fmtsfx}_kvc_c{LMAX}"
     dst = board_io.kernel_file(out_dir, name, CORES)
     with open(dst[: -len(".axmodel")] + ".layout", "w") as f:
         for p in PDT:
@@ -642,6 +888,15 @@ def main():
                     mask=att["mask"])
         if LMHEAD:
             case["logits"] = torch.zeros((1, lm["w_lm"].shape[0]))
+        if LMTOPK:
+            V = lm["w_lm"].shape[0]
+            case.update(head=torch.tensor([1], dtype=torch.int32), topk_on=torch.tensor([1], dtype=torch.int32),
+                        norm_w=lm["norm"], w_lm=lm["w_lm"], s_lm=lm["s_lm"], bias=lm["bias"],
+                        mul_pos=lm["mul_pos"], mul_neg=lm["mul_neg"], temp=lm["temp"],
+                        logits=torch.zeros((1, V)), ids=torch.zeros((1,), dtype=torch.int32),
+                        top_logits=torch.zeros((1,)), values=torch.zeros((1, TOPK)),
+                        kids=torch.zeros((1, TOPK), dtype=torch.int32), vmax=torch.zeros((1,)),
+                        sumexp=torch.zeros((1,)))
         names = iter(outs)
         for j in range(len(KINDS)):  # in place: the simulator zeroes outputs, the board keeps them
             for t_ in gio[j]:
@@ -653,6 +908,29 @@ def main():
         mb.SCALES.clear()
         kg[CORES](*[case[n] for n in L.order(fn)])
         q.RESIDENT.clear()
+        if os.environ.get("CHAIN") == "1" and LMTOPK:
+            import precompiled
+            old = os.environ.get("OLD_KERNELS", "/data/junda/work/qsmall/mtp2b/kernels_mtp_old")
+            od = f"{old}/qwen35_2b_group12_gggagggaggga_mx8_kvc_c16384_npu4.axmodel"
+            om, _, _ = precompiled.load(od)
+            oi = [v.name for v in om.graph.input]
+            o = precompiled.run(od, {n: case[n] for n in oi}, verbose=False)
+            hc = precompiled.run(f"{old}/lm_head_combined_n248320_k2048_c4_npu4.axmodel",
+                                 dict(x=o["out"].reshape(1, H), norm_w=lm["norm"], w=lm["w_lm"], s=lm["s_lm"]),
+                                 verbose=False)
+            hf = o["out"].float().reshape(1, H)
+            hn = (hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + EPS) * lm["norm"]).bfloat16()
+            tk = precompiled.run(f"{old}/lm_head_topk_n248320_k2048_t1024_c4_npu4.axmodel",
+                                 dict(x=hn, w=lm["w_lm"], s=lm["s_lm"], bias=lm["bias"],
+                                      mul_pos=lm["mul_pos"], mul_neg=lm["mul_neg"], temp=lm["temp"]), verbose=False)
+            a, b = case["logits"].float().flatten(), hc["out"].float().flatten()
+            cos = float((a * b).sum() / (a.norm() * b.norm()).clamp_min(1e-20))
+            ov = len(set(tk["ids"].tolist()) & set(int(v) for v in case["kids"][0]))
+            logger.info(f"CHAIN step {step}: old(out cos {L.cos(o['out'], case['out']):.6f}) "
+                        f"head logits cos {cos:.9f} max|d| {float((a-b).abs().max()):.3e} "
+                        f"id old={int(hc['ids'][0])} merged={int(case['ids'][0])} "
+                        f"topk overlap {ov}/{TOPK} vmax d {abs(float(tk['vmax'][0])-float(case['vmax'][0])):.3e} "
+                        f"sumexp rel {abs(float(tk['sumexp'][0])-float(case['sumexp'][0]))/max(abs(float(tk['sumexp'][0])),1e-20):.3e}")
         if LMHEAD:  # the output head on the reference's last hidden state (torch, dequantized weights)
             hf = ref.float().reshape(1, H)
             hn = (hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + EPS) * lm["norm"]).bfloat16().float()
@@ -664,6 +942,22 @@ def main():
                 dq = lm["w_lm"].float()
             dq = dq * torch.exp2(lm["s_lm"].view(torch.uint8).float() - 127).repeat_interleave(mb.GROUP, -1)
             logger.info(f"group {tag} step {step}: logits cos {L.cos(case['logits'], hn @ dq.T):.6f}")
+        if LMTOPK:
+            hf = ref.float().reshape(1, H)
+            hn = (hf * torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + EPS) * lm["norm"]).bfloat16().float()
+            dq = lm["w_lm"].float() * torch.exp2(lm["s_lm"].view(torch.uint8).float() - 127).repeat_interleave(mb.GROUP, -1)
+            lr = hn @ dq.T
+            pid = int(torch.argmax(lr, dim=-1)[0])
+            got_id = int(case["ids"][0])
+            pr = lr * torch.where(lr > 0, lm["mul_pos"], lm["mul_neg"]) + lm["bias"]
+            rv, ri = torch.topk(pr, TOPK, dim=-1)
+            rmax = pr.max(dim=-1).values
+            rsum = torch.exp((pr - rmax[:, None]) / lm["temp"][0]).sum(dim=-1)
+            overlap = len(set(ri[0].tolist()) & set(int(v) for v in case["kids"][0]))
+            logger.info(f"group {tag} step {step}: merged head logits cos {L.cos(case['logits'], lr):.6f}, "
+                        f"id ref={pid} got={got_id}, topk overlap {overlap}/{TOPK}, "
+                        f"max diff {abs(float(case['vmax'][0]) - float(rmax[0])):.3e}, "
+                        f"sumexp rel {abs(float(case['sumexp'][0]) - float(rsum[0])) / max(abs(float(rsum[0])), 1e-20):.3e}")
         cval = L.cos(o, ref)
         same = bool(torch.equal(o.view(torch.int16), ref.view(torch.int16)))
         sc = min([L.cos(gio[j][0][to_tiled], state["1"][j]) for j, k in enumerate(KINDS) if k == "gdn"] or [1.0])
