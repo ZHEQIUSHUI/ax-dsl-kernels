@@ -14,7 +14,7 @@ import shutil
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/data/junda/work/q27m/src_ks")
+sys.path.insert(0, os.environ.get("SRC_KS", "/data/junda/work/q27m/src_ks"))
 for k, v in dict(G="16", FIRST="0", KVL="cell", BC="256", CORES="4", LMAX="16384", WFMT="mx8",
                  WFMT4="1", BLOCK="1", KVX="1", DEC_SPLIT="1", MODEL="/data/junda/hf/Qwen3.8-27B").items():
     os.environ.setdefault(k, v)
