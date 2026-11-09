@@ -666,3 +666,5 @@ release/full 均从 40.6 °C 起跑；full = decode-u4 + verify4-u4 + mtp.t1-u4�
   （§6.8 实测表、PPL/贪心/needle 门禁与报告）。
 - `e340aa7` qwen38_27b: note bounded MTP comparison vs unbounded acceptance drift
   （固定 `n_predict=1024` 与无限生成的接受率漂移说明）。
+- `963bd3c` / `1184d8c` qwen38_27b: record measurement commits and verify4-u4 build cost
+  （报告修订：commit 表、verify4-u4 1 h 45 min / 100 GB RSS 构建成本）。
