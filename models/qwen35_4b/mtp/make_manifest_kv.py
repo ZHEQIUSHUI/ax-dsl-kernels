@@ -55,6 +55,7 @@ def main():
                   "dtype": dtype_code[d["dtype"]], "shape": d["shape"]} for d in io["outputs"]]
     kv["packs"] = packs
     kv["members"] = members
+    kv["optional"] = True
     m["kernels"]["mtp.promptkv"] = kv
     json.dump(m, open(dst, "w"), indent=1)
     print(f"{dst}: mtp.promptkv -> {model} ({len(kv['in'])} in, packs {packs})")

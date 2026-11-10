@@ -34,11 +34,13 @@ import torch
 from loguru import logger
 
 import axnn.dsl as ax
+import board_io
 import q35_group as Q
 import q35_layer_mc as L
+import q35_layer_pk as K
 import q35_step as q
 from group_common import dump_json
-from mtp_kernel import (P, HF32, T1_INPUTS, T1_OUTPUTS, PROMPT_INPUTS, PROMPT_OUTPUTS,
+from mtp_kernel import (DRAFT_HEAD, P, HF32, T1_INPUTS, T1_OUTPUTS, PROMPT_INPUTS, PROMPT_OUTPUTS,
                         PROMPTKV_INPUTS, PROMPTKV_OUTPUTS, make_bundle, make_kv_bundle,
                         mtp_prompt, mtp_prompt_kv, mtp_t1)
 from mtp_ref import H, MTP_ORDER, MtpWeights, ROT
@@ -63,7 +65,30 @@ def desc(name, t: torch.Tensor):
     return {"name": name, "shape": list(t.shape), "dtype": dtype_name(t.dtype)}
 
 
-def make_state_t1():
+def draft_head_weights(W, random):
+    """The draft vocabulary's rows of the output head, MXFP4 (the host gathers the same rows at runtime)."""
+    ids = np.fromfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "whole", "head",
+                                   "draft_vocab.i32"), dtype=np.int32)
+    if random:
+        wf = torch.randn((len(ids), H), dtype=torch.float32) * 0.02
+    else:
+        emb = Q.q.Weights(MODEL)("embed_tokens.weight")
+        wf = emb[torch.from_numpy(ids.astype(np.int64))].float()
+    wq, sq = K.quant_mxfp4(wf)
+    return wq.view(torch.float4_e2m1fn_x2), sq.view(torch.float8_e8m0fnu), ids
+
+
+def full_head_weights(random):
+    """The target's final output head (the same MXFP4 rows the decode group binds), for catch-up logits."""
+    if random:
+        wf = torch.randn((248320, H), dtype=torch.float32) * 0.02
+    else:
+        wf = Q.q.Weights(MODEL)("embed_tokens.weight").float()
+    wq, sq = K.quant_mxfp4(wf)
+    return wq.view(torch.float4_e2m1fn_x2), sq.view(torch.float8_e8m0fnu)
+
+
+def make_state_t1(draft=None, full=None):
     e = torch.randn((1, 1, H), dtype=torch.float32).bfloat16()
     h = torch.randn((1, 1, H), dtype=torch.float32).bfloat16()
     pos = 3
@@ -73,7 +98,14 @@ def make_state_t1():
     kv = torch.zeros((NBLK, 2, BC, HKV * D), dtype=torch.bfloat16)
     hnext = torch.zeros((1, 1, H), dtype=torch.bfloat16)
     hraw = torch.zeros((1, 1, H), dtype=torch.bfloat16)
-    return dict(e=e, h=h, cs=cs, pn=pn, mask=mask, kv=kv, hnext=hnext, hraw=hraw)
+    case = dict(e=e, h=h, cs=cs, pn=pn, mask=mask, kv=kv, hnext=hnext, hraw=hraw)
+    if DRAFT_HEAD and draft is not None:
+        case.update(wd=draft[0], sd=draft[1], draft_on=torch.tensor([1], dtype=torch.int32),
+                    draft=torch.zeros((1, draft[0].shape[0]), dtype=torch.float32))
+        case.update(wl=full[0], sl=full[1], full_on=torch.tensor([1], dtype=torch.int32),
+                    hw=(torch.randn(H, dtype=torch.float32) * 0.02 + 1),
+                    logits=torch.zeros((1, full[0].shape[0]), dtype=torch.float32))
+    return case
 
 
 def make_state_prompt():
@@ -113,6 +145,7 @@ def run_kernel(fn, sub, case, packs, inputs, outputs, out_dir, name, layout_line
             raise RuntimeError(f"no compiled axmodel under {build}/{sub}/cache")
         dst = Path(out_dir) / f"{name}.axmodel"
         shutil.copy(max(paths, key=os.path.getmtime), dst)
+        logger.info("board io: %s", board_io.fix(str(dst)))
         logger.info(f"wrote {dst} ({dst.stat().st_size} bytes)")
     io = {
         "kernel": name,
@@ -138,8 +171,34 @@ def main():
     packs = bundle.packs
     logger.info(f"MTP packs: " + ", ".join(f"{p} {t.numel() * t.element_size()}B" for p, t in packs.items()))
     if "t1" in only:
-        run_kernel(mtp_t1, "t1", make_state_t1(), packs, T1_INPUTS, T1_OUTPUTS, out_dir,
+        draft = draft_head_weights(W, QW_RANDOM) if DRAFT_HEAD else None
+        full = full_head_weights(QW_RANDOM) if DRAFT_HEAD else None
+        case = make_state_t1(draft, full)
+        run_kernel(mtp_t1, "t1", case, packs, T1_INPUTS, T1_OUTPUTS, out_dir,
                    "qwen35_4b_mtp_t1_mx4_kvc_c16384_npu4", bundle.lines, bundle.pdt)
+        if DRAFT_HEAD:
+            wd, sd = case["wd"], case["sd"]
+            pk = wd.view(torch.uint8)
+            code = torch.stack([pk & 15, pk >> 4], -1).reshape(pk.shape[0], -1).long()
+            dq = (K.E2M1[code & 7] * torch.where(code >= 8, -1.0, 1.0)).float()
+            dq = dq * torch.exp2(sd.view(torch.uint8).float() - 127).repeat_interleave(32, -1)
+            ref = case["hnext"].reshape(1, H).float() @ dq.T
+            a, b = case["draft"].float().reshape(-1), ref.reshape(-1)
+            cos = float((a * b).sum() / (a.norm() * b.norm()).clamp_min(1e-20))
+            logger.info(f"MTP draft head cos vs torch {cos:.9f}")
+            assert cos > 0.999, cos
+            wl, sl = case["wl"], case["sl"]
+            pk = wl.view(torch.uint8)
+            code = torch.stack([pk & 15, pk >> 4], -1).reshape(pk.shape[0], -1).long()
+            dq = (K.E2M1[code & 7] * torch.where(code >= 8, -1.0, 1.0)).float()
+            dq = dq * torch.exp2(sl.view(torch.uint8).float() - 127).repeat_interleave(32, -1)
+            hraw = case["hraw"].reshape(1, H).float()
+            hn = hraw * torch.rsqrt(hraw.pow(2).mean(-1, keepdim=True) + 1e-6) * case["hw"].float()
+            ref = hn.bfloat16().float() @ dq.T
+            a, b = case["logits"].float().reshape(-1), ref.reshape(-1)
+            cos = float((a * b).sum() / (a.norm() * b.norm()).clamp_min(1e-20))
+            logger.info(f"MTP catch-up full head cos vs torch {cos:.9f} id {int(a.argmax())}/{int(b.argmax())}")
+            assert cos > 0.999, cos
     if "prompt" in only:
         run_kernel(mtp_prompt, "prompt", make_state_prompt(), packs, PROMPT_INPUTS, PROMPT_OUTPUTS, out_dir,
                    "qwen35_4b_mtp_prefill256_mx4_kvc_c16384_npu4", bundle.lines, bundle.pdt)
