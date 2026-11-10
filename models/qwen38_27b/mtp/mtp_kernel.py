@@ -37,6 +37,7 @@ WOUT = int(__import__("os").environ.get("WOUT", "0"))  # weight-outer DDR linear
 WMT  = int(__import__("os").environ.get("WMT", "64"))   # row tile for the weight-outer loop
 WOC  = int(__import__("os").environ.get("WOC", "512"))  # output-channel tile for the weight-outer loop
 ROWSPLIT = int(__import__("os").environ.get("ROWSPLIT", "0"))  # partition prompt rows over the NPU cores
+DRAFT_HEAD = __import__("os").environ.get("DRAFT_HEAD", "0") == "1"
 KV_ORDER = ("ln_e", "ln_h", "w_fc", "s_fc", "ln1", "w_k", "s_k", "w_v", "s_v", "k_norm")
 
 # q.proj is q35_mx_build's MX wrapper around linear(); it resolves linear through this
@@ -384,14 +385,60 @@ def mtp_compute(c, e, h, m, cs, pn, mask, kv, tag):
     return hnext, xt, kv
 
 
-def mtp_t1(e, h, p4, pw, ps, pf, pb, cs, pn, mask, kv, hnext, hraw):
+def _draft_head(c, x, w, s, out):
+    """The draft vocabulary's output rows (the host's gathered MXFP4 rows), one core slice each."""
+    NS = w.shape[0]
+    per = NS // L.CORES
+    rows = slice(c * per, (c + 1) * per)
+    lg = _linear(x.reshape(1, H), w[rows], s[rows], "mtp_draft_head",
+                 output_dtype=ax.fp32, oc_tile_size=256)
+    ax.dsl.store(lg.reshape(1, per), r=out[:, rows])
+
+
+def mtp_t1(e, h, p4, pw, ps, pf, pb, cs, pn, mask, kv, hnext, hraw,
+           wd=None, sd=None, draft_on=None, wl=None, sl=None, hw=None, full_on=None,
+           draft=None, ids=None, top_logits=None, logits=None):
     c = ax.program_id(0)
     m = K.unpack("mtp", pw, ps, pf, pb, p4=p4)
     hn, xr, kv = mtp_compute(c, ax.dsl.load(e), ax.dsl.load(h), m, cs, pn, mask, kv, "mtp_")
     if c == 0:
         ax.dsl.store(hn, r=hnext)
         ax.dsl.store(xr, r=hraw)
+    if DRAFT_HEAD:
+        dv = _ld(draft_on).reshape(1)
+
+        def draft_true(cond, hv, wv, sv, ov):
+            _draft_head(c, hv, wv, sv, ov)
+            return cond, hv, wv, sv, ov
+
+        def draft_false(*a):
+            return a
+
+        ax.dsl.if_op(dv, None, draft_true, draft_false, dv, hn, wd, sd, draft)
+        fv = _ld(full_on).reshape(1)
+
+        def full_true(cond, hv, nv, wv, sv, iv, tv, ov):
+            Q._head_combined(c, hv.reshape(1, H), nv, wv, sv, 1, iv, tv, ov)
+            return cond, hv, nv, wv, sv, iv, tv, ov
+
+        def full_false(*a):
+            return a
+
+        ax.dsl.if_op(fv, None, full_true, full_false, fv, xr, hw, wl, sl, ids, top_logits, logits)
+        return hnext, hraw, kv, draft, ids, top_logits, logits
     return hnext, hraw, kv
+
+
+def mtp_t1_head(e, h, p4, pw, ps, pf, pb, cs, pn, mask, kv, hnext, hraw,
+                wd=None, sd=None, draft_on=None, wl=None, sl=None, hw=None, full_on=None,
+                draft=None, ids=None, top_logits=None, logits=None):
+    """The draft-head build entry: the builder reads the *last* return statement of the kernel source
+    (``builder_.get_output_names``), so the conditional returns in ``mtp_t1`` would expose only the
+    mtp block and silently leave the head tensors as inputs.  This wrapper has one unconditional
+    return with every output parameter name."""
+    mtp_t1(e, h, p4, pw, ps, pf, pb, cs, pn, mask, kv, hnext, hraw,
+           wd, sd, draft_on, wl, sl, hw, full_on, draft, ids, top_logits, logits)
+    return hnext, hraw, kv, draft, ids, top_logits, logits
 
 
 def reduce_rows(c, x, partial, tag, row_tile=int(__import__("os").environ.get("RT", "64"))):
@@ -612,8 +659,9 @@ def mtp_prompt(e, h, p4, pw, ps, pf, pb, cs, pn, mask, nblk, kv, hnext, hraw):
     return hnext, hraw, kv
 
 
-T1_INPUTS = ["e", "h", "p4", "pw", "ps", "pf", "pb", "cs", "pn", "mask"]
-T1_OUTPUTS = ["hnext", "hraw", "kv"]
+T1_INPUTS = ["e", "h", "p4", "pw", "ps", "pf", "pb", "cs", "pn", "mask"] + (
+    ["wd", "sd", "draft_on", "wl", "sl", "hw", "full_on"] if DRAFT_HEAD else [])
+T1_OUTPUTS = ["hnext", "hraw", "kv"] + (["draft", "ids", "top_logits", "logits"] if DRAFT_HEAD else [])
 PROMPT_INPUTS = ["e", "h", "p4", "pw", "ps", "pf", "pb", "cs", "pn", "mask", "nblk"]
 PROMPT_OUTPUTS = ["hnext", "hraw", "kv"]
 PROMPTKV_INPUTS = ["e", "h", "p4", "pw", "ps", "pf", "pb", "cs"]
