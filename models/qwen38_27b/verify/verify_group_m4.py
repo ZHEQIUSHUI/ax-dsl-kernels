@@ -30,6 +30,7 @@ import q35_layer_pk as K
 import q35_step as q
 
 T = 4
+LMHEAD4 = os.environ.get("LMHEAD4", "0") == "1"
 
 
 def layer_io_names(kind, j):
@@ -296,7 +297,8 @@ def attn_rows(c, xt, m, cs, pn, mask, kv, tag, kvs=None):
     return mlp_rows(c, reduce_rows(c, xt, o, tag + "a"), m, tag)
 
 
-def verify_body(x, packs, cs, pn, mask, out, ios, ssnap, cqsnap, cksnap, cvsnap, ntok, banks=None):
+def verify_body(x, packs, cs, pn, mask, out, ios, ssnap, cqsnap, cksnap, cvsnap, ntok, banks=None,
+                head_args=None):
     c = ax.program_id(0)
     __import__("q35_mx_build").SCALES.clear()
     __import__("q35_mx_build").SCALES2.clear()
@@ -319,6 +321,24 @@ def verify_body(x, packs, cs, pn, mask, out, ios, ssnap, cqsnap, cksnap, cvsnap,
     xt = L.keep_shm(xt)
     if c == 0:
         ax.dsl.store(xt, r=out)
+    if head_args is not None:
+        hd, norm_w, w_lm, s_lm, ids, top_logits, outlogits = head_args
+        head4_body(xt, hd, norm_w, w_lm, s_lm, ntok, ids, top_logits, outlogits)
+
+
+def head4_body(x, head, norm_w, w, s, m, ids, top_logits, out):
+    """The merged final norm + four-row combined output head (role decode.verify's head), gated at runtime."""
+    c = ax.program_id(0)
+    hd = G._ld(head).reshape(1)
+
+    def true_body(cond, hv, nw, wv, sv, mv, iv, ol, ov):
+        G._head_combined(c, hv.reshape(T, L.H), nw, wv, sv, T, iv, ol, ov, valid=mv)
+        return cond, hv, nw, wv, sv, mv, iv, ol, ov
+
+    def false_body(*a):
+        return a
+
+    ax.dsl.if_op(hd, None, true_body, false_body, hd, x, norm_w, w, s, m, ids, top_logits, out)
 
 
 def make_source(pdt):
@@ -329,11 +349,13 @@ def make_source(pdt):
         ios.append("(" + ", ".join(names) + ",)")
     snaps = ["ssnap", "cqsnap", "cksnap", "cvsnap"]
     packs = list(pdt)
-    params = ", ".join(["x"] + packs + G.BANK_NAMES + ["cs", "pn", "mask", "out"] + outs + snaps + ["ntok"])
+    hp = ["head", "norm_w", "w_lm", "s_lm", "ids", "top_logits", "logits"] if LMHEAD4 else []
+    params = ", ".join(["x"] + packs + G.BANK_NAMES + ["cs", "pn", "mask", "out"] + outs + snaps + ["ntok"] + hp)
     pd = ", ".join(f"{p}={p}" for p in packs)
     bd = ", ".join(f"{p}={p}" for p in G.BANK_NAMES)
-    ret = ", ".join(["out"] + outs + snaps)
+    ret = ", ".join(["out"] + outs + snaps + (["ids", "top_logits", "logits"] if LMHEAD4 else []))
+    ha = (", head_args=(head, norm_w, w_lm, s_lm, ids, top_logits, logits)" if LMHEAD4 else "")
     return (f"import verify_group_m4 as V\n\n\ndef verify_kernel({params}):\n"
             f"    V.verify_body(x, dict({pd}), cs, pn, mask, out, [{', '.join(ios)}], "
-            f"ssnap, cqsnap, cksnap, cvsnap, ntok, {'dict(' + bd + ')' if G.BANKS else 'None'})\n"
+            f"ssnap, cqsnap, cksnap, cvsnap, ntok, {'dict(' + bd + ')' if G.BANKS else 'None'}{ha})\n"
             f"    return {ret}\n"), outs
