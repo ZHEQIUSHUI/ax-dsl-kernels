@@ -240,21 +240,24 @@ def verify_attention_impl(
     offsets = (None,) if unroll == 1 else (
         (None, one_i32) if unroll == 2 else (None, one_i32, two_i32, three_i32)
     )
-    last_page = ax.dsl.sub(page_count, one_i32)
+    def load_page(logical_page):
+        physical = gather_rows(indices, logical_page, dim=0, banks=banks)
+        return _gather_history_page_tiles(
+            paged_kv_cache, physical, PAGE_SIZE, kv_head_start, head_dim, value_tile=32, banks=banks
+        )
 
     def page_body(page_index, max_state, normalizer, accumulator):
+        k_parts, v_parts = load_page(page_index)
+        return history_page(page_index, k_parts, v_parts, max_state, normalizer, accumulator)
+
+    def unrolled_page_body(page_index, max_state, normalizer, accumulator):
         # Issue all page-index and K/V gathers before the first page's math so
-        # the DMA of later pages overlaps this page's softmax update.  Clamp
-        # the gather to the last valid page; the logical (unclamped) index
-        # masks a whole unused page out of the scores.
+        # the DMA of later pages overlaps this page's softmax update.  This
+        # loop only runs over complete groups of ``unroll`` pages.
         loaded = []
         for offset in offsets:
             logical_page = page_index if offset is None else ax.dsl.add(page_index, offset)
-            gather_page = ax.dsl.minimum(logical_page, last_page)
-            physical = gather_rows(indices, gather_page, dim=0, banks=banks)
-            k_parts, v_parts = _gather_history_page_tiles(
-                paged_kv_cache, physical, PAGE_SIZE, kv_head_start, head_dim, value_tile=32, banks=banks
-            )
+            k_parts, v_parts = load_page(logical_page)
             loaded.append((logical_page, k_parts, v_parts))
         for logical_page, k_parts, v_parts in loaded:
             max_state, normalizer, accumulator = history_page(
@@ -262,11 +265,42 @@ def verify_attention_impl(
             )
         return (max_state, normalizer, accumulator)
 
-    max_state, normalizer, accumulator = ax.dsl.range(
-        page_index, ax.dsl.zeros((1,), ax.int32), page_count,
-        ax.dsl.full((1,), ax.int32, unroll), page_body,
-        max_state, normalizer, accumulator, unroll_factor=1,
-    )[-3:]
+    if unroll == 1:
+        max_state, normalizer, accumulator = ax.dsl.range(
+            page_index, ax.dsl.zeros((1,), ax.int32), page_count, one_i32, page_body,
+            max_state, normalizer, accumulator, unroll_factor=1,
+        )[-3:]
+    else:
+        # Applying a clamped, fully masked page as a softmax no-op is not
+        # bit-exact for every graph shape.  Run complete groups through the
+        # prefetched body and the final 1..unroll-1 pages one by one.
+        unroll_i32 = ax.dsl.full((1,), ax.int32, unroll)
+        aligned_count = ax.dsl.mul(
+            ax.dsl.div(page_count, unroll_i32, output_dtype=ax.int32),
+            unroll_i32,
+            output_dtype=ax.int32,
+        )
+        # ``range(0, 1, 4)`` is one iteration, not an empty loop.  A first
+        # unrolled group therefore cannot be used for histories shorter than
+        # four pages without applying page zero twice (once here and once in
+        # the tail).  Run one sequential head group instead; complete groups
+        # start at page four, so no branch is needed in the 40-layer graph.
+        head_count = ax.dsl.minimum(page_count, unroll_i32, output_dtype=ax.int32)
+        max_state, normalizer, accumulator = ax.dsl.range(
+            page_index, ax.dsl.zeros((1,), ax.int32), head_count, one_i32, page_body,
+            max_state, normalizer, accumulator, unroll_factor=1,
+        )[-3:]
+
+        max_state, normalizer, accumulator = ax.dsl.range(
+            page_index, unroll_i32, aligned_count, unroll_i32,
+            unrolled_page_body, max_state, normalizer, accumulator, unroll_factor=1,
+        )[-3:]
+        tail_start = ax.dsl.maximum(aligned_count, head_count, output_dtype=ax.int32)
+        tail_index = ax.dsl.zeros((1,), ax.int32)
+        max_state, normalizer, accumulator = ax.dsl.range(
+            tail_index, tail_start, page_count, one_i32, page_body,
+            max_state, normalizer, accumulator, unroll_factor=1,
+        )[-3:]
     attn = ax.dsl.div(accumulator, normalizer.reshape(1, query_rows, 1)).reshape(
         1, rows, query_heads_per_core, head_dim
     )
