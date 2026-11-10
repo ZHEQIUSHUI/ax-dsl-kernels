@@ -52,8 +52,8 @@ def head_weights(random):
 
 
 def main():
-    out = Path(sys.argv[1])
-    out.mkdir(parents=True, exist_ok=True)
+    outdir = Path(sys.argv[1])
+    outdir.mkdir(parents=True, exist_ok=True)
     run_mode = os.getenv("RUN_MODE", "CRUN")
     random = os.getenv("QW_RANDOM", "1") == "1"
     blocks = int(os.getenv("BLOCKS", C["num_hidden_layers"] // 4))
@@ -65,11 +65,14 @@ def main():
     if os.environ.get("LEGACY_IO", "1") == "1":
         # The released 9B whole prefill predates the GDN builder's q/v scale2 runtime inputs.  Keep the released IO
         # signature (the same legacy-IO adjustment the 2B merged prefill makes) so the earlier layers compile and run
-        # as they do in the released kernel.
+        # as they do in the released kernel.  It also takes an fp32 dt_bias; newer SGL test fixtures hand the builder
+        # bf16, which would silently narrow this runtime input compared with the released kernel.
         for il, (_, a, _) in enumerate(layers):
             if il % 4 != 3:
                 a.pop("w_q_scale2", None)
                 a.pop("w_v_scale2", None)
+                if a.get("dt_bias") is not None:
+                    a["dt_bias"] = a["dt_bias"].float()
     # Phase-major state pools, the same layout the adapter's decode groups write (phase p, block b -> p * blocks + b)
     # and the released prefill kernel produces.  The kernel's b0 bank is one such pool per prefill call; keeping the
     # calls' pools contiguous lets the host bind a call's [3 * blocks] rows with one offset.
@@ -103,7 +106,7 @@ def main():
     logits = torch.zeros((MAX_ROWS, V), dtype=torch.float32)
     fn = forward_qwen38_blocks_head
     k = ax.builder(run_mode=ax.RunMode(run_mode), const_inputs=["layout", "mrope_section"], enable_cache=True,
-                   unique_axmodel=True, cache_path=out, dump_path=out / "artifacts")(fn)
+                   unique_axmodel=True, cache_path=outdir, dump_path=outdir / "artifacts")(fn)
     args = (x, pos, indptr, indices, lastlen, cloc, out, layout, tuple(C["rope_parameters"]["mrope_section"]),
             head_on, out_row, nout, norm_w, w_lm, s_lm, ids, top, logits)
     logger.info(f"building prefill+head ({run_mode})")
@@ -178,11 +181,11 @@ def main():
     elif not PROBE:
         assert cos > 0.999, cos
     if run_mode == "CRUN":
-        paths = glob.glob(str(out / "forward_qwen38_blocks_head.*.compiled.axmodel"))
+        paths = glob.glob(str(outdir / "forward_qwen38_blocks_head.*.compiled.axmodel"))
         if not paths:
-            paths = sorted(glob.glob(str(out / "**" / "*.compiled.axmodel"), recursive=True), key=os.path.getmtime)
-        assert paths, f"no compiled axmodel under {out}"
-        dst = out / f"{os.getenv('KNAME', 'qwen35_9b_prefill256_mx4_lm4_kvc_c262144_b1_npu4')}.axmodel"
+            paths = sorted(glob.glob(str(outdir / "**" / "*.compiled.axmodel"), recursive=True), key=os.path.getmtime)
+        assert paths, f"no compiled axmodel under {outdir}"
+        dst = outdir / f"{os.getenv('KNAME', 'qwen35_9b_prefill256_mx4_lm4_kvc_c262144_b1_npu4')}.axmodel"
         shutil.copyfile(max(paths, key=os.path.getmtime), dst)
         sys.path.insert(0, str(HERE.parent / "src"))
         import board_io
