@@ -19,8 +19,10 @@ import axnn.dsl as ax
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import board_io
 
+import sgl_kernel_axera
 from sgl_kernel_axera.attention.gdn import runtime_weights, split_conv_state
 from sgl_kernel_axera.models.qwen38_27b.forward import prepare
+sys.path.insert(0, str(Path(sgl_kernel_axera.__file__).resolve().parents[2] / "tests"))
 from test_gdn_attn import random_case
 
 MODEL = os.environ["MODEL"]
@@ -123,6 +125,13 @@ def main():
     kinds = ["linear_attention" if i % 4 < 3 else "full_attention" for i in range(4 * blocks)]
     assert kinds == C["layer_types"][: 4 * blocks]
     layers = [gdn() if i % 4 < 3 else gqa() for i in range(4 * blocks)]
+    if os.environ.get("LEGACY_IO", "1") == "1":
+        # The released 9B whole prefill predates the GDN builder's q/v scale2 runtime inputs.  Strip them so this
+        # control build has exactly the released IO signature; the merged build applies the same adjustment.
+        for il, (_, a, _) in enumerate(layers):
+            if il % 4 != 3:
+                a.pop("w_q_scale2", None)
+                a.pop("w_v_scale2", None)
     # Phase-major state pools, the same layout the adapter's decode groups write (phase p, block b -> p * blocks + b).
     # The kernel's b0 bank is one such pool per call; keeping calls' pools contiguous lets the host bind a call's
     # [3 * blocks] rows with one offset.

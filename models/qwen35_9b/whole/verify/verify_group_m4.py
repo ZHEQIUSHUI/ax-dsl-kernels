@@ -30,6 +30,7 @@ import q35_layer_pk as K
 import q35_step as q
 
 T = 4
+LMHEAD4 = os.environ.get("LMHEAD4", "0") == "1"
 
 
 def layer_io_names(kind, j):
@@ -326,7 +327,8 @@ def attn_rows(c, xt, m, cs, pn, mask, kv, tag):
     return mlp_rows(c, reduce_rows(c, xt, o, tag + "a"), m, tag)
 
 
-def verify_body(x, packs, cs, pn, mask, out, ios, ssnap, cqsnap, cksnap, cvsnap, ntok, banks=None, limit=None):
+def verify_body(x, packs, cs, pn, mask, out, ios, ssnap, cqsnap, cksnap, cvsnap, ntok, banks=None, limit=None,
+                head_args=None):
     global RUNTIME_ZERO
     c = ax.program_id(0)
     __import__("q35_mx_build").SCALES.clear()
@@ -353,6 +355,34 @@ def verify_body(x, packs, cs, pn, mask, out, ios, ssnap, cqsnap, cksnap, cvsnap,
     xt = keep_shm_runtime(xt, off)
     if c == 0:
         ax.dsl.store(xt, r=out)
+    if head_args is not None:
+        hd, norm_w, w_lm, s_lm, ids, top_logits, outlogits = head_args
+        head4_body(xt, hd, norm_w, w_lm, s_lm, ntok, ids, top_logits, outlogits)
+
+
+def head4_body(x, head, norm_w, w, s, m, ids, top_logits, out):
+    """The merged final norm + four-row combined output head (role lm_head.verify), gated by a runtime scalar."""
+    c = ax.program_id(0)
+    hd = G._ld(head).reshape(1)
+
+    def true_body(cond, hv, nw, wv, sv, mv, iv, ol, ov):
+        G._head_combined(c, hv.reshape(T, L.H), nw, wv, sv, T, iv, ol, ov)
+        if c == 0:
+            idx = ax.dsl.from_numpy(np.arange(1, T + 1, dtype=np.int32))
+            one = ax.dsl.full((1,), ax.int32, fill_value=1)
+            zero = ax.dsl.zeros((1,), ax.int32)
+            valid = ax.dsl.minimum(ax.dsl.maximum(
+                G._ld(mv) - idx + one, zero), one, output_dtype=ax.uint8).reshape(T)
+            mask_i = ax.dsl.cast(valid, dtype=ax.int32)
+            mask_f = ax.dsl.cast(valid, dtype=ax.fp32)
+            ax.dsl.store(ax.dsl.mul(G._ld(iv), mask_i, output_dtype=ax.int32), r=iv)
+            ax.dsl.store(ax.dsl.mul(G._ld(ol), mask_f, output_dtype=ax.fp32), r=ol)
+        return cond, hv, nw, wv, sv, mv, iv, ol, ov
+
+    def false_body(*a):
+        return a
+
+    ax.dsl.if_op(hd, None, true_body, false_body, hd, x, norm_w, w, s, m, ids, top_logits, out)
 
 
 def make_source(pdt, limit=None):
@@ -363,12 +393,14 @@ def make_source(pdt, limit=None):
         ios.append("(" + ", ".join(names) + ",)")
     snaps = ["ssnap", "cqsnap", "cksnap", "cvsnap"]
     packs = list(pdt)
-    params = ", ".join(["x"] + packs + G.BANK_NAMES + ["cs", "pn", "mask", "out"] + outs + snaps + ["ntok"])
+    hp = ["head", "norm_w", "w_lm", "s_lm", "ids", "top_logits", "logits"] if LMHEAD4 else []
+    params = ", ".join(["x"] + packs + G.BANK_NAMES + ["cs", "pn", "mask", "out"] + outs + snaps + ["ntok"] + hp)
     pd = ", ".join(f"{p}={p}" for p in packs)
     bd = ", ".join(f"{p}={p}" for p in G.BANK_NAMES)
-    ret = ", ".join(["out"] + outs + snaps)
+    ret = ", ".join(["out"] + outs + snaps + (["ids", "top_logits", "logits"] if LMHEAD4 else []))
     tail = "" if limit is None else f", limit={limit}"
+    ha = (", head_args=(head, norm_w, w_lm, s_lm, ids, top_logits, logits)" if LMHEAD4 else "")
     return (f"import verify_group_m4 as V\n\n\ndef verify_kernel({params}):\n"
             f"    V.verify_body(x, dict({pd}), cs, pn, mask, out, [{', '.join(ios)}], "
-            f"ssnap, cqsnap, cksnap, cvsnap, ntok, {'dict(' + bd + ')' if G.BANKS else 'None'}{tail})\n"
+            f"ssnap, cqsnap, cksnap, cvsnap, ntok, {'dict(' + bd + ')' if G.BANKS else 'None'}{tail}{ha})\n"
             f"    return {ret}\n"), outs

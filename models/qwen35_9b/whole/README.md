@@ -61,6 +61,10 @@ For 256k use `CTX=262144 BLOCKS=1 KNAME=qwen35_9b_prefill256_mx4_kvc_c262144_b1_
 first call's kernel, binds each call to its own bank slice and phase-major state pool, and feeds the previous call's
 output as the next call's `x`.
 
+The merged prefill with `LM=4` in the released 262144 package must be rebuilt with `WFMT4=1 LEGACY_IO=1`; omitting
+either environment selects incompatible weight or GDN IO shapes. The board-side acceptance used `-ub 1`, `-ub 4` and
+`-ub 4096` prompts so the `head_on`/`nout` path runs with both one and four requested rows.
+
 Decode groups (`BANKS=1`; `LMAX` is the set's context, `FIRST=0` / `FIRST=16` build the two groups):
 
 ```sh
