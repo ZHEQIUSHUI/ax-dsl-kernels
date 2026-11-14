@@ -78,6 +78,7 @@ def forward_hyv3(
     output,
     head_x,
     head_rows,
+    head_run,
     head_logits,
     head_ids,
     head_topk_v,
@@ -203,20 +204,33 @@ def forward_hyv3(
             axd.pub(bridge)
             axd.sub(bridge)
 
-    # final RMSNorm + output projection for the requested rows; the same
+    # Final RMSNorm + output projection for the requested rows; the same
     # rmsnorm_gemm the released 27B/35B use for lm_head (NVFP4 weights).
-    idx = ax.dsl.load(head_rows)
-    ax.dsl.index_select(output, idx, dim=0, r=head_x)
+    # Only the last merged call of a page/token consumes this head, so the
+    # adapter passes head_run=0 for the other three calls and a runtime range
+    # of zero trips skips the 0.13 GiB NVFP4 head read entirely.  The head
+    # stays inside the same axmodel (no extra entry point or file).
     hr = head_x.shape[0]
-    rmsnorm_gemm(head_x, weights["head_norm"], weights["head_w"], None, None, head_logits,
-                 (hr, 256, hr), 1e-5, weights["head_s"], weights["head_s2"])
-    axd.pub(head_logits)
-    axd.sub(head_logits)
-    for r in range(hr):
-        argmax_into(head_logits[r:r + 1], head_ids[r:r + 1], (1,), head_logits.shape[1] - 1)
-    # The sampler consumes the last row's logits (the next token); prefill's head
-    # computes up to eight rows, so pick hr - 1 rather than row 0.
-    _topk_chunks(head_logits[hr - 1:hr], head_topk_v[0:1], head_topk_i[0:1], head_vmax[0:1], head_sumexp[0:1])
+    head_index = ax.dsl.zeros((1,), ax.int32)
+    head_state = ax.dsl.zeros((1,), ax.int32)
+    head_stop = ax.dsl.load(head_run)
+
+    def head_body(_, state):
+        idx = ax.dsl.load(head_rows)
+        ax.dsl.index_select(output, idx, dim=0, r=head_x)
+        rmsnorm_gemm(head_x, weights["head_norm"], weights["head_w"], None, None, head_logits,
+                     (hr, 256, hr), 1e-5, weights["head_s"], weights["head_s2"])
+        axd.pub(head_logits)
+        axd.sub(head_logits)
+        for r in range(hr):
+            argmax_into(head_logits[r:r + 1], head_ids[r:r + 1], (1,), head_logits.shape[1] - 1)
+        # The sampler consumes the last row's logits (the next token); prefill's
+        # head computes up to eight rows, so pick hr - 1 rather than row 0.
+        _topk_chunks(head_logits[hr - 1:hr], head_topk_v[0:1], head_topk_i[0:1],
+                     head_vmax[0:1], head_sumexp[0:1])
+        return (state,)
+
+    ax.dsl.range(head_index, zero, head_stop, one, head_body, head_state, unroll_factor=1)
     return output, route_ids
 
 

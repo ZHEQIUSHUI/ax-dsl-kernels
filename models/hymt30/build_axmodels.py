@@ -176,6 +176,7 @@ def main():
     loc = torch.tensor([0, 0], dtype=torch.int32)
     vt = torch.tensor([rows], dtype=torch.int32) if rows == 256 else None
     head_rows = torch.arange(hr, dtype=torch.int32)
+    head_run = torch.ones((1,), dtype=torch.int32)
     head_x = torch.empty((hr, H), dtype=torch.bfloat16)
     head_logits = torch.empty((hr, VOCAB), dtype=torch.float32)
     head_ids = torch.empty((hr,), dtype=torch.int32)
@@ -190,7 +191,7 @@ def main():
     cache_dir = out / "cache"
     before = {p.resolve() for p in cache_dir.glob("forward_hyv3.*.compiled.axmodel")}
     print(f"trace/compile rows={rows} head_rows={hr} ...", flush=True)
-    kernel[4, 4](x, pos, indptr, indices, last, loc, output, head_x, head_rows, head_logits, head_ids,
+    kernel[4, 4](x, pos, indptr, indices, last, loc, output, head_x, head_rows, head_run, head_logits, head_ids,
                  topk_v, topk_i, vmax, sumexp, route_ids, valid_tokens=vt, **weights)
     print(f"DONE {time.time() - t0:.1f}s finite={bool(torch.isfinite(output).all())} "
           f"logits={bool(torch.isfinite(head_logits).all())} id0={int(head_ids[0])}", flush=True)
