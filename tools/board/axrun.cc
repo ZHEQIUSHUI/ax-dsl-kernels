@@ -116,6 +116,23 @@ int main(int argc, char ** argv) {
         fclose(fo);
         printf("out %-12s %10u bytes -> %s\n", info->pOutputs[i].pName, out[i].nSize, p.c_str());
     }
+    // AXRUN_DUMP_INPUTS="head_logits,head_ids": the graph also writes some
+    // input buffers in place (the merged output head). Save them after the run
+    // so a standalone board check can compare the logits as well as `output`.
+    if (const char * dump = getenv("AXRUN_DUMP_INPUTS")) {
+        const std::string want = std::string(",") + dump + ",";
+        for (AX_U32 i = 0; i < info->nInputSize; ++i) {
+            const std::string n = info->pInputs[i].pName;
+            if (want.find("," + n + ",") == std::string::npos) continue;
+            AX_SYS_MinvalidateCache(in[i].phyAddr, in[i].pVirAddr, in[i].nSize);
+            const std::string p = dir + "/after_" + n + ".bin";
+            FILE * fo = fopen(p.c_str(), "wb");
+            if (!fo) continue;
+            fwrite(in[i].pVirAddr, 1, in[i].nSize, fo);
+            fclose(fo);
+            printf("in  %-12s %10u bytes -> %s (after run)\n", n.c_str(), in[i].nSize, p.c_str());
+        }
+    }
     const auto t0 = std::chrono::steady_clock::now();
     for (int r = 0; r < reps && ret == 0; ++r) {
         ret = AX_ENGINE_RunSync(h, &io);
