@@ -159,7 +159,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
     ap.add_argument("--rows", type=int, choices=(1, 256, 4096), required=True)
-    ap.add_argument("--layout", default="1,12,12,12,11",
+    ap.add_argument("--layout", default=None,
                     help="layer counts per runtime bank (first is dense)")
     ap.add_argument("--compile-only", action="store_true",
                     help="emit the axmodel without the full-batch CRUN reference simulation")
@@ -170,7 +170,11 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(16)
     ax.init(chip_num=1)
-    lay, bank_weights = layouts(a.layout)
+    # Decode is one host call with five runtime banks.  The 4096-row prefill is
+    # a two-body graph launched four times by the host, so its graph must carry
+    # only g0 (dense) and one reusable 12-layer g1 bank.
+    layout = a.layout or ("1,12,12,12,11" if a.rows == 1 else "1,12")
+    lay, bank_weights = layouts(layout)
     weights = dict(head())
     weights.update(bank_weights)
     weights["cos"], weights["sin"] = rope_tables()
