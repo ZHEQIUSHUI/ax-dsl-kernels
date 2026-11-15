@@ -1,0 +1,145 @@
+From c58322588c613ff8bef199eb14c3a88360ae309b Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Sat, 14 Nov 2026 16:29:35 +0800
+Subject: [PATCH 1/2] hymt30: parameterize banks and add HYV3 router tap
+
+---
+ .../python/sgl_kernel_axera/models/weights.py | 24 +++++++-------
+ .../python/sgl_kernel_axera/moe/m_qwen3.py    | 33 +++++++++++++++++--
+ 2 files changed, 44 insertions(+), 13 deletions(-)
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/models/weights.py b/sgl-kernel-axera/python/sgl_kernel_axera/models/weights.py
+index 9560c0ee..1dcc7623 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/models/weights.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/models/weights.py
+@@ -10,12 +10,13 @@ import torch
+ MAX_WEIGHT_ALLOCATION_BYTES = (1 << 32) - (2 << 20)
+ 
+ 
+-def bind_weight_banks(layers):
++def bind_weight_banks(layers, phases=4):
+     """Allocate each contiguous weight bank once, then load checkpoint shards into it."""
++    assert phases > 0 and len(layers) % phases == 0
+     plans = []
+     device = next(layers[0].parameters()).device
+-    for phase in range(4):
+-        group = [dict(layer.named_parameters()) for layer in layers[phase::4]]
++    for phase in range(phases):
++        group = [dict(layer.named_parameters()) for layer in layers[phase::phases]]
+         for name, first in group[0].items():
+             if first.dtype not in (torch.uint8, torch.float8_e4m3fn):
+                 continue
+@@ -52,9 +53,10 @@ def bind_weight_banks(layers):
+     return banks
+ 
+ 
+-def block_arguments(layers, mlp_kind, weight_banks=()):
++def block_arguments(layers, mlp_kind, weight_banks=(), phases=4, prefix=""):
+     """Build immutable block descriptors and contiguous IO, preserving aliases."""
+-    blocks = len(layers) // 4
++    assert phases > 0 and len(layers) % phases == 0
++    blocks = len(layers) // phases
+     tensors = {}
+     arguments, inputs = {}, {}
+ 
+@@ -149,21 +151,21 @@ def block_arguments(layers, mlp_kind, weight_banks=()):
+         return expression, views
+ 
+     layout = []
+-    for phase in range(4):
+-        group = layers[phase::4]
+-        kv_arg, kv_views = argument(f"b{phase}_kv", [kv for kv, _, _ in group])
++    for phase in range(phases):
++        group = layers[phase::phases]
++        kv_arg, kv_views = argument(f"{prefix}b{phase}_kv", [kv for kv, _, _ in group])
+         mappings = []
+         for slot, kind in ((1, "attn"), (2, mlp_kind)):
+             fields = {}
+             for name in sorted(group[0][slot]):
+-                expression, views = argument(f"b{phase}_{kind}_{name}", [layer[slot][name] for layer in group])
++                expression, views = argument(f"{prefix}b{phase}_{kind}_{name}", [layer[slot][name] for layer in group])
+                 for layer, view in zip(group, views, strict=True):
+                     layer[slot][name] = view
+                 fields[name] = expression
+             mappings.append(fields)
+         for index, view in enumerate(kv_views):
+-            _, attention, mlp = layers[4 * index + phase]
+-            layers[4 * index + phase] = view, attention, mlp
++            _, attention, mlp = layers[phases * index + phase]
++            layers[phases * index + phase] = view, attention, mlp
+         layout.append((kv_arg, *mappings))
+     # Layout is model configuration, fixed after registration. Encode it once
+     # so loaded cache matching copies bytes instead of walking nested mappings.
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/moe/m_qwen3.py b/sgl-kernel-axera/python/sgl_kernel_axera/moe/m_qwen3.py
+index 645b86c1..c37c93d2 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/moe/m_qwen3.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/moe/m_qwen3.py
+@@ -2803,6 +2803,8 @@ def moe_experts(
+     routed_scaling_factor=1.0,
+     shared_expert_gate_mode="gate",
+     banks=None,
++    route_out=None,
++    route_base=None,
+ ):
+     """Run sparse experts from runtime weights, with optional input norm/skip.
+ 
+@@ -2962,7 +2964,7 @@ def moe_experts(
+                 r_values=top_k_weights[slice_seq_slice, :],
+                 r_indices=top_k_index[slice_seq_slice, :],
+             )
+-            ax.dsl.index_select(
++            ax.dsl.gather(
+                 routing_weights,
+                 top_k_index[slice_seq_slice, :],
+                 dim=-1,
+@@ -2991,11 +2993,36 @@ def moe_experts(
+                 ax.dsl.full((1,), ax.fp32, float(routed_scaling_factor)),
+                 r=top_k_weights[slice_seq_slice, :],
+             )
++    def tap_routes():
++        # Validation tap: copy the selected top-k expert ids of every token to
++        # a DDR output row selected by the caller's layer offset.  Core 0 owns
++        # the copy because the op moves whole rows and it already sees every
++        # core's shard after the top_k_index barrier.  No effect when None.
++        if route_out is None:
++            return
++        assert route_base is not None
++        if core_id != 0:
++            return
++        src = ax.dsl.create_tensor((seq_len, top_k), ax.int32, ax.MemoryType.OCM)
++        ax.dsl.move(top_k_index, r=src)
++        ax.dsl.dynamic_st(
++            src,
++            ax.dsl.full((1,), ax.int32, fill_value=0),
++            route_base,
++            ax.dsl.full((1,), ax.int32, fill_value=seq_len),
++            dim=(0,),
++            output_shape=route_out.shape,
++            r=route_out,
++        )
++
+     if seq_len > 1:
+         axd.pub(top_k_index)
+         axd.pub(top_k_weights)
++        tap_routes()
+         axd.sub(top_k_index)
+         axd.sub(top_k_weights)
++    else:
++        tap_routes()
+ 
+     shared_unbiased = shared_expert_gate is not None or shared_expert_gate_mode == "none"
+     if shared_unbiased:
+@@ -3363,7 +3390,9 @@ def moe_experts(
+     # Retain the reduction buffer through both BF16 additions, then publish
+     # its final version before every core writes its owned hidden shard.
+     if core_id == 0:
+-        if shared_expert_gate is not None:
++        # HYV3 has an ungated shared expert (shared_expert_gate_mode="none");
++        # the shared output is still present and must be added here.
++        if shared_expert_gate is not None or shared_expert_gate_mode == "none":
+             ax.dsl.add(final_hidden_states, shared_expert_output_scaled, r=final_hidden_states)
+         if add_residual:
+             ax.dsl.add(final_hidden_states, residual_input, r=final_hidden_states)
+-- 
+2.34.1
+

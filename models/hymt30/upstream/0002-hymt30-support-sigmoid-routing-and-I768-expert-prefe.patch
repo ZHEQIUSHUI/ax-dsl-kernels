@@ -1,0 +1,222 @@
+From e6d3ec03f4737f0168da3a2f3e77ea79fba1862c Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Sun, 15 Nov 2026 20:21:44 +0800
+Subject: [PATCH 2/2] hymt30: support sigmoid routing and I768 expert prefetch
+
+---
+ .../python/sgl_kernel_axera/moe/m_qwen3.py    | 93 +++++++++++++++----
+ 1 file changed, 74 insertions(+), 19 deletions(-)
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/moe/m_qwen3.py b/sgl-kernel-axera/python/sgl_kernel_axera/moe/m_qwen3.py
+index c37c93d2..c48ec672 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/moe/m_qwen3.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/moe/m_qwen3.py
+@@ -1781,7 +1781,10 @@ def _decode_prefetched_expert_groups(
+             ax.dsl.create_tensor((expert_tile * 2 * channels, hidden), w_gate.dtype),
+             ax.dsl.create_tensor((expert_tile * 2 * channels, w_scale_gate.shape[-1]), w_scale_gate.dtype),
+             ax.dsl.create_tensor((expert_tile, width, intermediate), w_down.dtype),
+-            ax.dsl.create_tensor((expert_tile, width, w_scale_down.shape[-1]), w_scale_down.dtype),
++            ax.dsl.create_tensor(
++                (expert_tile * width // down_row_group, down_row_group * w_scale_down.shape[-1]),
++                w_scale_down.dtype,
++            ),
+         )
+ 
+     def prepare(group, gate, scale, down, down_scale):
+@@ -1814,7 +1817,7 @@ def _decode_prefetched_expert_groups(
+             w_scale_down.reshape(experts * hidden // down_row_group, down_row_group * w_scale_down.shape[-1]),
+             down_rows.reshape(-1),
+             dim=0,
+-            r=down_scale.reshape(-1, down_row_group * w_scale_down.shape[-1]),
++            r=down_scale,
+             banks=banks,
+         )
+ 
+@@ -1829,7 +1832,7 @@ def _decode_prefetched_expert_groups(
+             "decode_gate_up",
+             weight_scale2=unit_scale,
+             ic_tile_size=min(512, hidden),
+-            oc_tile_size=256,
++            oc_tile_size=gcd(256, 2 * channels),
+             output_dtype=ax.fp32,
+         ).reshape(expert_tile, 2, channels)
+         projected = ax.dsl.mul(projected, scale2.reshape(expert_tile, 2, 1), output_dtype=x.dtype)
+@@ -1849,7 +1852,7 @@ def _decode_prefetched_expert_groups(
+         ax.dsl.matmul(
+             values.reshape(expert_tile, 1, intermediate),
+             down,
+-            w_scale=down_scale,
++            w_scale=down_scale.reshape(expert_tile, width, w_scale_down.shape[-1]),
+             transposed=True,
+             output_dtype=ax.fp32,
+             r=down_total,
+@@ -1966,17 +1969,24 @@ def _decode_routed_experts(
+ 
+     buffered_experts = gcd(4, active_experts)
+     groups = active_experts // buffered_experts
+-    buffer_count = min(2, groups) + int(groups > 1 and groups % 2 != 0)
+-    workspace = (
+-        buffer_count * buffered_experts * ((2 * channel_tile * hidden_dim + hidden_per_core * intermediate) * 9 // 16)
++    # The prefetched path keeps two expert groups in SHOCM.  Size it from the
++    # actual per-core channel width instead of the single-wave channel tile:
++    # I768 on four cores is 192 channels and needs 5.3 MiB, still below the
++    # same OCM budget that holds the released 35B I512 path.
++    prefetch_channels = intermediate // core_num
++    prefetch_workspace = 2 * buffered_experts * (
++        (2 * prefetch_channels * hidden_dim + output_width * intermediate + 1) // 2
++        + 2 * prefetch_channels * (hidden_dim // 16)
++        + output_width * (intermediate // 16)
+     )
+     if (
+-        fused_gate_up
+-        and wave_count == 1
++        os.environ.get("HYMT30_DISABLE_PREFETCH") != "1"
++        and fused_gate_up
++        and intermediate % core_num == 0
+         and w_gate.dtype == ax.nvfp4
+         and w_scale_gate.dtype == ax.fp8_e4m3
+         and w_scale_down.shape[-1] == intermediate // 16
+-        and workspace <= 4 * 1024 * 1024
++        and prefetch_workspace <= 6 * 1024 * 1024
+     ):
+         total = _decode_prefetched_expert_groups(
+             local_x,
+@@ -2534,6 +2544,10 @@ def _large_prefill_moe(
+     norm_eps=1e-06,
+     add_residual=False,
+     keep_input_resident=False,
++    scoring_func="softmax",
++    correction_bias=None,
++    routed_scaling_factor=1.0,
++    shared_expert_gate_mode="gate",
+     banks=None,
+ ):
+     """Stream 256-token preparation tiles, then process routed experts in C shards.
+@@ -2576,8 +2590,15 @@ def _large_prefill_moe(
+     ax.dsl.expand(zero_bf16, shape=(1, hidden // cores), r=accumulated[tokens : tokens + 1])
+     normed = ax.dsl.create_tensor((row_tile, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+     router = ax.dsl.create_tensor((row_tile, experts), ax.bf16, ax.MemoryType.SHARED_OCM)
+-    if shared_expert_gate is not None:
++    shared_unbiased = shared_expert_gate is not None or shared_expert_gate_mode == "none"
++    if shared_unbiased:
++        assert (
++            w_shared_expert_mlp_gate is not None
++            and w_shared_expert_mlp_up is not None
++            and w_shared_expert_mlp_down is not None
++        )
+         activation = ax.dsl.create_tensor((row_tile, intermediate), ax.bf16, ax.MemoryType.SHARED_OCM)
++    if shared_expert_gate is not None:
+         shared_gate = ax.dsl.create_tensor((row_tile, 1), ax.bf16, ax.MemoryType.SHARED_OCM)
+     zero = ax.dsl.zeros((1,), ax.int32)
+     one = ax.dsl.full((1,), ax.int32, fill_value=1)
+@@ -2597,7 +2618,7 @@ def _large_prefill_moe(
+     )
+     # Shared-expert weights have the same lifetime as the cached router shard.
+     shared_operands = ()
+-    if shared_expert_gate is not None:
++    if shared_unbiased:
+         shared_operands = (
+             ax.dsl.concat(
+                 load_tile(w_shared_expert_mlp_gate[cs], banks=banks),
+@@ -2617,7 +2638,9 @@ def _large_prefill_moe(
+             load_tile(w_shared_expert_mlp_down[hs], banks=banks),
+             load_tile(w_scale_shared_expert_mlp_down[hs], banks=banks),
+             load_tile(w_scale2_shared_expert_mlp_down, banks=banks),
+-            load_tile(shared_expert_gate, banks=banks),
++            load_tile(shared_expert_gate, banks=banks)
++            if shared_expert_gate is not None
++            else zero_bf16,
+         )
+ 
+     def prepare_tile(
+@@ -2646,8 +2669,9 @@ def _large_prefill_moe(
+                 eps=norm_eps,
+                 r=normed[ts],
+             )
+-        if shared_expert_gate is not None:
++        if shared_unbiased:
+             wg, sg, scales, shared_down, shared_down_scale, shared_down_scale2, shared_gate_weight = shared_operands
++        if shared_expert_gate is not None:
+             # This projection needs only this core's normalized row shard;
+             # start it before waiting for the complete shared input tile.
+             ax.dsl.sigmoid(
+@@ -2664,7 +2688,31 @@ def _large_prefill_moe(
+         ax.dsl.mul(logits, router_scale.reshape(1, -1), output_dtype=ax.bf16, r=router[:, es])
+         axd.pub(router)
+         axd.sub(router)
+-        if norm_topk_prob:
++        if scoring_func == "sigmoid":
++            routing_weights = ax.dsl.sigmoid(router[ts], output_dtype=ax.fp32)
++            scores = routing_weights
++            if correction_bias is not None:
++                scores = ax.dsl.add(
++                    routing_weights,
++                    load_tile(correction_bias, banks=banks).reshape(1, -1),
++                    output_dtype=ax.fp32,
++                )
++            _, ids = ax.dsl.topk(scores, k=top_k, dim=-1)
++            values = ax.dsl.gather(routing_weights, ids, dim=-1)
++            if norm_topk_prob:
++                values = ax.dsl.div(
++                    values,
++                    ax.dsl.sum(values, dim=-1, keepdim=True, output_dtype=ax.fp32),
++                    output_dtype=ax.fp32,
++                )
++            if routed_scaling_factor != 1.0:
++                values = ax.dsl.mul(
++                    values,
++                    ax.dsl.full((1,), ax.fp32, float(routed_scaling_factor)),
++                    output_dtype=ax.fp32,
++                )
++            values = ax.dsl.cast(values, dtype=ax.bf16)
++        elif norm_topk_prob:
+             # Normalizing selected softmax probabilities equals softmax on
+             # selected logits; avoid exponentiating all experts for every row.
+             logits, ids = ax.dsl.topk(router[ts], k=top_k, dim=-1)
+@@ -2676,7 +2724,7 @@ def _large_prefill_moe(
+         locations = (ids * token_stride + rows[ts].reshape(-1, 1)).reshape(-1)
+         ax.dsl.scatter(values.reshape(-1), locations, dim=0, r=loop_weights.reshape(-1))
+         ax.dsl.scatter(route_membership, locations, dim=0, r=loop_map.reshape(-1))
+-        if shared_expert_gate is not None:
++        if shared_unbiased:
+             projected = linear(
+                 normed,
+                 wg,
+@@ -2696,9 +2744,11 @@ def _large_prefill_moe(
+             up = projected[:, 1:].reshape(row_tile, -1)
+             ax.dsl.mul(ax.dsl.silu(gate), up, r=activation[:, cs])
+             axd.pub(activation)
+-            axd.pub(shared_gate)
++            if shared_expert_gate is not None:
++                axd.pub(shared_gate)
+             axd.sub(activation)
+-            axd.sub(shared_gate)
++            if shared_expert_gate is not None:
++                axd.sub(shared_gate)
+             result = linear(
+                 activation,
+                 shared_down,
+@@ -2709,7 +2759,8 @@ def _large_prefill_moe(
+                 m_tile_size=64,
+                 output_dtype=ax.bf16,
+             )
+-            result = ax.dsl.mul(result, shared_gate, output_dtype=ax.bf16)
++            if shared_expert_gate is not None:
++                result = ax.dsl.mul(result, shared_gate, output_dtype=ax.bf16)
+         else:
+             result = ax.dsl.expand(zero_bf16, shape=(row_tile, hidden // cores))
+         if add_residual:
+@@ -2863,6 +2914,10 @@ def moe_experts(
+             norm_eps,
+             add_residual,
+             prefill_input_resident,
++            scoring_func=scoring_func,
++            correction_bias=correction_bias,
++            routed_scaling_factor=routed_scaling_factor,
++            shared_expert_gate_mode=shared_expert_gate_mode,
+             banks=banks,
+         )
+     core_id = ax.program_id(0)
+-- 
+2.34.1
+
