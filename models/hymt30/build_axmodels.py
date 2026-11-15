@@ -165,6 +165,8 @@ def main():
                     help="emit the axmodel without the full-batch CRUN reference simulation")
     ap.add_argument("--static-decode-layers", action="store_true",
                     help="decode A/B: statically trace all 48 layers instead of five runtime ranges")
+    ap.add_argument("--phase-unroll", type=int, default=1,
+                    help="layers traced per runtime body iteration (35B decode uses 4)")
     a = ap.parse_args()
     out = a.out
     out.mkdir(parents=True, exist_ok=True)
@@ -183,6 +185,10 @@ def main():
         if a.rows != 1:
             raise SystemExit("--static-decode-layers is a decode-only A/B")
         weights["static_layers"] = True
+    if a.phase_unroll != 1:
+        if a.rows != 1:
+            raise SystemExit("--phase-unroll is a decode-only A/B")
+        weights["phase_unroll"] = a.phase_unroll
     rows = a.rows
     hr = HEAD_ROWS_PREFILL if rows != 1 else HEAD_ROWS_DECODE
     kernel = create_kernel(forward_hyv3, weights, run_mode=ax.RunMode.CRUN, enable_cache=True,

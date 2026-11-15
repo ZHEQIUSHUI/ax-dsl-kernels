@@ -99,6 +99,7 @@ def forward_hyv3(
     scoring_func = weights.get("scoring_func", "softmax")
     shared_expert_gate_mode = weights.get("shared_expert_gate_mode", "gate")
     static_layers = bool(weights.get("static_layers", False))
+    phase_unroll = int(weights.get("phase_unroll", 1))
     rows, hidden_dim = x.shape
     assert rows in (1, 256, 4096) and x.shape == output.shape
     assert rows == 1 or valid_tokens is not None
@@ -117,7 +118,12 @@ def forward_hyv3(
         # strided shared-storage expression), so its first dimension is the
         # runtime loop bound: 1 for the dense body, 12 for the MoE body.
         blocks = stages[0][1]["w_q"].shape[0]
-        stop = ax.dsl.full((1,), ax.int32, blocks)
+        # 35B decode traces four layers per iteration.  Do the same without
+        # changing the bank layout: each backedge advances `phases` layers and
+        # the group's leading axis is indexed by a runtime scalar.
+        phases = 1 if static_layers else min(phase_unroll, blocks)
+        iters = (blocks + phases - 1) // phases
+        stop = ax.dsl.full((1,), ax.int32, iters)
         # Give every runtime range a statically disjoint route tap.  Using one
         # shared output with an absolute layer offset lets the compiler see
         # five dynamic writers to the same tensor and can drop earlier taps.
@@ -128,48 +134,61 @@ def forward_hyv3(
         )
 
         def body(block_index, carry):
-            for stage in stages:
-                kv, attn, mlp = stage
-                (kv, attn, mlp), banks = block_layer((kv, attn, mlp), block_index, input_banks)
-                current = ax.dsl.create_tensor(
-                    x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"{group_name}_block_input"
-                )
-                ax.dsl.move(carry, r=current[:, owned])
-                axd.pub(current)
-                axd.sub(current)
-                # Keep the attention handoff separate from its input, as the
-                # released 27B/35B fused forwards do.  Aliasing them makes the
-                # one-pass SHOCM version matcher form a cycle at T=1.
-                activation = ax.dsl.create_tensor(
-                    x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"{group_name}_attention_handoff"
-                )
-                _attention(current, attn, kv, rows, position_ids, indptr, indices, last_page_len,
-                           cache_location, activation, banks, cos, sin)
-                axd.pub(activation)
-                axd.sub(activation)
-                if "input_norm_w" in mlp:
-                    nxt = ax.dsl.create_tensor(
-                        x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"{group_name}_moe_handoff"
-                    )
-                    moe_experts(activation, output_ax=nxt, banks=banks,
-                                scoring_func=scoring_func,
-                                shared_expert_gate_mode=shared_expert_gate_mode,
-                                route_out=group_routes,
-                                route_base=(
-                                    ax.dsl.mul(block_index, ax.dsl.full((1,), ax.int32, rows))
-                                    if group_routes is not None else None
-                                ), **mlp)
-                    axd.pub(nxt)
-                    axd.sub(nxt)
-                    current = nxt
+            for phase in range(phases):
+                if phases == 1:
+                    layer_index = block_index
                 else:
-                    dense_mlp(activation.reshape(1, rows, hidden_dim), residual=None,
-                              output=activation.reshape(1, rows, hidden_dim), tile_size=[rows],
-                              residual_buffer=carry, banks=banks, **mlp)
+                    layer_index = ax.dsl.add(
+                        ax.dsl.mul(block_index, ax.dsl.full((1,), ax.int32, phases)),
+                        ax.dsl.full((1,), ax.int32, phase),
+                    )
+                for stage in stages:
+                    kv, attn, mlp = stage
+                    (kv, attn, mlp), banks = block_layer((kv, attn, mlp), layer_index, input_banks)
+                    current = ax.dsl.create_tensor(
+                        x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"{group_name}_block_input"
+                    )
+                    ax.dsl.move(carry, r=current[:, owned])
+                    axd.pub(current)
+                    axd.sub(current)
+                    # Keep the attention handoff separate from its input, as the
+                    # released 27B/35B fused forwards do.  Aliasing them makes the
+                    # one-pass SHOCM version matcher form a cycle at T=1.
+                    activation = ax.dsl.create_tensor(
+                        x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"{group_name}_attention_handoff"
+                    )
+                    _attention(current, attn, kv, rows, position_ids, indptr, indices, last_page_len,
+                               cache_location, activation, banks, cos, sin)
                     axd.pub(activation)
                     axd.sub(activation)
-                    current = activation
-                carry = current
+                    if "input_norm_w" in mlp:
+                        nxt = ax.dsl.create_tensor(
+                            x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"{group_name}_moe_handoff"
+                        )
+                        moe_experts(activation, output_ax=nxt, banks=banks,
+                                    scoring_func=scoring_func,
+                                    shared_expert_gate_mode=shared_expert_gate_mode,
+                                    route_out=(group_routes if phases == 1 else route_out),
+                                    route_base=(
+                                        ax.dsl.mul(layer_index, ax.dsl.full((1,), ax.int32, rows))
+                                        if phases == 1 else
+                                        ax.dsl.mul(
+                                            ax.dsl.add(layer_index,
+                                                       ax.dsl.full((1,), ax.int32, layer_base - 1)),
+                                            ax.dsl.full((1,), ax.int32, rows),
+                                        )
+                                    ) if route_out is not None else None, **mlp)
+                        axd.pub(nxt)
+                        axd.sub(nxt)
+                        current = nxt
+                    else:
+                        dense_mlp(activation.reshape(1, rows, hidden_dim), residual=None,
+                                  output=activation.reshape(1, rows, hidden_dim), tile_size=[rows],
+                                  residual_buffer=carry, banks=banks, **mlp)
+                        axd.pub(activation)
+                        axd.sub(activation)
+                        current = activation
+                    carry = current
             ax.dsl.move(carry[:, owned], r=hidden)
             return (hidden,)
 
