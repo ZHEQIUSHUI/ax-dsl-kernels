@@ -42,24 +42,25 @@ def shared(layer_n, t, inter):
 
 def hym():
     a = proj(HYM["layers"], T, H, HYM["q"] + HYM["kv"] + HYM["o"])
-    a += causal_scores(HYM["layers"], T, 32, 128)
+    c = causal_scores(HYM["layers"], T, 32, 128)
     r = moe(HYM["layers"] - HYM["first_dense"], T, HYM["experts"], HYM["topk"], HYM["inter"])
     s = shared(HYM["layers"] - HYM["first_dense"], T, HYM["shared"])
     d = 3 * 2 * T * H * HYM["dense"]
-    return {"attention projections": a, "causal QK/AV": causal_scores(HYM["layers"], T, 32, 128),
+    return {"attention projections": a, "causal QK/AV": c,
             "routed MoE": r, "shared expert": s, "dense layer 0": d}
 
 
 def q35():
-    full = proj(Q35["full_layers"], T, H, Q35["q"] + Q35["kv"] + Q35["o"])
-    full += causal_scores(Q35["full_layers"], T, 16, 256)
+    full_p = proj(Q35["full_layers"], T, H, Q35["q"] + Q35["kv"] + Q35["o"])
+    full_c = causal_scores(Q35["full_layers"], T, 16, 256)
     gdn_p = proj(Q35["gdn_layers"], T, H, Q35["gdn_qkv"] + Q35["gdn_z"] + Q35["gdn_ab"] + Q35["gdn_o"])
     # DeltaNet update: q/state and state/k/v each touch the [Vh, Vd, Kd] state.
     gdn_r = 2 * Q35["gdn_layers"] * T * Q35["gdn_v_heads"] * Q35["gdn_v_dim"] * Q35["gdn_k_dim"]
     gdn_conv = Q35["gdn_layers"] * T * Q35["gdn_qkv"] * 4
     r = moe(Q35["layers"], T, Q35["experts"], Q35["topk"], Q35["inter"])
     s = shared(Q35["layers"], T, Q35["shared"])
-    return {"full attention": full, "GDN projections": gdn_p, "GDN recurrent": gdn_r,
+    return {"full-attention projections": full_p, "full-attention QK/AV": full_c,
+            "GDN projections": gdn_p, "GDN recurrent": gdn_r,
             "GDN conv": gdn_conv, "routed MoE": r, "shared expert": s}
 
 
