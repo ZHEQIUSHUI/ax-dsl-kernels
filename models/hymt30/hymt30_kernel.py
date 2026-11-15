@@ -121,7 +121,10 @@ def forward_hyv3(
         # 35B decode traces four layers per iteration.  Do the same without
         # changing the bank layout: each backedge advances `phases` layers and
         # the group's leading axis is indexed by a runtime scalar.
-        phases = 1 if static_layers else min(phase_unroll, blocks)
+        # Only a group whose layer count is a multiple of the unroll can use
+        # the wider body; the 11-layer tail keeps the one-layer body so it
+        # never reads the zero-padded 12th bank slot.
+        phases = 1 if static_layers or blocks % phase_unroll else phase_unroll
         iters = (blocks + phases - 1) // phases
         stop = ax.dsl.full((1,), ax.int32, iters)
         # Give every runtime range a statically disjoint route tap.  Using one
