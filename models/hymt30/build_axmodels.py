@@ -163,6 +163,8 @@ def main():
                     help="layer counts per runtime bank (first is dense)")
     ap.add_argument("--compile-only", action="store_true",
                     help="emit the axmodel without the full-batch CRUN reference simulation")
+    ap.add_argument("--static-decode-layers", action="store_true",
+                    help="decode A/B: statically trace all 48 layers instead of five runtime ranges")
     a = ap.parse_args()
     out = a.out
     out.mkdir(parents=True, exist_ok=True)
@@ -173,6 +175,10 @@ def main():
     weights.update(bank_weights)
     weights["cos"], weights["sin"] = rope_tables()
     weights.update(layouts=lay, scoring_func="sigmoid", shared_expert_gate_mode="gate")
+    if a.static_decode_layers:
+        if a.rows != 1:
+            raise SystemExit("--static-decode-layers is a decode-only A/B")
+        weights["static_layers"] = True
     rows = a.rows
     hr = HEAD_ROWS_PREFILL if rows != 1 else HEAD_ROWS_DECODE
     kernel = create_kernel(forward_hyv3, weights, run_mode=ax.RunMode.CRUN, enable_cache=True,
