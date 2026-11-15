@@ -3,13 +3,15 @@
 The body is the upstream npu-up primitives, composed without changes:
 ``prefill_attention`` / ``decode_attention`` for the GQA layers,
 ``dense_mlp`` for layer 0 and ``moe_experts`` for the routed + shared
-experts.  The graph contains five contiguous weight/KV banks (1 + 12 + 12 +
-12 + 11 layers).  Every bank stays below the 4 GiB CMM allocation limit, but
-all five execute in one host launch, matching the released 35B one-call
-decode structure without creating a second axmodel.  The only HYV3-specific
-pieces are the router parameters (sigmoid / bias / norm / scale, minimal
-kwargs added to ``moe_experts``) and the final output head.  The RoPE tables
-are global.
+experts.  Decode is one host launch whose graph runs the layer banks
+1 + 12 + 12 + 12 + 11 in sequence, matching the released 35B one-call decode
+structure without creating another axmodel.  Prefill uses the released 4096-
+row two-body graph: layer 0 is gated on only for the first host call and the
+12-layer MoE body is looped by the host over four bank views.  Every bank
+stays below the 4 GiB CMM allocation limit.  The only HYV3-specific pieces
+are the router parameters (sigmoid / bias / norm / scale, minimal kwargs
+added to ``moe_experts``) and the final output head.  The RoPE tables are
+global.
 """
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
