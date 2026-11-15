@@ -135,7 +135,5 @@ int main(int argc, char** argv) {
            "output_mismatch_vs_core0=%d\n",
            N, R, ms, in_bytes / 1e6, N * in_bytes / ms / 1e6, nfail, mismatch);
     for (auto& k : inst) AX_ENGINE_DestroyHandle(k.handle);
-    AX_ENGINE_Deinit();
-    AX_SYS_Deinit();
     return 0;
 }

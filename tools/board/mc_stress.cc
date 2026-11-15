@@ -122,7 +122,5 @@ int main(int argc, char ** argv) {
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / R;
     printf("RESULT %s rounds=%d ms=%.3f fails=%d last=0x%x mismatches=%d\n", argv[1], R, ms, fails, last, mism);
     AX_ENGINE_DestroyHandle(h);
-    AX_ENGINE_Deinit();
-    AX_SYS_Deinit();
     return 0;
 }

@@ -113,7 +113,5 @@ int main(int argc, char** argv) {
     }
     printf("RESULT runs=%d avg_ms(excl. first)=%.3f\n", repeat, repeat > 1 ? total / (repeat - 1) : 0.0);
     AX_ENGINE_DestroyHandle(handle);
-    AX_ENGINE_Deinit();
-    AX_SYS_Deinit();
     return 0;
 }

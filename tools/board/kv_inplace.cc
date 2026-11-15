@@ -133,7 +133,5 @@ int main(int argc, char** argv) {
     for (uint32_t i = 0; i < io.nInputSize; ++i) AX_SYS_MemFree(io.pInputs[i].phyAddr, io.pInputs[i].pVirAddr);
     for (uint32_t i = 0; i < io.nOutputSize; ++i) AX_SYS_MemFree(io.pOutputs[i].phyAddr, io.pOutputs[i].pVirAddr);
     AX_ENGINE_DestroyHandle(handle);
-    AX_ENGINE_Deinit();
-    AX_SYS_Deinit();
     return (bad_written == 0 && bad_other == 0) ? 0 : 10;
 }

@@ -262,7 +262,5 @@ int main(int argc, char ** argv) {
     }
     printf("RESULT rounds=%d ms_per_round=%.3f late_outputs=%d late_max_us=%.1f\n", R, ms_, late, late_max);
     for (auto & m : ms) AX_ENGINE_DestroyHandle(m.h);
-    AX_ENGINE_Deinit();
-    AX_SYS_Deinit();
     return 0;
 }

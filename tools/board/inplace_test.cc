@@ -116,7 +116,5 @@ int main(int argc, char ** argv) {
     printf("RESULT steps=%d out_differs_in=%d state_identical=%d conv_identical=%d\n", S, diff_steps,
            state[0] == state[1], conv[0] == conv[1]);
     AX_ENGINE_DestroyHandle(h);
-    AX_ENGINE_Deinit();
-    AX_SYS_Deinit();
     return 0;
 }
