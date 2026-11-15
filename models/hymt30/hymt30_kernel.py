@@ -148,7 +148,10 @@ def forward_hyv3(
                     current = ax.dsl.create_tensor(
                         x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name=f"{group_name}_block_input"
                     )
-                    ax.dsl.move(carry, r=current[:, owned])
+                    # Phase 0 receives this core's shard from the range
+                    # operand; later phases receive the full activation and
+                    # each core copies only its own shard into the handoff.
+                    ax.dsl.move(carry if phase == 0 else carry[:, owned], r=current[:, owned])
                     axd.pub(current)
                     axd.sub(current)
                     # Keep the attention handoff separate from its input, as the
