@@ -86,30 +86,38 @@ def dense_mlp():
 def moe():
     w = {"input_norm_w": torch.ones(H, dtype=torch.float32),
          "add_residual": True,
-         "shared_expert_gate": None,
+         # HYV3 has no shared-expert sigmoid gate.  Keep the upstream gated
+         # branch (the released 35B path) and make the gate exactly 0.5 with a
+         # zero weight.  The shared down scale is doubled in the loader, so the
+         # product is identical; this avoids the un-gated branch that hung on
+         # the board at 4096 rows.
+         "shared_expert_gate": torch.zeros((H, 1), dtype=torch.bfloat16),
          "correction_bias": torch.zeros(E, dtype=torch.float32),
          "routed_scaling_factor": 2.826,
          "norm_eps": 1e-5,  # HYV3 config rms_norm_eps (the MoE primitive accepts it)
-         "top_k": TOPK_EXPERTS, "num_experts": E, "norm_topk_prob": True, "fused_gate_up": False,
+         "top_k": TOPK_EXPERTS, "num_experts": E, "norm_topk_prob": True, "fused_gate_up": True,
          "w_route": torch.zeros((E, H), dtype=torch.bfloat16),
          "w_scale_route": torch.ones((E, 1), dtype=torch.float32),
          "w_scale2_route": torch.ones(1, dtype=torch.float32)}
-    for name, (n, k) in (("gate", (E * MI, H)), ("up", (E * MI, H)), ("down", (E * H, MI))):
-        q, s = nv(n, k)
-        if name == "down":
-            q = q.reshape(E, H, MI // 2)
-            s = s.reshape(E, H, MI // 16)
-        else:
-            q = q.reshape(E, MI, H // 2)
-            s = s.reshape(E, MI, H // 16)
-        w["w_" + name] = q
-        w["w_scale_" + name] = s
-        w["w_scale2_" + name] = torch.ones(E, dtype=torch.float32)
+    # Native FusedMoE layout: gate rows [0,I) and up rows [I,2I) share one
+    # quantization slab and one [E,2] second-level scale, as in the released
+    # 35B bank.  The w_up arguments alias this bank by construction.
+    q, s = nv(E * 2 * MI, H)
+    q = q.reshape(E, 2 * MI, H // 2)
+    s = s.reshape(E, 2 * MI, H // 16)
+    s2 = torch.ones(E, 2, dtype=torch.float32)
+    w["w_gate"], w["w_scale_gate"], w["w_scale2_gate"] = q, s, s2
+    w["w_up"], w["w_scale_up"], w["w_scale2_up"] = q, s, s2
+    q, s = nv(E * H, MI)
+    w["w_down"] = q.reshape(E, H, MI // 2)
+    w["w_scale_down"] = s.reshape(E, H, MI // 16)
+    w["w_scale2_down"] = torch.ones(E, dtype=torch.float32)
     for name, (n, k) in (("gate", (MI, H)), ("up", (MI, H)), ("down", (H, MI))):
         q, s = nv(n, k)
         w["w_shared_expert_mlp_" + name] = q
         w["w_scale_shared_expert_mlp_" + name] = s
-        w["w_scale2_shared_expert_mlp_" + name] = torch.ones(1, dtype=torch.float32)
+        w["w_scale2_shared_expert_mlp_" + name] = torch.full(
+            (1,), 2.0 if name == "down" else 1.0, dtype=torch.float32)
     return w
 
 
@@ -120,13 +128,12 @@ def head():
 
 
 def layouts(spec="1,12"):
-    """Layer counts per runtime group; the first layer is the dense one.
+    """Layer counts per runtime group; the first group is the dense layer.
 
-    Two static bodies: the dense first layer and one runtime loop over 12 MoE
-    layers.  The adapter calls the same axmodel four times with a different
-    bank offset, which is the released 27B pattern.  Each call's KV bank is
-    12 * 256.5 MiB = 3.0 GiB, below the 4 GiB CMM allocation limit, and two
-    bodies stay inside the 6 MiB SHOCM budget (the 5/9-group drafts did not).
+    The production split is 1 + 12 + 12 + 12 + 11.  All five groups execute
+    in one axmodel launch, but each KV bank is only 12 * 256.5 MiB = 3.0 GiB,
+    below the 4 GiB CMM allocation limit.  This mirrors the released 35B
+    one-call decode structure without adding another axmodel.
     """
     counts = [int(n) for n in spec.split(",")]
     if len(counts) < 2 or counts[0] != 1 or min(counts) < 1:
@@ -151,8 +158,11 @@ def layouts(spec="1,12"):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
-    ap.add_argument("--rows", type=int, choices=(1, 256), required=True)
-    ap.add_argument("--layout", default="1,12", help="layer counts per static body (first is dense)")
+    ap.add_argument("--rows", type=int, choices=(1, 256, 4096), required=True)
+    ap.add_argument("--layout", default="1,12,12,12,11",
+                    help="layer counts per runtime bank (first is dense)")
+    ap.add_argument("--compile-only", action="store_true",
+                    help="emit the axmodel without the full-batch CRUN reference simulation")
     a = ap.parse_args()
     out = a.out
     out.mkdir(parents=True, exist_ok=True)
@@ -162,9 +172,9 @@ def main():
     weights = dict(head())
     weights.update(bank_weights)
     weights["cos"], weights["sin"] = rope_tables()
-    weights.update(layouts=lay, scoring_func="sigmoid", shared_expert_gate_mode="none")
+    weights.update(layouts=lay, scoring_func="sigmoid", shared_expert_gate_mode="gate")
     rows = a.rows
-    hr = HEAD_ROWS_PREFILL if rows == 256 else HEAD_ROWS_DECODE
+    hr = HEAD_ROWS_PREFILL if rows != 1 else HEAD_ROWS_DECODE
     kernel = create_kernel(forward_hyv3, weights, run_mode=ax.RunMode.CRUN, enable_cache=True,
                            cache_path=out / "cache", dump_path=out / "artifacts")
     x = (torch.randn(rows, H, generator=rng) * 0.03).bfloat16()
@@ -174,15 +184,16 @@ def main():
     indices = torch.zeros(PAGES, dtype=torch.int32)
     last = torch.tensor([rows], dtype=torch.int32)
     loc = torch.tensor([0, 0], dtype=torch.int32)
-    vt = torch.tensor([rows], dtype=torch.int32) if rows == 256 else None
+    vt = torch.tensor([rows], dtype=torch.int32) if rows != 1 else None
     head_rows = torch.arange(hr, dtype=torch.int32)
     head_run = torch.ones((1,), dtype=torch.int32)
+    layer0_run = torch.ones((1,), dtype=torch.int32)
+    body_run = torch.ones((1,), dtype=torch.int32)
     head_x = torch.empty((hr, H), dtype=torch.bfloat16)
     head_logits = torch.empty((hr, VOCAB), dtype=torch.float32)
     head_ids = torch.empty((hr,), dtype=torch.int32)
-    # Validation tap: 12 MoE layers of top-8 expert ids per row.  The adapter
-    # appends the four calls' outputs into one 47-layer file.
-    route_ids = torch.zeros((12 * rows, 8), dtype=torch.int32)
+    # Validation tap: 47 MoE layers of top-8 expert ids per row.
+    route_ids = torch.zeros((47 * rows, 8), dtype=torch.int32)
     topk_v = torch.empty((1, CHUNK_N * CHUNK_TOP), dtype=torch.float32)
     topk_i = torch.empty((1, CHUNK_N * CHUNK_TOP), dtype=torch.int32)
     vmax = torch.empty((1,), dtype=torch.float32)
@@ -190,15 +201,23 @@ def main():
     t0 = time.time()
     cache_dir = out / "cache"
     before = {p.resolve() for p in cache_dir.glob("forward_hyv3.*.compiled.axmodel")}
-    print(f"trace/compile rows={rows} head_rows={hr} ...", flush=True)
-    kernel[4, 4](x, pos, indptr, indices, last, loc, output, head_x, head_rows, head_run, head_logits, head_ids,
-                 topk_v, topk_i, vmax, sumexp, route_ids, valid_tokens=vt, **weights)
-    print(f"DONE {time.time() - t0:.1f}s finite={bool(torch.isfinite(output).all())} "
-          f"logits={bool(torch.isfinite(head_logits).all())} id0={int(head_ids[0])}", flush=True)
-    fresh = [p for p in cache_dir.glob("forward_hyv3.*.compiled.axmodel") if p.resolve() not in before]
+    print(f"trace/compile rows={rows} head_rows={hr} compile_only={a.compile_only} ...", flush=True)
+    args = (x, pos, indptr, indices, last, loc, output, head_x, head_rows, head_run, layer0_run, body_run,
+            head_logits, head_ids,
+            topk_v, topk_i, vmax, sumexp, route_ids)
+    if a.compile_only:
+        compiled = Path(kernel[4, 4].compile(*args, valid_tokens=vt, **weights))
+        fresh = [compiled]
+        print(f"COMPILE {time.time() - t0:.1f}s -> {compiled}", flush=True)
+    else:
+        kernel[4, 4](*args, valid_tokens=vt, **weights)
+        print(f"DONE {time.time() - t0:.1f}s finite={bool(torch.isfinite(output).all())} "
+              f"logits={bool(torch.isfinite(head_logits).all())} id0={int(head_ids[0])}", flush=True)
+        fresh = [p for p in cache_dir.glob("forward_hyv3.*.compiled.axmodel") if p.resolve() not in before]
     if len(fresh) != 1:
         raise RuntimeError(f"expected exactly one newly compiled artifact, got {[p.name for p in fresh]}")
-    name = "hymt30_prefill256.axmodel" if rows == 256 else "hymt30_decode1.axmodel"
+    name = ("hymt30_prefill4096.axmodel" if rows == 4096 else
+            "hymt30_prefill256.axmodel" if rows == 256 else "hymt30_decode1.axmodel")
     shutil.copyfile(fresh[0], out / name)
     print(f"PUBLISH {fresh[0].name} -> {out / name} {(out / name).stat().st_size}", flush=True)
 

@@ -8,7 +8,7 @@ from pathlib import Path
 import onnx
 
 ROLES = {
-    "prefill": "hymt30_prefill256.axmodel",
+    "prefill": "hymt30_prefill4096.axmodel",
     "decode": "hymt30_decode1.axmodel",
 }
 
@@ -51,7 +51,7 @@ def main() -> None:
         kernels[role] = entry(path)
     manifest = {
         "format": 1,
-        "model": "hymt30",
+        "model": "hy_mt2",
         "context": args.context,
         "cores": 4,
         "params": {},

@@ -3,14 +3,13 @@
 The body is the upstream npu-up primitives, composed without changes:
 ``prefill_attention`` / ``decode_attention`` for the GQA layers,
 ``dense_mlp`` for layer 0 and ``moe_experts`` for the routed + shared
-experts.  The graph has two static bodies: layer 0 (dense) and one runtime
-loop over 12 MoE layers, both reading contiguous weight banks.  The adapter
-calls this one axmodel four times per page / token with a different bank
-offset (12 + 12 + 12 + 11 real layers, the last slot zeroed as an identity),
-so every KV bank stays under the 4 GiB CMM allocation limit while the model
-still runs as one merged kernel.  The only HYV3-specific pieces are the
-router parameters (sigmoid / bias / norm / scale, minimal kwargs added to
-``moe_experts``) and the final output head.  The RoPE tables are global.
+experts.  The graph contains five contiguous weight/KV banks (1 + 12 + 12 +
+12 + 11 layers).  Every bank stays below the 4 GiB CMM allocation limit, but
+all five execute in one host launch, matching the released 35B one-call
+decode structure without creating a second axmodel.  The only HYV3-specific
+pieces are the router parameters (sigmoid / bias / norm / scale, minimal
+kwargs added to ``moe_experts``) and the final output head.  The RoPE tables
+are global.
 """
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
@@ -79,6 +78,8 @@ def forward_hyv3(
     head_x,
     head_rows,
     head_run,
+    layer0_run,
+    body_run,
     head_logits,
     head_ids,
     head_topk_v,
@@ -96,8 +97,8 @@ def forward_hyv3(
     scoring_func = weights.get("scoring_func", "softmax")
     shared_expert_gate_mode = weights.get("shared_expert_gate_mode", "gate")
     rows, hidden_dim = x.shape
-    assert rows in (1, 256) and x.shape == output.shape
-    assert rows != 256 or valid_tokens is not None
+    assert rows in (1, 256, 4096) and x.shape == output.shape
+    assert rows == 1 or valid_tokens is not None
     core = ax.program_id(0)
     cores = ax.num_programs(0)
     assert cores == 4
@@ -106,7 +107,7 @@ def forward_hyv3(
     zero = ax.dsl.zeros((1,), ax.int32)
     one = ax.dsl.full((1,), ax.int32, 1)
 
-    def run_group(layout, hidden, group_name, dest, route_out=None):
+    def run_group(layout, hidden, group_name, dest, layer_base, route_out=None):
         stages = block_stages(layout, weights)
         # The stage's per-layer views have no layer axis.  The attention q
         # bank is a plain [layers, rows, codes] input (the KV bank may be a
@@ -143,8 +144,13 @@ def forward_hyv3(
                                 scoring_func=scoring_func,
                                 shared_expert_gate_mode=shared_expert_gate_mode,
                                 route_out=route_out,
-                                route_base=(ax.dsl.mul(block_index, ax.dsl.full((1,), ax.int32, rows))
-                                            if route_out is not None else None), **mlp)
+                                route_base=(
+                                    ax.dsl.mul(
+                                        ax.dsl.add(block_index, ax.dsl.full((1,), ax.int32, layer_base)),
+                                        ax.dsl.full((1,), ax.int32, rows),
+                                    )
+                                    if route_out is not None else None
+                                ), **mlp)
                     axd.pub(nxt)
                     axd.sub(nxt)
                     current = nxt
@@ -181,35 +187,124 @@ def forward_hyv3(
             else:
                 ax.dsl.move(result, r=dest[:, owned])
 
-    # Decode stays inside SHOCM between the two bodies: reading a graph input
-    # that the other body wrote makes the one-pass scheduler see an asymmetric
-    # SHOCM producer set at T=1 (prefill's larger job graph happens to avoid it).
-    bridge = (
-        ax.dsl.create_tensor(x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name="group_bridge")
-        if rows == 1 and len(layouts) > 1
-        else None
-    )
-    for gi, layout in enumerate(layouts):
-        if gi == 0:
-            src = ax.dsl.load(x[:, owned])
-        elif bridge is not None:
-            src = bridge[:, owned]
-        else:
-            src = ax.dsl.load(output[:, owned])
-        dst = bridge if bridge is not None and gi + 1 < len(layouts) else output
-        # Route ids are indexed by the MoE body's runtime layer counter; the
-        # adapter backs this output with a per-call slice of the 47-layer file.
-        run_group(layout, src, f"g{gi}", dst, route_ids if gi > 0 else None)
-        if dst is bridge:
-            axd.pub(bridge)
-            axd.sub(bridge)
+    if rows > 256:
+        # The 35B prefill shape: one full 4096-row workspace.  Attention is
+        # still the released 256-row primitive (it walks pages inside its own
+        # Range); the MoE primitive consumes all 4096 rows at once, which is
+        # where the 128-expert routing becomes efficient.
+        #
+        # The ping-pong buffers are two real graph IO buffers (x and output).
+        # A DDR tensor made with create_tensor() has no cross-core completion
+        # edge: a consumer in the same graph reads rows other cores have not
+        # stored yet (measured on .209: partial NaN).  Both IO buffers get the
+        # same completion the released 256-row chain relies on.
+        #
+        # Per layer: attention reads x and writes output; the MLP reads output
+        # and writes x (dense_mlp/moe_experts add their own input as the
+        # residual, so prefill_attention's ``x + attn`` is not counted twice).
+        # After all layers the body is in x; the final store moves it to
+        # output, which also carries the output head.
+        # The released large-prefill MoE path has no route tap.  Returning the
+        # argument untouched leaves it a graph input/output alias with no op;
+        # zero-filling 47*4096 ids with AxExpand overruns the DDR IO command
+        # budget at this shape.  Routing is validated through the T=1/T=256
+        # paths, which run the same kernel function and weights.
+        current = x
+        layer_base = 1
+        for gi, layout in enumerate(layouts):
+            stages = block_stages(layout, weights)
+            blocks = stages[0][1]["w_q"].shape[0]
+            if gi == 0:
+                # A 4096-row prefill is split across four host calls over the
+                # same two static bodies.  Only the first call owns layer 0;
+                # later calls take a zero-trip runtime range, so the dense
+                # weights are neither read nor added a second time.
+                kv, attn, mlp = stages[0]
+                (kv, attn, mlp), banks = block_layer((kv, attn, mlp), zero, input_banks)
+
+                def layer0_body(_, carry):
+                    _attention(carry, attn, kv, rows, position_ids, indptr, indices, last_page_len,
+                               cache_location, output, banks, cos, sin)
+                    axd.pub(output)
+                    axd.sub(output)
+                    dense_mlp(output.reshape(1, rows, hidden_dim), residual=None,
+                              output=carry.reshape(1, rows, hidden_dim), tile_size=[256], banks=banks, **mlp)
+                    axd.pub(carry)
+                    axd.sub(carry)
+                    return (carry,)
+
+                (current,) = ax.dsl.range(
+                    ax.dsl.zeros((1,), ax.int32), zero, ax.dsl.load(layer0_run), one,
+                    layer0_body, current, unroll_factor=1,
+                )
+                continue
+
+            # The 4th host call owns only 11 MoE layers (47 = 12+12+12+11).
+            # The bank is padded to 12 layers, so stop the runtime body at the
+            # caller's trip count instead of nearing the padded slot.
+            stop = ax.dsl.minimum(
+                ax.dsl.full((1,), ax.int32, blocks),
+                ax.dsl.load(body_run),
+            )
+
+            def body(block_index, carry):
+                for stage in stages:
+                    kv, attn, mlp = stage
+                    (kv, attn, mlp), banks = block_layer((kv, attn, mlp), block_index, input_banks)
+                    _attention(carry, attn, kv, rows, position_ids, indptr, indices, last_page_len,
+                               cache_location, output, banks, cos, sin)
+                    axd.pub(output)
+                    axd.sub(output)
+                    moe_experts(output, output_ax=carry, banks=banks,
+                                scoring_func=scoring_func,
+                                shared_expert_gate_mode=shared_expert_gate_mode,
+                                **mlp)
+                    axd.pub(carry)
+                    axd.sub(carry)
+                return (carry,)
+
+            if blocks == 1:
+                (current,) = body(zero, current)
+            else:
+                (current,) = ax.dsl.range(zero, zero, stop, one, body, current, unroll_factor=1)
+            layer_base += blocks
+        ax.dsl.move(current[:, owned], r=output[:, owned])
+        axd.pub(output)
+        axd.sub(output)
+    else:
+        # Decode stays inside SHOCM between the two bodies: reading a graph input
+        # that the other body wrote makes the one-pass scheduler see an asymmetric
+        # SHOCM producer set at T=1 (prefill's larger job graph happens to avoid it).
+        bridge = (
+            ax.dsl.create_tensor(x.shape, x.dtype, ax.MemoryType.SHARED_OCM, name="group_bridge")
+            if rows == 1 and len(layouts) > 1
+            else None
+        )
+        layer_base = 1
+        for gi, layout in enumerate(layouts):
+            stages = block_stages(layout, weights)
+            blocks = stages[0][1]["w_q"].shape[0]
+            if gi == 0:
+                src = ax.dsl.load(x[:, owned])
+            elif bridge is not None:
+                src = bridge[:, owned]
+            else:
+                src = ax.dsl.load(output[:, owned])
+            dst = bridge if bridge is not None and gi + 1 < len(layouts) else output
+            # Route ids are indexed by the MoE body's runtime layer counter; the
+            # adapter backs this output with a per-call slice of the 47-layer file.
+            run_group(layout, src, f"g{gi}", dst, layer_base, route_ids if gi > 0 else None)
+            if dst is bridge:
+                axd.pub(bridge)
+                axd.sub(bridge)
+            if gi > 0:
+                layer_base += blocks
 
     # Final RMSNorm + output projection for the requested rows; the same
     # rmsnorm_gemm the released 27B/35B use for lm_head (NVFP4 weights).
-    # Only the last merged call of a page/token consumes this head, so the
-    # adapter passes head_run=0 for the other three calls and a runtime range
-    # of zero trips skips the 0.13 GiB NVFP4 head read entirely.  The head
-    # stays inside the same axmodel (no extra entry point or file).
+    # The adapter still supplies a runtime 0/1 gate: a replayed prefill page
+    # can request hidden rows without consuming the 0.13 GiB NVFP4 head.  The
+    # head stays inside the same axmodel (no extra entry point or file).
     hr = head_x.shape[0]
     head_index = ax.dsl.zeros((1,), ax.int32)
     head_state = ax.dsl.zeros((1,), ax.int32)
