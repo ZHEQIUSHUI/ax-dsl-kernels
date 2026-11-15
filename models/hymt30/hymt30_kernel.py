@@ -96,6 +96,7 @@ def forward_hyv3(
     input_banks = {value.name: value for value in weights.values() if hasattr(value, "name")}
     scoring_func = weights.get("scoring_func", "softmax")
     shared_expert_gate_mode = weights.get("shared_expert_gate_mode", "gate")
+    static_layers = bool(weights.get("static_layers", False))
     rows, hidden_dim = x.shape
     assert rows in (1, 256, 4096) and x.shape == output.shape
     assert rows == 1 or valid_tokens is not None
@@ -115,6 +116,14 @@ def forward_hyv3(
         # runtime loop bound: 1 for the dense body, 12 for the MoE body.
         blocks = stages[0][1]["w_q"].shape[0]
         stop = ax.dsl.full((1,), ax.int32, blocks)
+        # Give every runtime range a statically disjoint route tap.  Using one
+        # shared output with an absolute layer offset lets the compiler see
+        # five dynamic writers to the same tensor and can drop earlier taps.
+        group_routes = (
+            route_out[(layer_base - 1) * rows : (layer_base + blocks - 1) * rows]
+            if route_out is not None
+            else None
+        )
 
         def body(block_index, carry):
             for stage in stages:
@@ -143,13 +152,10 @@ def forward_hyv3(
                     moe_experts(activation, output_ax=nxt, banks=banks,
                                 scoring_func=scoring_func,
                                 shared_expert_gate_mode=shared_expert_gate_mode,
-                                route_out=route_out,
+                                route_out=group_routes,
                                 route_base=(
-                                    ax.dsl.mul(
-                                        ax.dsl.add(block_index, ax.dsl.full((1,), ax.int32, layer_base)),
-                                        ax.dsl.full((1,), ax.int32, rows),
-                                    )
-                                    if route_out is not None else None
+                                    ax.dsl.mul(block_index, ax.dsl.full((1,), ax.int32, rows))
+                                    if group_routes is not None else None
                                 ), **mlp)
                     axd.pub(nxt)
                     axd.sub(nxt)
@@ -165,7 +171,14 @@ def forward_hyv3(
             ax.dsl.move(carry[:, owned], r=hidden)
             return (hidden,)
 
-        if blocks == 1:
+        if static_layers:
+            # A/B candidate for runtime-loop overhead: keep one graph launch
+            # and all five banks, but trace every layer at compile time.
+            current = hidden
+            for block_index in range(blocks):
+                (current,) = body(block_index, current)
+            result = current
+        elif blocks == 1:
             # A one-layer body has no backedge.  Keeping it as a Range makes the
             # multicore scheduler see two loop backedge sets in one graph; at
             # T=1 that deadlocks the one-pass topo builder.
