@@ -178,7 +178,10 @@ def forward_hyv3(
             # and all five banks, but trace every layer at compile time.
             current = hidden
             for block_index in range(blocks):
-                (current,) = body(block_index, current)
+                # Static layers still need a tensor index: the upstream bank
+                # helpers build an index_select from it, and a Python int is
+                # rejected by the DSL.
+                (current,) = body(ax.dsl.full((1,), ax.int32, block_index), current)
             result = current
         elif blocks == 1:
             # A one-layer body has no backedge.  Keeping it as a Range makes the
