@@ -282,13 +282,27 @@ def forward_hyv3(
                 )
                 continue
 
-            # The 4th host call owns only 11 MoE layers (47 = 12+12+12+11).
-            # The bank is padded to 12 layers, so stop the runtime body at the
-            # caller's trip count instead of nearing the padded slot.
-            stop = ax.dsl.minimum(
-                ax.dsl.full((1,), ax.int32, blocks),
-                ax.dsl.load(body_run),
-            )
+            # Trace every layer of the bank statically.  A 4096-row page is
+            # four host calls over the same 12-layer bank; the 4th call's 12th
+            # slot is zero-filled by the adapter and is an exact identity
+            # (attention adds x + 0, the MoE adds its input as the residual),
+            # so 47 MoE layers still run exactly once per page.
+            #
+            # A runtime range here makes the graph four control-flow levels
+            # deep: the layer range wraps _large_prefill_moe's preparation
+            # range, whose routed-expert IF contains the expert and token
+            # ranges (compiled names range_3_level_1 ->
+            # range_3_range_2_level_2 -> ..._range_1_level_3 ->
+            # range_9_range_8_level_4).  The released 4096-row standalone MoE
+            # job and the 256-row chain both stop at level 3.  On AX8860 the
+            # level-4 graph intermittently wedges the NeuLink rolling
+            # global-sync generations (`nl sm` counters diverge, all four
+            # vnpus wait on a barrier forever) after a replay.  Static layers
+            # remove the outer backedge and restore the released depth; each
+            # layer is still the unchanged upstream body, exactly once.
+            # `stop` stays as the trace-visible trip count constant so this
+            # source reproduces the compiled axmodel byte for byte.
+            stop = ax.dsl.full((1,), ax.int32, blocks)
 
             def body(block_index, carry):
                 for stage in stages:
@@ -306,10 +320,8 @@ def forward_hyv3(
                     axd.sub(carry)
                 return (carry,)
 
-            if blocks == 1:
-                (current,) = body(zero, current)
-            else:
-                (current,) = ax.dsl.range(zero, zero, stop, one, body, current, unroll_factor=1)
+            for block_index in range(blocks):
+                (current,) = body(ax.dsl.full((1,), ax.int32, block_index), current)
             layer_base += blocks
         ax.dsl.move(current[:, owned], r=output[:, owned])
         axd.pub(output)
