@@ -349,11 +349,8 @@ def forward_hyv3(
     # can request hidden rows without consuming the 0.13 GiB NVFP4 head.  The
     # head stays inside the same axmodel (no extra entry point or file).
     hr = head_x.shape[0]
-    head_index = ax.dsl.zeros((1,), ax.int32)
-    head_state = ax.dsl.zeros((1,), ax.int32)
-    head_stop = ax.dsl.load(head_run)
 
-    def head_body(_, state):
+    def head_body():
         idx = ax.dsl.load(head_rows)
         ax.dsl.index_select(output, idx, dim=0, r=head_x)
         rmsnorm_gemm(head_x, weights["head_norm"], weights["head_w"], None, None, head_logits,
@@ -366,9 +363,26 @@ def forward_hyv3(
         # head computes up to eight rows, so pick hr - 1 rather than row 0.
         _topk_chunks(head_logits[hr - 1:hr], head_topk_v[0:1], head_topk_i[0:1],
                      head_vmax[0:1], head_sumexp[0:1])
-        return (state,)
 
-    ax.dsl.range(head_index, zero, head_stop, one, head_body, head_state, unroll_factor=1)
+    if rows == 1:
+        # Decode keeps the round-2 runtime gate: the graph runs four times per
+        # token and only the last call consumes the 0.13 GiB NVFP4 head.
+        head_index = ax.dsl.zeros((1,), ax.int32)
+        head_state = ax.dsl.zeros((1,), ax.int32)
+        head_stop = ax.dsl.load(head_run)
+
+        def head_step(_, state):
+            head_body()
+            return (state,)
+
+        ax.dsl.range(head_index, zero, head_stop, one, head_step, head_state, unroll_factor=1)
+    else:
+        # The 4096-row graph cannot gate the head this way: a runtime range
+        # around the gather never wrote head_x on the AX8860 backend (head_x
+        # stayed zero and only a stale logits row was read back).  Prefill
+        # computes the eight rows unconditionally; the extra 0.13 GiB read on
+        # the first three calls is ~4 ms of a ~1 s page.
+        head_body()
     return output, route_ids
 
 
