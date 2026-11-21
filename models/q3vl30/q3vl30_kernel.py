@@ -37,6 +37,28 @@ TOPK = 1024
 TOPK_CHUNKS = 32
 
 
+def enable_nonzero_padding():
+    """Apply the Hy-MT2 4096-row ``nonzero(counts)`` build-time shim.
+
+    The upstream large-prefill MoE allocates the nonzero index buffer with the
+    same 128 elements as its expert-count input.  AX8860 must not fill that
+    buffer exactly; the Hy-MT2 release appends a zero so the buffer has one
+    spare slot while the active set is unchanged.  Patch only at build time for
+    the 4096-row graph; decode and 256-row kernels keep the upstream graph.
+    """
+    if getattr(ax.dsl, "_q3vl30_nonzero_padded", False):
+        return
+    original = ax.dsl.nonzero
+
+    def padded_nonzero(x, *args, **kwargs):
+        if len(getattr(x, "shape", ())) == 1 and getattr(x, "dtype", None) == ax.int32:
+            x = ax.dsl.concat(x, ax.dsl.zeros((1,), ax.int32), dim=0)
+        return original(x, *args, **kwargs)
+
+    ax.dsl.nonzero = padded_nonzero
+    ax.dsl._q3vl30_nonzero_padded = True
+
+
 def _topk_chunks(logits, values, ids, vmax, sumexp):
     """Chunked exact top-K over one row of logits (the released head layout)."""
     vocab = logits.shape[1]
@@ -126,8 +148,9 @@ def forward_q3vl30(
             # attention input preparation keeps the add in shared OCM; a
             # separate DDR mul+add has no schedulable Teng command at 4096
             # rows.  Text-only batches carry zero planes.
-            post = (deepstack[bi - 1:bi].reshape(rows, hidden_dim)
-                    if rows > 1 and gi == 0 and 1 <= bi <= 3 else None)
+            post = (deepstack[bi - 1:bi].reshape(1, rows, hidden_dim)
+                    if rows > 1 and gi == 0 and 1 <= bi <= 3
+                    else None)
             _attention(current, attn, kv, rows, position_ids, indptr, indices, last_page_len,
                        cache_location, output, banks, cos, sin, post=post)
             axd.pub(output)

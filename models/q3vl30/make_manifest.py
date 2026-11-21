@@ -8,9 +8,9 @@ from pathlib import Path
 import onnx
 
 ROLES = {
-    "prefill": "q3vl30_prefill4096.axmodel",
-    "decode": "q3vl30_decode1.axmodel",
-    "vit": "q3vl30_vit3072.axmodel",
+    "prefill": "{prefix}_prefill4096.axmodel",
+    "decode": "{prefix}_decode1.axmodel",
+    "vit": "{prefix}_vit3072.axmodel",
 }
 
 DTYPE = {1: 3, 2: 1, 6: 6, 16: 9, 17: 11, 23: 15}
@@ -43,16 +43,19 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("kernel_dir", type=Path)
     parser.add_argument("--context", type=int, default=262144)
+    parser.add_argument("--prefix", default="q3vl30")
+    parser.add_argument("--model", default=None)
     args = parser.parse_args()
     kernels = {}
-    for role, name in ROLES.items():
+    for role, pattern in ROLES.items():
+        name = pattern.format(prefix=args.prefix)
         path = args.kernel_dir / name
         if not path.exists():
             raise FileNotFoundError(path)
         kernels[role] = entry(path)
     manifest = {
         "format": 1,
-        "model": "q3vl30",
+        "model": args.model or args.prefix,
         "context": args.context,
         "cores": 4,
         "params": {},

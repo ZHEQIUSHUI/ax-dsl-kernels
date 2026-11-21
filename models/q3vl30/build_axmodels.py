@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import axnn.dsl as ax  # noqa: E402
 from sgl_kernel_axera.models.kernel import create_kernel  # noqa: E402
 from sgl_kernel_axera.models.weights import block_arguments  # noqa: E402
-from q3vl30_kernel import forward_q3vl30  # noqa: E402
+from q3vl30_kernel import enable_nonzero_padding, forward_q3vl30  # noqa: E402
 
 H = 2048
 HQ = 32
@@ -35,7 +35,10 @@ TOPK_EXPERTS = 8
 VOCAB = 151936
 PAGES = 1040          # 1024 pages of context plus 16 page slots the 4096-row prefill writes past the last valid cell
 CTX = PAGES * 256
-HEAD_ROWS_PREFILL = 8
+# llama-perplexity asks for one logit row per prefill position.  The prefill
+# pages are 256-cell aligned, so the head emits 256 rows; generation still only
+# consumes the last row it asked for.
+HEAD_ROWS_PREFILL = 256
 HEAD_ROWS_DECODE = 1
 CHUNK_TOP = 1024
 CHUNK_N = 32
@@ -162,6 +165,8 @@ def main():
     weights.update(layouts=lay)
 
     rows = a.rows
+    if rows > 256:
+        enable_nonzero_padding()
     hr = HEAD_ROWS_PREFILL if rows != 1 else HEAD_ROWS_DECODE
     kernel = create_kernel(forward_q3vl30, weights, run_mode=ax.RunMode.CRUN, enable_cache=True,
                            cache_path=out / "cache", dump_path=out / "artifacts")
@@ -173,7 +178,9 @@ def main():
     last = torch.tensor([rows], dtype=torch.int32)
     loc = torch.tensor([0, 0], dtype=torch.int32)
     vt = torch.tensor([rows], dtype=torch.int32) if rows != 1 else None
-    deepstack = (torch.randn((3, rows, H), generator=rng) * 0.03).bfloat16() if rows > 256 else torch.zeros((1, 1, 1), dtype=torch.bfloat16)
+    deepstack = ((torch.randn((3, rows, H), generator=rng) * 0.03).bfloat16() if rows > 256
+                 else torch.zeros((3, rows, H), dtype=torch.bfloat16) if rows > 1
+                 else torch.zeros((1, 1, 1), dtype=torch.bfloat16))
     ds_run = torch.ones((1,), dtype=torch.bfloat16) if rows > 256 else torch.zeros((1,), dtype=torch.bfloat16)
     head_rows = (torch.arange(rows - hr, rows, dtype=torch.int32) if rows > hr
                  else torch.arange(hr, dtype=torch.int32))
