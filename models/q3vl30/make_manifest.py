@@ -53,6 +53,12 @@ def main() -> None:
         if not path.exists():
             raise FileNotFoundError(path)
         kernels[role] = entry(path)
+    # the same ViT graph at smaller patch counts (e.g. vit1536 for a 640 x 480 frame): role vit_<N>, optional
+    main_vit = ROLES["vit"].format(prefix=args.prefix)
+    for path in sorted(args.kernel_dir.glob(f"{args.prefix}_vit*.axmodel")):
+        n = path.stem[len(args.prefix) + 4:]
+        if path.name != main_vit and n.isdigit():
+            kernels[f"vit_{n}"] = entry(path)
     manifest = {
         "format": 1,
         "model": args.model or args.prefix,
