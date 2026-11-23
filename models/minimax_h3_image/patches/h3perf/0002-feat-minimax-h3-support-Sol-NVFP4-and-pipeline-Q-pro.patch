@@ -1,0 +1,1887 @@
+From 8f1d1529db9fea55570f5d34836731508e4008bc Mon Sep 17 00:00:00 2001
+From: lijun <lijun02@axera-tech.com>
+Date: Thu, 19 Nov 2026 14:35:44 +0800
+Subject: [PATCH 02/14] feat(minimax-h3): support Sol NVFP4 and pipeline Q
+ projections
+
+Project dense and Sol query tiles in independent head waves so RMSNorm and RoPE can overlap subsequent projection tiles. Propagate NVFP4 secondary tensor scales through Sol QKV and output projections, handle packed output channels, and add Sol-Attn NVFP4 real-shape coverage.
+---
+ .../minimax_h3/dense_attn_kernel.py           | 248 +++++++++++-------
+ .../minimax_h3/development_plan.md            |  64 +++++
+ .../sgl_kernel_axera/minimax_h3/kernels.py    |  92 +++----
+ .../minimax_h3_attention_kernel_structure.md  |  69 +++--
+ .../sgl_kernel_axera/minimax_h3/projection.py | 110 ++++++--
+ .../minimax_h3/sol_attn_kernel.py             | 118 +++++++--
+ .../minimax_h3/test_minimax_h3_attention.py   | 127 +++++++--
+ .../minimax_h3/test_minimax_h3_real_shapes.py | 162 +++++++-----
+ 8 files changed, 688 insertions(+), 302 deletions(-)
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+index 0d7d67f82d..bf6e79ee94 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+@@ -14,7 +14,12 @@ from axnn.dsl import parallel as axd
+ from axnn.dsl.kernels.utils.rmsnorm import rmsnorm
+ from axnn.dsl.kernels.utils.rmsnorm import rmsnorm_sqrt
+ from sgl_kernel_axera.runtime import ensure_brun_session
++from .projection import FP8_BLOCK_SIZE
++from .projection import NVFP4_WEIGHT_OC_TILE
++from .projection import fp8_output_shard as _fp8_output_shard
+ from .projection import is_nvfp4_weight as _is_nvfp4_weight
++from .projection import projection_scale_rows as _projection_scale_rows
++from .projection import nvfp4_storage_factor as _nvfp4_storage_factor
+ from .projection import project_runtime_weight as _project
+ 
+ 
+@@ -80,9 +85,7 @@ def _greater_equal_mask(x, y):
+     """
+     one = ax.dsl.full((1,), dtype=ax.int32, fill_value=1)
+     zero = ax.dsl.zeros((1,), dtype=ax.int32)
+-    return ax.dsl.minimum(
+-        ax.dsl.maximum(x - y + one, zero), one, output_dtype=ax.uint8
+-    )
++    return ax.dsl.minimum(ax.dsl.maximum(x - y + one, zero), one, output_dtype=ax.uint8)
+ 
+ 
+ def _tail_column_penalty(offset, valid_len):
+@@ -245,9 +248,13 @@ def _modulate_norm_tile(x_tile, norm_weight, shift, scale, indices):
+ 
+         scale_tile = ax.dsl.index_select(scale[:, channels], indices, dim=0)
+         scale_factor = ax.dsl.add(scale_tile, one, output_dtype=x_tile.dtype)
+-        ax.dsl.mul(modulated[:, channels], scale_factor, r=modulated[:, channels])
++        scaled = ax.dsl.mul(
++            modulated[:, channels],
++            scale_factor,
++            output_dtype=x_tile.dtype,
++        )
+         shift_tile = ax.dsl.index_select(shift[:, channels], indices, dim=0)
+-        ax.dsl.add(modulated[:, channels], shift_tile, r=modulated[:, channels])
++        ax.dsl.add(scaled, shift_tile, r=modulated[:, channels])
+     return modulated
+ 
+ 
+@@ -672,9 +679,7 @@ def _attention_group_tile(
+         remaining_tokens = 0
+         record_range = True
+     else:
+-        full_pairs, remaining_tokens = divmod(
+-            segment_length, KV_TILE * KV_MERGE_BLOCKS
+-        )
++        full_pairs, remaining_tokens = divmod(segment_length, KV_TILE * KV_MERGE_BLOCKS)
+         record_range = full_pairs > 0
+ 
+     def body(
+@@ -885,76 +890,89 @@ def _project_and_store_kv_tile(
+     qkv_scale=None,
+     qkv_scale2=None,
+ ):
+-    """Project and retire K/V one head at a time.
++    """Project and retire K/V in bounded head waves.
+ 
+     A full local K or V projection result is 917,504 bytes for a 256-row DiT
+     tile. Keeping either complete result live across the other projection forces
+-    the scheduler to swap it to DDR. One-head waves retain the same MatMul and
+-    RMSNorm/RoPE work while allowing every projected head to be retired into its
+-    DDR workspace before the next head is built.
++    the scheduler to swap it to DDR. BF16/FP8 use one-head waves; NVFP4 pairs
++    two heads so its projection weight wave reaches the efficient 256-OC shape.
++    Every projected head is still normalized, rotated, and retired independently.
+     """
+     token_count = x_tile.shape[0]
+     rope_cache_embeddings = None
+     if use_rope:
+         rope_cache_embeddings = _rope_embeddings(rope_cache, positions)
+-
+-    for head in range(local_heads):
+-        channel_start = head * head_dim
+-        channel_end = channel_start + head_dim
+-        head_k_rows = slice(k_rows.start + channel_start, k_rows.start + channel_end)
++    heads_per_wave = (
++        NVFP4_WEIGHT_OC_TILE // head_dim if _is_nvfp4_weight(qkv_weight) else 1
++    )
++    for head_start in range(0, local_heads, heads_per_wave):
++        head_end = min(head_start + heads_per_wave, local_heads)
++        wave_heads = head_end - head_start
++        channel_start = head_start * head_dim
++        channel_end = head_end * head_dim
++        wave_k_rows = slice(k_rows.start + channel_start, k_rows.start + channel_end)
+         k_fc = _project(
+             x_tile,
+-            qkv_weight[head_k_rows, :],
+-            (token_count, head_dim),
+-            None if qkv_scale is None else qkv_scale[head_k_rows, :],
++            qkv_weight[wave_k_rows, :],
++            (token_count, wave_heads * head_dim),
++            _projection_scale_rows(qkv_weight, qkv_scale, wave_k_rows),
+             qkv_scale2,
+         )
+-        k_head = rmsnorm(k_fc.reshape(token_count, 1, head_dim), k_norm, eps=RMS_EPS)
++        k_heads = rmsnorm(
++            k_fc.reshape(token_count, wave_heads, head_dim), k_norm, eps=RMS_EPS
++        )
+         if rope_cache_embeddings is not None:
+-            k_head = _apply_rope_embeddings(k_head, *rope_cache_embeddings)
+-        k_head = k_head.reshape(token_count, 1, head_dim)
+-        if indices is not None:
+-            _scatter_rows(
+-                core_k[head : head + 1, :, :].reshape(core_k.shape[1], head_dim),
+-                indices,
+-                k_head.reshape(token_count, head_dim),
+-            )
+-        else:
+-            ax.dsl.store(
+-                r=core_k[
+-                    head : head + 1,
+-                    tile_start : tile_start + token_count,
+-                    :,
+-                ].reshape(token_count, head_dim),
+-                x=k_head.reshape(token_count, head_dim),
+-            )
++            k_heads = _apply_rope_embeddings(k_heads, *rope_cache_embeddings)
++        for offset in range(wave_heads):
++            head = head_start + offset
++            k_head = k_heads[:, offset : offset + 1, :]
++            if indices is not None:
++                _scatter_rows(
++                    core_k[head : head + 1, :, :].reshape(core_k.shape[1], head_dim),
++                    indices,
++                    k_head.reshape(token_count, head_dim),
++                )
++            else:
++                ax.dsl.store(
++                    r=core_k[
++                        head : head + 1,
++                        tile_start : tile_start + token_count,
++                        :,
++                    ].reshape(token_count, head_dim),
++                    x=k_head.reshape(token_count, head_dim),
++                )
+ 
+-    for head in range(local_heads):
+-        channel_start = head * head_dim
+-        channel_end = channel_start + head_dim
+-        head_v_rows = slice(v_rows.start + channel_start, v_rows.start + channel_end)
+-        v_head = _project(
++    for head_start in range(0, local_heads, heads_per_wave):
++        head_end = min(head_start + heads_per_wave, local_heads)
++        wave_heads = head_end - head_start
++        channel_start = head_start * head_dim
++        channel_end = head_end * head_dim
++        wave_v_rows = slice(v_rows.start + channel_start, v_rows.start + channel_end)
++        v_fc = _project(
+             x_tile,
+-            qkv_weight[head_v_rows, :],
+-            (token_count, head_dim),
+-            None if qkv_scale is None else qkv_scale[head_v_rows, :],
++            qkv_weight[wave_v_rows, :],
++            (token_count, wave_heads * head_dim),
++            _projection_scale_rows(qkv_weight, qkv_scale, wave_v_rows),
+             qkv_scale2,
+-        ).reshape(token_count, 1, head_dim)
+-        if indices is not None:
+-            _scatter_rows(
+-                core_v[head : head + 1, :, :].reshape(core_v.shape[1], head_dim),
+-                indices,
+-                v_head.reshape(token_count, head_dim),
+-            )
+-        else:
+-            ax.dsl.store(
+-                r=core_v[
+-                    head : head + 1,
+-                    tile_start : tile_start + token_count,
+-                    :,
+-                ].reshape(token_count, head_dim),
+-                x=v_head.reshape(token_count, head_dim),
+-            )
++        ).reshape(token_count, wave_heads, head_dim)
++        for offset in range(wave_heads):
++            head = head_start + offset
++            v_head = v_fc[:, offset : offset + 1, :]
++            if indices is not None:
++                _scatter_rows(
++                    core_v[head : head + 1, :, :].reshape(core_v.shape[1], head_dim),
++                    indices,
++                    v_head.reshape(token_count, head_dim),
++                )
++            else:
++                ax.dsl.store(
++                    r=core_v[
++                        head : head + 1,
++                        tile_start : tile_start + token_count,
++                        :,
++                    ].reshape(token_count, head_dim),
++                    x=v_head.reshape(token_count, head_dim),
++                )
+ 
+ 
+ def _project_q_tile(
+@@ -970,25 +988,48 @@ def _project_q_tile(
+     qkv_scale=None,
+     qkv_scale2=None,
+ ):
+-    """Project, normalize, rotate, and scale one query tile."""
++    """Project, normalize, rotate, and scale one query tile in head waves."""
+     query_length = x_tile.shape[0]
+-    local_inner_dim = local_heads * head_dim
+-    q_fc = _project(
+-        x_tile,
+-        qkv_weight[q_rows, :],
+-        (query_length, local_inner_dim),
+-        None if qkv_scale is None else qkv_scale[q_rows, :],
+-        qkv_scale2,
++    rope_cache_embeddings = None
++    if use_rope:
++        rope_cache_embeddings = _rope_embeddings(rope_cache, positions)
++    heads_per_wave = (
++        NVFP4_WEIGHT_OC_TILE // head_dim if _is_nvfp4_weight(qkv_weight) else 1
+     )
+-    q_heads = rmsnorm(
+-        q_fc.reshape(query_length, local_heads, head_dim), q_norm, eps=RMS_EPS
++    q_heads = ax.dsl.create_tensor(
++        (query_length, local_heads, head_dim), dtype=x_tile.dtype
+     )
+-    if use_rope:
+-        q_heads = _rope_tile(q_heads, rope_cache, positions)
+     # Softmax scaling is constant across K/V tiles. Fold it into Q once instead
+     # of multiplying every score tile in the online-softmax loop.
+     scale_tensor = ax.dsl.full((1,), dtype=q_heads.dtype, fill_value=head_dim**-0.5)
+-    q_heads = ax.dsl.mul(q_heads, scale_tensor, output_dtype=q_heads.dtype)
++    # RMSNorm, RoPE, and scaling are independent per head. Expose each wave as
++    # its own projection result so the next wave's MatMul can overlap them.
++    for head_start in range(0, local_heads, heads_per_wave):
++        head_end = min(head_start + heads_per_wave, local_heads)
++        wave_heads = head_end - head_start
++        channel_start = head_start * head_dim
++        channel_end = head_end * head_dim
++        wave_q_rows = slice(q_rows.start + channel_start, q_rows.start + channel_end)
++        q_fc = _project(
++            x_tile,
++            qkv_weight[wave_q_rows, :],
++            (query_length, wave_heads * head_dim),
++            _projection_scale_rows(qkv_weight, qkv_scale, wave_q_rows),
++            qkv_scale2,
++        )
++        q_wave = rmsnorm(
++            q_fc.reshape(query_length, wave_heads, head_dim),
++            q_norm,
++            eps=RMS_EPS,
++        )
++        if rope_cache_embeddings is not None:
++            q_wave = _apply_rope_embeddings(q_wave, *rope_cache_embeddings)
++        ax.dsl.mul(
++            q_wave,
++            scale_tensor,
++            output_dtype=q_heads.dtype,
++            r=q_heads[:, head_start:head_end, :],
++        )
+     return q_heads
+ 
+ 
+@@ -1060,8 +1101,10 @@ def _minimax_h3_attention(
+     assert local_heads > 0
+     qkv_fp4 = _is_nvfp4_weight(qkv_weight)
+     out_fp4 = _is_nvfp4_weight(out_weight)
+-    assert qkv_weight.shape[1] * (2 if qkv_fp4 else 1) == hidden_size
+-    assert out_weight.shape == (hidden_size, inner_dim // (2 if out_fp4 else 1))
++    qkv_storage_factor = _nvfp4_storage_factor(qkv_weight) if qkv_fp4 else 1
++    out_storage_factor = _nvfp4_storage_factor(out_weight) if out_fp4 else 1
++    assert qkv_weight.shape[1] * qkv_storage_factor == hidden_size
++    assert out_weight.shape == (hidden_size, inner_dim // out_storage_factor)
+     # K/V stay head-major so the hot K/V sweep never transposes a block; Q and
+     # attention stay token-major because query/output projections gather rows.
+     assert k_workspace.shape == (core_num, workspace_heads, token_count, head_dim)
+@@ -1076,10 +1119,9 @@ def _minimax_h3_attention(
+     # During tracing any tensor argument becomes a DslTensor, so the runtime
+     # path is identified by the ``[0, valid_len, token_count]`` shape rather
+     # than by the Python type alone.
+-    runtime_bounds = (
+-        isinstance(sequence_bounds, util.DslTensor)
+-        and tuple(sequence_bounds.shape) == (3,)
+-    )
++    runtime_bounds = isinstance(sequence_bounds, util.DslTensor) and tuple(
++        sequence_bounds.shape
++    ) == (3,)
+     if runtime_bounds:
+         # Runtime path: a single packed document whose real rows form a
+         # exact prefix of ``x``. The trailing rows are padding and must never
+@@ -1134,6 +1176,8 @@ def _minimax_h3_attention(
+     ].reshape(token_count, local_heads, head_dim)
+     q_norm = ax.dsl.load(q_norm_weight)
+     k_norm = ax.dsl.load(k_norm_weight)
++    staged_qkv_scale2 = None if qkv_scale2 is None else ax.dsl.load(qkv_scale2)
++    staged_out_scale2 = None if out_scale2 is None else ax.dsl.load(out_scale2)
+ 
+     if use_rope:
+         assert rope_cache is not None and position_ids is not None
+@@ -1208,7 +1252,7 @@ def _minimax_h3_attention(
+                 token_indices,
+                 0,
+                 qkv_scale,
+-                qkv_scale2,
++                staged_qkv_scale2,
+             )
+             if core_q is not None:
+                 q_heads = _project_q_tile(
+@@ -1222,7 +1266,7 @@ def _minimax_h3_attention(
+                     local_heads,
+                     head_dim,
+                     qkv_scale,
+-                    qkv_scale2,
++                    staged_qkv_scale2,
+                 )
+                 _scatter_rows(core_q, token_indices, q_heads)
+             return x, position_ids, core_k, core_v
+@@ -1264,7 +1308,7 @@ def _minimax_h3_attention(
+             None,
+             tail_start,
+             qkv_scale,
+-            qkv_scale2,
++            staged_qkv_scale2,
+         )
+         if core_q is not None:
+             q_heads = _project_q_tile(
+@@ -1278,7 +1322,7 @@ def _minimax_h3_attention(
+                 local_heads,
+                 head_dim,
+                 qkv_scale,
+-                qkv_scale2,
++                staged_qkv_scale2,
+             )
+             ax.dsl.store(r=core_q[tail_start:, :, :], x=q_heads)
+ 
+@@ -1517,7 +1561,7 @@ def _minimax_h3_attention(
+                         local_heads,
+                         head_dim,
+                         qkv_scale,
+-                        qkv_scale2,
++                        staged_qkv_scale2,
+                     )
+                 else:
+                     q_heads = ax.dsl.index_select(core_q, query_indices, dim=0)
+@@ -1591,7 +1635,7 @@ def _minimax_h3_attention(
+                 local_heads,
+                 head_dim,
+                 qkv_scale,
+-                qkv_scale2,
++                staged_qkv_scale2,
+             )
+             attention = _query_tile_attention(
+                 q_heads,
+@@ -1607,11 +1651,16 @@ def _minimax_h3_attention(
+     if core_num > 1:
+         axd.pub(attention_workspace)
+         axd.sub(attention_workspace)
+-    output_channels_per_core = hidden_size // core_num
+-    assert hidden_size % core_num == 0
+-    output_rows = slice(
+-        core_id * output_channels_per_core, (core_id + 1) * output_channels_per_core
+-    )
++    if out_scale is not None and out_scale.shape[0] * FP8_BLOCK_SIZE == hidden_size:
++        output_rows, output_channels_per_core = _fp8_output_shard(
++            hidden_size, core_id, core_num
++        )
++    else:
++        output_channels_per_core = hidden_size // core_num
++        assert hidden_size % core_num == 0
++        output_rows = slice(
++            core_id * output_channels_per_core, (core_id + 1) * output_channels_per_core
++        )
+     full_output_tiles, output_tail = divmod(token_count, QUERY_TILE)
+ 
+     def apply_fused_residual(projected, indices, start, length):
+@@ -1653,10 +1702,9 @@ def _minimax_h3_attention(
+             source_columns = slice(
+                 source_head_start * head_dim, source_head_end * head_dim
+             )
+-            packed_column_divisor = 2 if out_fp4 else 1
+             source_weight_columns = slice(
+-                source_columns.start // packed_column_divisor,
+-                source_columns.stop // packed_column_divisor,
++                source_columns.start // out_storage_factor,
++                source_columns.stop // out_storage_factor,
+             )
+             if dynamic:
+                 source_tensor = attention_workspace[
+@@ -1679,20 +1727,22 @@ def _minimax_h3_attention(
+                 # Weight columns and scale groups live in different layouts.
+                 # Packed FP4 stores two logical channels per byte, while scales
+                 # use 16 logical channels per group for NVFP4 and 32 for MXFP8.
+-                logical_out_channels = out_weight.shape[-1] * packed_column_divisor
++                logical_out_channels = out_weight.shape[-1] * out_storage_factor
+                 scale_group_size = logical_out_channels // out_scale.shape[-1]
+                 source_scale_columns = slice(
+                     source_columns.start // scale_group_size,
+                     source_columns.stop // scale_group_size,
+                 )
+-                source_scale = out_scale[output_rows, source_scale_columns]
++                source_scale = _projection_scale_rows(
++                    out_weight, out_scale, output_rows
++                )[:, source_scale_columns]
+             if projected is None:
+                 projected = _project(
+                     source_attention,
+                     out_weight[output_rows, source_weight_columns],
+                     (token_length, output_channels_per_core),
+                     source_scale,
+-                    out_scale2,
++                    staged_out_scale2,
+                 )
+             else:
+                 _project(
+@@ -1700,7 +1750,7 @@ def _minimax_h3_attention(
+                     out_weight[output_rows, source_weight_columns],
+                     (token_length, output_channels_per_core),
+                     source_scale,
+-                    out_scale2,
++                    staged_out_scale2,
+                     result=projected,
+                     output_add_assign=True,
+                 )
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/development_plan.md b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/development_plan.md
+index d49e400eef..6a29f9a2ce 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/development_plan.md
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/development_plan.md
+@@ -120,6 +120,70 @@ Validation:
+ - All 27 reduced attention/block and standalone-model numerical CRUN tests passed on the
+   rebased branch.
+ 
++### 2026-11-19: NVFP4 Projection Schedule Refinement
++
++Completed:
++
++- Refined the NVFP4 DiT-block projection schedule through ten dated reduced-512 CRUN
++  iterations under `DUMP_DSL_PERF=1`.
++- Adopted a 512-channel FC1 IC wave for NVFP4. The previous 1,024-channel wave produced a
++  less favorable weight-tile lifetime even though it issued fewer jobs.
++- Staged the tiny NVFP4 secondary tensor scales once per core/kernel and reused them across
++  QKV, output, FC1, and FC2 projection calls.
++- Kept the AdaLN modulation multiply result in a distinct intermediate tensor so the DSL
++  `AxMul -> AxAdd` transformation fuses `x * scale + shift` into `fma_float`.
++- Shared the FP8 output-scale row mapping and 128-channel block sharding policy across
++  dense attention, Sol-Attn output projection, and MLP FC2. Dense and Sol QKV projections
++  now consume both per-output-row and 128-row-compressed BF16 scale layouts.
++- Rejected shared-projector IC values 384 and 640, 256-block output sharding, 768-channel
++  FC1 waves, and AdaLN parameter-table OCM staging. The rejected staging experiments reduced
++  DDR traffic but disturbed projection-tile allocation and overlap; complete cycles regressed.
++
++Validation:
++
++- The cache-disabled reduced-512 baseline recorded 5,202,148 simulator cycles. The final
++  reference-checked run recorded 5,046,488 cycles, a 2.99% reduction, with MFU 64.20% and
++  MBU 58.78%.
++- `test_reduced512_dit_block_crun[dense-nvfp4]` passed after the final source changes.
++- Focused dense and Sol-Attn compressed-FP8 QKV/output projection CRUN tests passed.
++- `test_reduced1024_dit_block_brun[dense-nvfp4]` passed on board 46 with maximum absolute
++  error `0.003906` and cosine `0.99999879`.
++- `test_real_shape_dit_block_brun[dense-nvfp4]` passed on board 46 with maximum absolute
++  error `0.007812` and cosine `1.05625808`.
++- Board-46 exact-stimulus whole-model latency with warmup 1 and repeat 10 produced round
++  averages `1912.305`, `1918.112`, and `1917.923 ms`. Observed min/max across the three
++  rounds were `1911.538 / 1918.850 ms`; the average of round averages was `1916.113 ms`.
++
++### 2026-11-18: NVFP4 DiT-Block Real-Shape Coverage
++
++Completed:
++
++- Added `dense-nvfp4` to the real-shape DiT block case matrix. The fixture
++  quantizes QKV, output, FC1, and FC2 projections with FP8 E4M3 per-16-channel
++  scales and one FP32 tensor scale.
++- Fixed projection storage handling for AXDSL logical `NVFP4` tensors. Runtime
++  Torch FP4 inputs become logical-shape tensors in the graph, while legacy
++  `NVFP4_X2` tensors remain byte-packed; both forms now use the correct input
++  width and scale grouping.
++- Applied the NVFP4 efficient-tile minimum of 256 channels: QKV pairs two heads
++  per K/V projection wave, Q/output use 256-output projection tiles, FC1 uses
++  256 OC with its existing 1024-channel IC reduction tile, and FC2 uses
++  256-channel OC and IC waves.
++
++Validation:
++
++- `test_reduced512_dit_block_crun[dense-nvfp4]` passed with maximum absolute
++  error `0.003906` and cosine `0.99999929`.
++- `test_reduced1024_dit_block_crun[dense-nvfp4]` passed with maximum absolute
++  error `0.003906` and cosine `0.99999913`.
++- `test_reduced1024_dit_block_brun[dense-nvfp4]` passed on board 46 with maximum
++  absolute error `0.003906` and cosine `0.99999896`.
++- `test_real_shape_dit_block_brun[dense-nvfp4]` passed on board 46 with maximum
++  absolute error `0.007812` and cosine `1.05625868`.
++- Whole-model board-46 latency with `-w 1 -r 10` was
++  `1955.511 / 1956.393 / 1956.904 ms` for min/avg/max, 8.13% below the
++  previous 128-OC schedule average.
++
+ ### 2026-10-16: NVFP4 DiT-Block Projection Weights
+ 
+ Completed:
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+index f451ef299a..ee3ba4af8d 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+@@ -26,9 +26,14 @@ from .sol_attn_kernel import _validate_sol_attn_route_tile
+ from .sol_attn_kernel import _validate_sol_attn_scale
+ from .sol_attn_kernel import _validate_sol_attn_sink
+ from .sol_attn_kernel import _validate_sol_attn_threshold_type
++from .projection import FP8_BLOCK_SIZE
++from .projection import NVFP4_PROJECTION_IC_TILE
++from .projection import NVFP4_WEIGHT_OC_TILE
+ from .projection import WEIGHT_IC_LOAD_TILE
+ from .projection import WEIGHT_OC_TILE
++from .projection import fp8_output_shard as _fp8_output_shard
+ from .projection import is_nvfp4_weight as _is_nvfp4_weight
++from .projection import nvfp4_storage_factor as _nvfp4_storage_factor
+ from .projection import project_runtime_weight as _project
+ from .projection import (
+     validate_runtime_projection_weight as _validate_runtime_projection_weight,
+@@ -135,17 +140,6 @@ def _fp8_block_scale_slice(scale, output_slice, input_slice):
+     ]
+ 
+ 
+-def _fp8_block_shard(hidden_size: int, core_id: int, core_num: int):
+-    """Split FC2 output channels on 128-row scale-block boundaries."""
+-    block_count = hidden_size // 128
+-    base_blocks, extra_blocks = divmod(block_count, core_num)
+-    start_block = core_id * base_blocks + min(core_id, extra_blocks)
+-    stop_block = start_block + base_blocks + (1 if core_id < extra_blocks else 0)
+-    start = start_block * 128
+-    stop = min(stop_block * 128, hidden_size)
+-    return slice(start, stop), stop - start
+-
+-
+ def _publish_for_readers(tensor, core_num: int):
+     if core_num > 1:
+         axd.pub(tensor)
+@@ -280,11 +274,15 @@ def _project_dit_mlp(
+     ffn_size = fc1_weight.shape[0] // 2
+     fp4_fc1 = _is_nvfp4_weight(fc1_weight)
+     fp4_fc2 = _is_nvfp4_weight(fc2_weight)
++    fc1_oc_tile = NVFP4_WEIGHT_OC_TILE if fp4_fc1 else WEIGHT_OC_TILE
++    fc1_ic_tile = NVFP4_PROJECTION_IC_TILE if fp4_fc1 else FC1_MATMUL_IC_TILE
++    fc2_storage_factor = _nvfp4_storage_factor(fc2_weight) if fp4_fc2 else 1
+     mxfp8_fc2 = _is_mxfp8_weight(fc2_weight, fc2_scale)
+     block_fp8_fc1 = _is_block_fp8_weight(fc1_weight, fc1_scale)
+     block_fp8_fc2 = _is_block_fp8_weight(fc2_weight, fc2_scale)
+     _publish_for_readers(residual_workspace, core_num)
+-
++    staged_fc1_scale2 = None if fc1_scale2 is None else ax.dsl.load(fc1_scale2)
++    staged_fc2_scale2 = None if fc2_scale2 is None else ax.dsl.load(fc2_scale2)
+     ffn_per_core = ffn_size // core_num
+     ffn_start = core_id * ffn_per_core
+     ffn_end = ffn_start + ffn_per_core
+@@ -307,16 +305,15 @@ def _project_dit_mlp(
+         else:
+             gate_scale = None if fc1_scale is None else fc1_scale[gate_rows, :]
+             up_scale = None if fc1_scale is None else fc1_scale[up_rows, :]
+-        # The secondary scale is tiny and shared by every gate/up tile; keep one
+-        # load live for this token tile instead of reloading it per OC wave.
+-        scale2 = None if fc1_scale2 is None else ax.dsl.load(fc1_scale2)
++        # The tiny secondary scale is shared by every FC1 wave in this kernel.
++        # Stage it once instead of reloading it for each gate/up OC tile.
++        scale2 = staged_fc1_scale2
+ 
+         def project_oc_tile(weight, runtime_scale, output_start, name):
+             output_channels, input_channels = weight.shape
+             packed_fp4 = _is_nvfp4_weight(weight)
+-            logical_input_channels = (
+-                input_channels * 2 if packed_fp4 else input_channels
+-            )
++            storage_factor = _nvfp4_storage_factor(weight) if packed_fp4 else 1
++            logical_input_channels = input_channels * storage_factor
+             result = ax.dsl.create_tensor(
+                 (length, output_channels),
+                 dtype=x_tile.dtype,
+@@ -324,12 +321,10 @@ def _project_dit_mlp(
+             )
+             # Split the long FC1 reduction so each resident weight tile is
+             # bounded while accumulating all IC partials into one output tile.
+-            for input_start in range(0, logical_input_channels, FC1_MATMUL_IC_TILE):
+-                input_end = min(
+-                    input_start + FC1_MATMUL_IC_TILE, logical_input_channels
+-                )
+-                packed_start = input_start // 2 if packed_fp4 else input_start
+-                packed_end = (input_end + 1) // 2 if packed_fp4 else input_end
++            for input_start in range(0, logical_input_channels, fc1_ic_tile):
++                input_end = min(input_start + fc1_ic_tile, logical_input_channels)
++                packed_start = input_start // storage_factor
++                packed_end = (input_end + storage_factor - 1) // storage_factor
+                 weight_tile = ax.dsl.create_tensor(
+                     (output_channels, packed_end - packed_start),
+                     dtype=weight.dtype,
+@@ -370,8 +365,8 @@ def _project_dit_mlp(
+         # FC1 result is 917,504 bytes at BLOCK_TILE=128 and forces the scheduler
+         # to swap it to DDR; these bounded results can instead feed SiLU and the
+         # ffn_workspace store immediately.
+-        for output_start in range(0, ffn_per_core, WEIGHT_OC_TILE):
+-            output_end = min(output_start + WEIGHT_OC_TILE, ffn_per_core)
++        for output_start in range(0, ffn_per_core, fc1_oc_tile):
++            output_end = min(output_start + fc1_oc_tile, ffn_per_core)
+             gate = project_oc_tile(
+                 gate_weight[output_start:output_end, :],
+                 None
+@@ -413,9 +408,10 @@ def _project_dit_mlp(
+         single_writer=False,
+     )
+     _publish_for_readers(ffn_workspace, core_num)
+-
+     if block_fp8_fc2:
+-        hidden_slice, hidden_per_core = _fp8_block_shard(hidden_size, core_id, core_num)
++        hidden_slice, hidden_per_core = _fp8_output_shard(
++            hidden_size, core_id, core_num
++        )
+     else:
+         hidden_per_core = hidden_size // core_num
+         hidden_start = core_id * hidden_per_core
+@@ -463,13 +459,13 @@ def _project_dit_mlp(
+                     fc2_weight[
+                         hidden_slice,
+                         slice(
+-                            source_start // (2 if fp4_fc2 else 1),
+-                            source_end // (2 if fp4_fc2 else 1),
++                            source_start // fc2_storage_factor,
++                            source_end // fc2_storage_factor,
+                         ),
+                     ],
+                     (length, hidden_per_core),
+                     source_scale,
+-                    fc2_scale2,
++                    staged_fc2_scale2,
+                 )
+             else:
+                 _project(
+@@ -477,13 +473,13 @@ def _project_dit_mlp(
+                     fc2_weight[
+                         hidden_slice,
+                         slice(
+-                            source_start // (2 if fp4_fc2 else 1),
+-                            source_end // (2 if fp4_fc2 else 1),
++                            source_start // fc2_storage_factor,
++                            source_end // fc2_storage_factor,
+                         ),
+                     ],
+                     (length, hidden_per_core),
+                     source_scale,
+-                    fc2_scale2,
++                    staged_fc2_scale2,
+                     result=projected,
+                     output_add_assign=True,
+                 )
+@@ -600,14 +596,16 @@ def minimax_h3_dit_block_kernel(
+     assert ffn_size % core_num == 0
+     fp4_fc1 = _is_nvfp4_weight(fc1_weight)
+     fp4_fc2 = _is_nvfp4_weight(fc2_weight)
++    fc1_storage_factor = _nvfp4_storage_factor(fc1_weight) if fp4_fc1 else 1
++    fc2_storage_factor = _nvfp4_storage_factor(fc2_weight) if fp4_fc2 else 1
+     mxfp8_fc1 = _is_mxfp8_weight(fc1_weight, fc1_scale)
+     mxfp8_fc2 = _is_mxfp8_weight(fc2_weight, fc2_scale)
+     block_fp8_fc1 = _is_block_fp8_weight(fc1_weight, fc1_scale)
+     block_fp8_fc2 = _is_block_fp8_weight(fc2_weight, fc2_scale)
+     fc1_fp8_payload = _is_fp8_payload(fc1_weight)
+     fc2_fp8_payload = _is_fp8_payload(fc2_weight)
+-    assert fc1_weight.shape[1] * (2 if fp4_fc1 else 1) == hidden_size
+-    assert fc2_weight.shape == (hidden_size, ffn_size // (2 if fp4_fc2 else 1))
++    assert fc1_weight.shape[1] * fc1_storage_factor == hidden_size
++    assert fc2_weight.shape == (hidden_size, ffn_size // fc2_storage_factor)
+     assert ffn_workspace.shape == (token_count, ffn_size)
+     assert not mxfp8_fc1 or (
+         hidden_size % 32 == 0
+@@ -731,8 +729,6 @@ def minimax_h3_dit_block_kernel(
+         )
+     else:
+         assert attention_impl == "sol_attn"
+-        assert qkv_scale2 is None and out_scale2 is None
+-        assert not _is_nvfp4_weight(qkv_weight) and not _is_nvfp4_weight(out_weight)
+         (
+             attention_output,
+             k_workspace,
+@@ -775,6 +771,8 @@ def minimax_h3_dit_block_kernel(
+             residual_gate=gate_msa,
+             residual_output=residual_workspace,
+             rotate_k_weight_tiles=True,
++            qkv_scale2=qkv_scale2,
++            out_scale2=out_scale2,
+         )
+     output, ffn_workspace = _project_dit_mlp(
+         residual_workspace=residual_workspace,
+@@ -1440,8 +1438,8 @@ def run_minimax_h3_dit_block(
+     """Launch the complete MiniMaxH3DiTBlock forward path.
+ 
+     Activations and non-attention weights are BF16. QKV and output projection
+-    weights may independently be BF16, MXFP8 with E8M0 block scales, or FP8
+-    with BF16 128-channel block scales.
++    weights may independently be BF16, NVFP4 with FP8 block plus scalar scales,
++    MXFP8 with E8M0 block scales, or FP8 with BF16 128-channel block scales.
+ 
+     `adaln_params` follows the source cache order: shift/scale/gate for attention,
+     then shift/scale/gate for the MLP. When it is absent, `adaln_weight` and
+@@ -1505,6 +1503,16 @@ def run_minimax_h3_dit_block(
+                 scale,
+                 (weight.shape[0], logical_k),
+             )
++            if (
++                name == "out"
++                and scale is not None
++                and scale.shape[0] * FP8_BLOCK_SIZE == hidden_size
++                and hidden_size // FP8_BLOCK_SIZE < core_num
++            ):
++                raise ValueError(
++                    f"FP8 out_weight must provide at least one 128-channel "
++                    f"scale block per {core_num} cores"
++                )
+     _require_bf16("q_norm_weight", q_norm_weight, (HEAD_DIM,))
+     _require_bf16("k_norm_weight", k_norm_weight, (HEAD_DIM,))
+     if fc1_weight.ndim != 2 or fc2_weight.ndim != 2:
+@@ -1727,10 +1735,6 @@ def run_minimax_h3_dit_block(
+         sol_precision = _validate_sol_attn_precision(sol_precision)
+         if not np.isfinite(sol_tau):
+             raise ValueError(f"sol_tau must be finite, got {sol_tau}")
+-        if _is_nvfp4_weight(qkv_weight) or _is_nvfp4_weight(out_weight):
+-            raise ValueError(
+-                "sol_attn supports BF16, MXFP8, or FP8 QKV/output weights, not NVFP4"
+-            )
+     if runtime_bounds:
+         # The runtime valid length is only known on device, so host-side
+         # max_seqlen cross-checking does not apply to this path.
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/minimax_h3_attention_kernel_structure.md b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/minimax_h3_attention_kernel_structure.md
+index 98c15b5dc9..0426e95a8b 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/minimax_h3_attention_kernel_structure.md
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/minimax_h3_attention_kernel_structure.md
+@@ -87,8 +87,14 @@ run_minimax_h3_attention                     host: validation + workspace alloca
+ - Optional FP4/FP8 scale tensors (`qkv_scale`, `out_scale`, `*_scale2`) and AdaLN
+   modulation inputs are accepted by the shared body for the DiT-block variants.
+   Dense attention and Sol-Attn both accept `qkv_scale` and `out_scale` for MXFP8
+-  E8M0 32-channel scales or FP8 BF16 128-channel scales; BF16 calls pass both
+-  as `None`. Sol-Attn does not accept the NVFP4 two-scale projection form.
++  E8M0 32-channel scales, FP8 BF16 128-channel scales, or NVFP4 FP8
++  per-16-channel scales with a scalar FP32 `*_scale2`; BF16 calls pass all
++  scales as `None`.
++- AXDSL exposes Torch `float4_e2m1fn_x2` runtime inputs as logical-shape
++  `NVFP4` tensors, where each tensor channel represents one logical channel.
++  Legacy `NVFP4_X2` tensors represent two logical channels per storage element.
++  Projection shape checks and weight slicing must use the corresponding storage
++  factor; treating both forms as byte-packed doubles the inferred input width.
+ 
+ ## 4. Parallel decomposition (head sharding → channel sharding)
+ 
+@@ -101,49 +107,60 @@ run_minimax_h3_attention                     host: validation + workspace alloca
+    are `[T, local_heads, HEAD_DIM]`.
+ 5. After attention completes, a tensor-scoped `axd.pub`/`axd.sub` pair makes all
+    shards visible; each core then owns one disjoint hidden-channel bank of the
+-   output projection (`hidden_size / core_num` channels) and accumulates the
+-   partial projections of every source core (row-parallel output).
++   output projection and accumulates the partial projections of every source core
++   (row-parallel output). BF16/NVFP4/MXFP8 use equal `hidden_size / core_num`
++   banks; FP8 with BF16 scales compressed to 128 output rows uses whole
++   128-channel scale-block banks.
+ 
+ ## 5. Tiling strategy and bounded transfers
+ 
+ Fixed tiles (target sequence is ~38K tokens; only bounded tiles live on chip):
+ 
+-- `QUERY_TILE = 256` for Q/K/V materialization, query traversal, and output
+-  projection; `KV_TILE = BLOCK_TILE = 128` for attention blocks and internal
+-  elementwise staging. The asymmetric traversal amortizes projection work while
+-  retaining a 128-row online-softmax block contract.
++- `QUERY_TILE = BLOCK_TILE = 256` for Q/K/V materialization, DiT modulation, query
++  traversal, and output projection; `KV_TILE = 128` for online-attention K/V blocks.
++  The asymmetric traversal amortizes projection work while retaining a 128-row
++  online-softmax block contract.
+ - The standalone prepared-Q path groups two 256-row query states into one
+   512-row K/V sweep (`QUERY_GROUP_TILE = 512`). Shared-body callers without a
+   prepared-Q workspace retain the one-256-row producer path.
+-- `WEIGHT_OC_TILE = 256`, `WEIGHT_IC_LOAD_TILE = 256` — learned-weight staging
+-  keeps every runtime DMA strictly below the AX8860 18-bit SDMA byte limit and
+-  the 256-KiB runtime-weight transfer boundary.
+-- `_project` builds the output one 256-channel OC tile at a time while retaining
+-  the full reduction dimension in OCM; it stages each OC tile in 256-channel IC
+-  pieces, supports packed NVFP4 weights (logical IC = packed IC × 2) and optional
+-  FP8/FP4 scales, then emits one `ax.dsl.matmul` per OC tile.
+-
+-Softmax scale (`HEAD_DIM ** -0.5`) is folded into Q once when
++- `WEIGHT_OC_TILE = 128`, `WEIGHT_IC_LOAD_TILE = 256` for BF16/FP8. NVFP4 uses
++  `NVFP4_WEIGHT_OC_TILE = 256`; both IC and OC therefore stay at least 256 while
++  each runtime DMA remains below the AX8860 18-bit SDMA byte limit.
++- `_project` builds the output one backend-selected OC tile at a time. FP8/MXFP8
++  stream IC in 640-channel waves, BF16 uses 768-channel waves, and NVFP4 uses
++  256-channel OC with 512-channel IC waves; the NVFP4 MLP FC1 lowering also selects
++  512-channel IC reduction pieces. The helper supports logical `NVFP4` and
++  byte-packed `NVFP4_X2` weights with their optional FP8 group and FP32 tensor
++  scales.
++- NVFP4 secondary tensor scales are staged once per core/kernel and reused by every QKV,
++  output, FC1, and FC2 projection wave or source-core partial.
++- AdaLN modulation keeps the `x * scale` product in a distinct intermediate so the DSL
++  chain transformation can fuse the following shift add into `fma_float`.
++
++Dense attention folds softmax scale (`HEAD_DIM ** -0.5`) into Q once when
+ `_project_q_tile` prepares a tile instead of multiplying every score tile.
++Dense and Sol-Attn both project, normalize, and rotate Q in independent head
++waves; NVFP4 uses two-head waves that match the 256-output projection tile.
+ 
+ ## 6. Phase-by-phase logic
+ 
+ ### Phase 1 — materialize normalized/rotated Q/K/V (whole token axis)
+ 
+-`token_count` is split into full input tiles plus a tail. Plain attention uses
+-`QUERY_TILE = 256`; the modulated DiT path uses `BLOCK_TILE = 128` so the
+-modulated activation and its AdaLN operands remain within OCM.
++`token_count` is split into full input tiles plus a tail. Both plain and modulated
++attention use 256-row projection tiles; the modulated destination is retired in
++512-channel blocks so the activation and its AdaLN operands remain within OCM.
+ 
+ - Runtime path (default): an `ax.dsl.range` iterates the full tiles; the body
+   gathers the token tile via `index_select`, applies `prepare_input_tile`
+   (identity, RMSNorm, or AdaLN modulation), projects and retires K/V through
+   `_project_and_store_kv_tile`, and optionally prepares Q through
+-  `_project_q_tile`. K and V are projected one local head at a time; each K head
+-  is RMSNormed and RoPE-rotated before its row-disjoint scatter, and each V head
+-  is scattered immediately after projection. This bounds a projection result to
+-  one `[tile, 128]` head instead of retaining a full `[tile, local_heads * 128]`
+-  K or V tensor across the other projection. RoPE cos/sin embeddings are
+-  gathered once per token tile and reused by every K head.
++  `_project_q_tile`. Dense BF16/FP8 project K and V one head at a time; dense NVFP4
++  pairs two heads to reach a 256-output wave. Each K head is RMSNormed and
++  RoPE-rotated before its row-disjoint scatter, and each V head is scattered
++  immediately after projection. This bounds a projection result to one
++  `[tile, 128]` head instead of retaining a full `[tile, local_heads * 128]` K or
++  V tensor across the other projection. RoPE cos/sin embeddings are gathered once
++  per token tile and reused by every K head.
+ - Static tail: projected and stored directly with static slices. Exact-tile
+   requests have no synthetic tail; their full tiles remain in the runtime Range.
+ 
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py
+index 40665801c9..5a1aaa4774 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py
+@@ -12,8 +12,13 @@ from axnn.opset import datatype
+ 
+ WEIGHT_OC_TILE = 128
+ WEIGHT_IC_LOAD_TILE = 256
++# NVFP4 projections need at least 256 channels on both IC and OC for efficient
++# execution. The generic IC load tile is already 256; only OC needs a separate
++# policy because BF16/FP8 retain their measured 128-output schedule.
++NVFP4_WEIGHT_OC_TILE = 256
+ MXFP8_BLOCK_SIZE = 32
+ FP8_BLOCK_SIZE = 128
++NVFP4_BLOCK_SIZE = 16
+ FP8_WEIGHT_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+ MXFP8_SCALE_DTYPE = torch.float8_e8m0fnu
+ FP8_SCALE_DTYPE = torch.bfloat16
+@@ -22,6 +27,7 @@ FP8_MIN_SCALE_GROUPS = 2
+ # lifetime (smaller = more overlap, more matmul issues) against OCM residency.
+ # 640 (a 128 multiple) is the measured CRUN optimum for the FP8 Sol-Attn flow.
+ MXFP8_PROJECTION_IC_TILE = int(os.environ.get("MINIMAX_H3_MXFP8_IC_TILE", 640))
++NVFP4_PROJECTION_IC_TILE = int(os.environ.get("MINIMAX_H3_NVFP4_IC_TILE", 512))
+ # A streaming IC wave lets the weight-tile load overlap the tensor-core matmul
+ # instead of issuing one flat weight load per OC tile. 768 is the measured CRUN
+ # optimum for the BF16 attention projections; the tile stays OCM-admitted and the
+@@ -37,12 +43,27 @@ BF16_PROJECTION_IC_TILE = int(
+ def is_nvfp4_weight(weight) -> bool:
+     """Return whether a DSL weight uses the packed NVFP4 representation."""
+     try:
+-        return datatype.DType(weight.dtype).typename == "NVFP4_X2"
++        return datatype.DType(weight.dtype).typename in ("NVFP4", "NVFP4_X2")
+     except (TypeError, AssertionError):
+         dtype_name = str(weight.dtype).lower()
+         return "nvfp4" in dtype_name or "float4_e2m1fn_x2" in dtype_name
+ 
+ 
++def nvfp4_storage_factor(weight) -> int:
++    """Return logical channels represented by each NVFP4 storage element."""
++    try:
++        typename = datatype.DType(weight.dtype).typename
++    except (TypeError, AssertionError):
++        typename = ""
++    # AXDSL Torch FP4 inputs become logical-shape NVFP4 tensors. The legacy
++    # byte-packed form keeps two logical channels in each NVFP4_X2 element.
++    if typename == "NVFP4":
++        return 1
++    if typename in ("NVFP4_X2", "MXFP4_X2"):
++        return 2
++    return 2
++
++
+ def _is_fp8_payload(weight) -> bool:
+     return getattr(weight.dtype, "typename", "") in ("FP8_E4M3", "FP8_E5M2")
+ 
+@@ -65,9 +86,11 @@ def is_fp8_projection_weight(weight, weight_scale) -> bool:
+         return False
+     if getattr(weight_scale.dtype, "typename", "") != "BF16":
+         return False
++    if len(weight_scale.shape) != 2:
++        return False
+     scale_rows = weight_scale.shape[0]
+     return (
+-        len(weight_scale.shape) == 2
++        scale_rows > 0
+         and weight.shape[0] % scale_rows == 0
+         and weight.shape[0] // scale_rows in (1, FP8_BLOCK_SIZE)
+         and weight_scale.shape[1] == weight.shape[1] // FP8_BLOCK_SIZE
+@@ -91,6 +114,38 @@ def _projection_scale_output_block_size(weight, weight_scale) -> int:
+     return output_block
+ 
+ 
++def projection_scale_rows(weight, scale, output_rows):
++    """Map weight output rows to a per-row or 128-row-compressed scale."""
++    if scale is None:
++        return None
++    scale_rows = scale.shape[0]
++    assert scale_rows > 0
++    output_block = weight.shape[0] // scale_rows
++    assert output_block * scale_rows == weight.shape[0]
++    assert output_block in (1, FP8_BLOCK_SIZE)
++    assert output_rows.start % output_block == 0
++    assert output_rows.stop % output_block == 0
++    if output_block == 1:
++        return scale[output_rows, :]
++    return scale[
++        output_rows.start // output_block : output_rows.stop // output_block,
++        :,
++    ]
++
++
++def fp8_output_shard(output_channels: int, core_id: int, core_num: int):
++    """Split FP8 output channels on 128-row scale-block boundaries."""
++    assert output_channels % FP8_BLOCK_SIZE == 0
++    block_count = output_channels // FP8_BLOCK_SIZE
++    assert block_count >= core_num
++    base_blocks, extra_blocks = divmod(block_count, core_num)
++    start_block = core_id * base_blocks + min(core_id, extra_blocks)
++    stop_block = start_block + base_blocks + (1 if core_id < extra_blocks else 0)
++    start = start_block * FP8_BLOCK_SIZE
++    stop = stop_block * FP8_BLOCK_SIZE
++    return slice(start, stop), stop - start
++
++
+ def project_runtime_weight(
+     x,
+     weight,
+@@ -112,33 +167,41 @@ def project_runtime_weight(
+         result = ax.dsl.create_tensor(output_shape, dtype=x.dtype)
+     output_channels, input_channels = weight.shape
+     packed_fp4 = is_nvfp4_weight(weight)
+-    logical_input_channels = input_channels * 2 if packed_fp4 else input_channels
++    storage_factor = nvfp4_storage_factor(weight) if packed_fp4 else 1
++    logical_input_channels = input_channels * storage_factor
++    weight_oc_tile = NVFP4_WEIGHT_OC_TILE if packed_fp4 else WEIGHT_OC_TILE
+     assert output_shape[-1] == output_channels
+     if weight_tile is not None:
+         assert (
+-            output_channels <= WEIGHT_OC_TILE
++            output_channels <= weight_oc_tile
+         ), "a caller-provided weight tile supports a single OC tile only"
+ 
+     scale_block_size = None
+     scale_output_block_size = 1
+-    if weight_scale is not None and _is_fp8_payload(weight):
+-        scale_block_size = _projection_scale_block_size(weight, weight_scale)
+-        scale_output_block_size = _projection_scale_output_block_size(
+-            weight, weight_scale
+-        )
++    if weight_scale is not None:
++        if packed_fp4:
++            assert weight_scale.shape[-1] == logical_input_channels // NVFP4_BLOCK_SIZE
++            scale_block_size = NVFP4_BLOCK_SIZE
++        elif _is_fp8_payload(weight):
++            scale_block_size = _projection_scale_block_size(weight, weight_scale)
++            scale_output_block_size = _projection_scale_output_block_size(
++                weight, weight_scale
++            )
+ 
+     selected_ic_tile = 0
+     if weight_tile is None:
+-        if scale_block_size is not None:
++        if packed_fp4:
++            selected_ic_tile = NVFP4_PROJECTION_IC_TILE
++        elif scale_block_size is not None:
+             selected_ic_tile = MXFP8_PROJECTION_IC_TILE
+         elif getattr(weight.dtype, "typename", "") == "BF16":
+             selected_ic_tile = BF16_PROJECTION_IC_TILE
+ 
+-    if weight_scale2 is not None:
++    if weight_scale2 is not None and weight_scale2.memory_type == ax.MemoryType.DDR:
+         weight_scale2 = ax.dsl.load(weight_scale2)
+ 
+-    for output_start in range(0, output_channels, WEIGHT_OC_TILE):
+-        output_end = min(output_start + WEIGHT_OC_TILE, output_channels)
++    for output_start in range(0, output_channels, weight_oc_tile):
++        output_end = min(output_start + weight_oc_tile, output_channels)
+         use_ic_wave = selected_ic_tile > 0
+ 
+         if use_ic_wave:
+@@ -153,13 +216,15 @@ def project_runtime_weight(
+             # waves bounds its lifetime and prevents critical-path address reuse.
+             for input_start in range(0, logical_input_channels, selected_ic_tile):
+                 input_end = min(input_start + selected_ic_tile, logical_input_channels)
++                packed_start = input_start // storage_factor
++                packed_end = (input_end + storage_factor - 1) // storage_factor
+                 tile = ax.dsl.create_tensor(
+-                    (output_end - output_start, input_end - input_start),
++                    (output_end - output_start, packed_end - packed_start),
+                     dtype=weight.dtype,
+                     name=f"projection_weight_oc{output_start}_ic{input_start}",
+                 )
+                 ax.dsl.load(
+-                    weight[output_start:output_end, input_start:input_end],
++                    weight[output_start:output_end, packed_start:packed_end],
+                     r=tile,
+                 )
+                 scale_tile = (
+@@ -202,8 +267,8 @@ def project_runtime_weight(
+             )
+         for input_start in range(0, logical_input_channels, WEIGHT_IC_LOAD_TILE):
+             input_end = min(input_start + WEIGHT_IC_LOAD_TILE, logical_input_channels)
+-            packed_start = input_start // 2 if packed_fp4 else input_start
+-            packed_end = (input_end + 1) // 2 if packed_fp4 else input_end
++            packed_start = input_start // storage_factor
++            packed_end = (input_end + storage_factor - 1) // storage_factor
+             ax.dsl.load(
+                 weight[output_start:output_end, packed_start:packed_end],
+                 r=tile[:, packed_start:packed_end],
+@@ -239,7 +304,7 @@ def validate_runtime_projection_weight(
+     scale: torch.Tensor | None,
+     expected_shape: tuple[int, int],
+ ):
+-    """Validate BF16, MXFP8, or FP8-with-BF16-block-scale weights."""
++    """Validate BF16, MXFP8, or FP8 with per-row/compressed BF16 block scales."""
+     if scale is None:
+         if (
+             weight.shape != expected_shape
+@@ -261,6 +326,11 @@ def validate_runtime_projection_weight(
+         expected_shape[0],
+         input_channels // FP8_BLOCK_SIZE,
+     )
++    valid_fp8_scale_shapes = {expected_fp8_scale_shape}
++    if expected_shape[0] % FP8_BLOCK_SIZE == 0:
++        valid_fp8_scale_shapes.add(
++            (expected_shape[0] // FP8_BLOCK_SIZE, input_channels // FP8_BLOCK_SIZE)
++        )
+     valid_mxfp8 = (
+         input_channels % MXFP8_BLOCK_SIZE == 0
+         and weight.dtype in FP8_WEIGHT_DTYPES
+@@ -273,7 +343,7 @@ def validate_runtime_projection_weight(
+         and input_channels // FP8_BLOCK_SIZE >= FP8_MIN_SCALE_GROUPS
+         and weight.dtype in FP8_WEIGHT_DTYPES
+         and scale.dtype == FP8_SCALE_DTYPE
+-        and scale.shape == expected_fp8_scale_shape
++        and scale.shape in valid_fp8_scale_shapes
+     )
+     if (
+         weight.shape != expected_shape
+@@ -284,7 +354,7 @@ def validate_runtime_projection_weight(
+         raise ValueError(
+             f"{name} must be contiguous FP8 payload {expected_shape} with "
+             f"contiguous E8M0 MX scales {expected_mxfp8_scale_shape} or BF16 "
+-            f"scales {expected_fp8_scale_shape}, got weight shape="
++            f"scales {sorted(valid_fp8_scale_shapes)}, got weight shape="
+             f"{tuple(weight.shape)}, weight dtype={weight.dtype}, "
+             f"scale shape={tuple(scale.shape)}, "
+             f"scale dtype={scale.dtype}"
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/sol_attn_kernel.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/sol_attn_kernel.py
+index 89577b633b..6deefe99da 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/sol_attn_kernel.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/sol_attn_kernel.py
+@@ -20,7 +20,13 @@ from axnn.dsl.kernels.utils.rmsnorm import rmsnorm
+ from axnn.dsl.kernels.utils.rmsnorm import rmsnorm_sqrt
+ 
+ from sgl_kernel_axera.runtime import ensure_brun_session
++from .projection import FP8_BLOCK_SIZE
++from .projection import NVFP4_WEIGHT_OC_TILE
++from .projection import fp8_output_shard as _fp8_output_shard
++from .projection import is_nvfp4_weight as _is_nvfp4_weight
++from .projection import nvfp4_storage_factor as _nvfp4_storage_factor
+ from .projection import project_runtime_weight as _project
++from .projection import projection_scale_rows as _projection_scale_rows
+ from .projection import (
+     validate_runtime_projection_weight as _validate_runtime_projection_weight,
+ )
+@@ -318,6 +324,7 @@ def _project_and_store_kv_tile(
+     tile_start,
+     rotate_k_weight_tiles: bool = False,
+     qkv_scale=None,
++    qkv_scale2=None,
+ ):
+     """Project, normalize, rotate, and retire K/V one head at a time."""
+     token_count = x_tile.shape[0]
+@@ -355,7 +362,8 @@ def _project_and_store_kv_tile(
+             weight_tile=(
+                 k_weight_tiles[head % 2] if k_weight_tiles is not None else None
+             ),
+-            weight_scale=None if qkv_scale is None else qkv_scale[head_rows, :],
++            weight_scale=_projection_scale_rows(qkv_weight, qkv_scale, head_rows),
++            weight_scale2=qkv_scale2,
+         )
+         k_head = rmsnorm(k_head.reshape(token_count, 1, head_dim), k_norm, eps=RMS_EPS)
+         if rope_cache_embeddings is not None:
+@@ -385,7 +393,8 @@ def _project_and_store_kv_tile(
+             x_tile,
+             qkv_weight[head_rows, :],
+             (token_count, head_dim),
+-            weight_scale=None if qkv_scale is None else qkv_scale[head_rows, :],
++            weight_scale=_projection_scale_rows(qkv_weight, qkv_scale, head_rows),
++            weight_scale2=qkv_scale2,
+         ).reshape(token_count, head_dim)
+         if indices is not None:
+             _scatter_rows(
+@@ -415,22 +424,42 @@ def _project_query_tile(
+     local_heads,
+     head_dim,
+     qkv_scale=None,
++    qkv_scale2=None,
+ ):
+-    """Project, normalize, and rotate one query tile for Sol-Attn routing."""
++    """Project, normalize, and rotate one query tile in head waves."""
+     query_length = x_tile.shape[0]
+-    q_fc = _project(
+-        x_tile,
+-        qkv_weight[q_rows, :],
+-        (query_length, local_heads * head_dim),
+-        weight_scale=None if qkv_scale is None else qkv_scale[q_rows, :],
+-    )
+-    q_heads = rmsnorm(
+-        q_fc.reshape(query_length, local_heads, head_dim), q_norm, eps=RMS_EPS
+-    )
++    rope_cache_embeddings = None
+     if use_rope:
+-        q_heads = _apply_rope_embeddings(
+-            q_heads, *_rope_embeddings(rope_cache, positions)
++        rope_cache_embeddings = _rope_embeddings(rope_cache, positions)
++    heads_per_wave = (
++        NVFP4_WEIGHT_OC_TILE // head_dim if _is_nvfp4_weight(qkv_weight) else 1
++    )
++    q_heads = ax.dsl.create_tensor(
++        (query_length, local_heads, head_dim), dtype=x_tile.dtype
++    )
++    # RMSNorm and RoPE are independent per head. Expose each wave as its own
++    # projection result so the next wave's MatMul can overlap them.
++    for head_start in range(0, local_heads, heads_per_wave):
++        head_end = min(head_start + heads_per_wave, local_heads)
++        wave_heads = head_end - head_start
++        channel_start = head_start * head_dim
++        channel_end = head_end * head_dim
++        wave_q_rows = slice(q_rows.start + channel_start, q_rows.start + channel_end)
++        q_fc = _project(
++            x_tile,
++            qkv_weight[wave_q_rows, :],
++            (query_length, wave_heads * head_dim),
++            weight_scale=_projection_scale_rows(qkv_weight, qkv_scale, wave_q_rows),
++            weight_scale2=qkv_scale2,
+         )
++        q_wave = rmsnorm(
++            q_fc.reshape(query_length, wave_heads, head_dim),
++            q_norm,
++            eps=RMS_EPS,
++        )
++        if rope_cache_embeddings is not None:
++            q_wave = _apply_rope_embeddings(q_wave, *rope_cache_embeddings)
++        ax.dsl.move(r=q_heads[:, head_start:head_end, :], x=q_wave)
+     # Sol-Attn's routing and exact-score helpers apply head_dim**-0.5 themselves.
+     return q_heads
+ 
+@@ -2371,6 +2400,7 @@ def _sol_attn_project_qkv(
+     x,
+     qkv_weight,
+     qkv_scale,
++    qkv_scale2,
+     q_norm,
+     k_norm,
+     rope_cache,
+@@ -2452,6 +2482,7 @@ def _sol_attn_project_qkv(
+                 0,
+                 rotate_k_weight_tiles,
+                 qkv_scale=qkv_scale,
++                qkv_scale2=qkv_scale2,
+             )
+             q_heads = _project_query_tile(
+                 x_tile,
+@@ -2464,6 +2495,7 @@ def _sol_attn_project_qkv(
+                 local_heads,
+                 HEAD_DIM,
+                 qkv_scale=qkv_scale,
++                qkv_scale2=qkv_scale2,
+             )
+             _scatter_rows(core_q, token_indices, q_heads)
+             return x, position_ids, core_k, core_v
+@@ -2516,6 +2548,7 @@ def _sol_attn_project_qkv(
+             tile_start,
+             rotate_k_weight_tiles,
+             qkv_scale=qkv_scale,
++            qkv_scale2=qkv_scale2,
+         )
+         q_heads = _project_query_tile(
+             x_tile,
+@@ -2528,6 +2561,7 @@ def _sol_attn_project_qkv(
+             local_heads,
+             HEAD_DIM,
+             qkv_scale=qkv_scale,
++            qkv_scale2=qkv_scale2,
+         )
+         ax.dsl.store(r=core_q[tile_start:], x=q_heads)
+ 
+@@ -2538,6 +2572,7 @@ def _sol_attn_project_output(
+     attention_workspace,
+     out_weight,
+     out_scale,
++    out_scale2,
+     core_id,
+     core_num,
+     head_count,
+@@ -2555,12 +2590,20 @@ def _sol_attn_project_output(
+         axd.sub(attention_workspace)
+ 
+     token_count, hidden_size = output.shape
+-    output_channels_per_core = hidden_size // core_num
+-    assert output_channels_per_core * core_num == hidden_size
+-    output_rows = slice(
+-        core_id * output_channels_per_core,
+-        (core_id + 1) * output_channels_per_core,
++    out_storage_factor = (
++        _nvfp4_storage_factor(out_weight) if _is_nvfp4_weight(out_weight) else 1
+     )
++    if out_scale is not None and out_scale.shape[0] * FP8_BLOCK_SIZE == hidden_size:
++        output_rows, output_channels_per_core = _fp8_output_shard(
++            hidden_size, core_id, core_num
++        )
++    else:
++        output_channels_per_core = hidden_size // core_num
++        assert output_channels_per_core * core_num == hidden_size
++        output_rows = slice(
++            core_id * output_channels_per_core,
++            (core_id + 1) * output_channels_per_core,
++        )
+     full_output_tiles, output_tail = divmod(token_count, SOL_ATTN_PROJECTION_TILE)
+     use_fused_residual = residual_source is not None
+ 
+@@ -2619,17 +2662,25 @@ def _sol_attn_project_output(
+                 source_head_start * HEAD_DIM,
+                 source_head_end * HEAD_DIM,
+             )
++            source_weight_columns = slice(
++                source_columns.start // out_storage_factor,
++                source_columns.stop // out_storage_factor,
++            )
+             # The output projection splits the inner axis by source core. Scale
+-            # groups cover 32 channels for MXFP8 and 128 channels for FP8/BF16.
++            # groups cover 16 logical channels for NVFP4, 32 for MXFP8, and 128
++            # for FP8/BF16.
+             if out_scale is None:
+                 source_scale = None
+             else:
+-                scale_group_size = out_weight.shape[-1] // out_scale.shape[-1]
++                logical_out_channels = out_weight.shape[-1] * out_storage_factor
++                scale_group_size = logical_out_channels // out_scale.shape[-1]
+                 source_scale_columns = slice(
+                     source_columns.start // scale_group_size,
+                     source_columns.stop // scale_group_size,
+                 )
+-                source_scale = out_scale[output_rows, source_scale_columns]
++                source_scale = _projection_scale_rows(
++                    out_weight, out_scale, output_rows
++                )[:, source_scale_columns]
+             if dynamic:
+                 source_tensor = attention_workspace[
+                     source_core : source_core + 1, :, :source_heads
+@@ -2645,13 +2696,14 @@ def _sol_attn_project_output(
+                         :source_heads,
+                     ]
+                 ).reshape(token_length, source_inner_dim)
+-            source_weight = out_weight[output_rows, source_columns]
++            source_weight = out_weight[output_rows, source_weight_columns]
+             if projected is None:
+                 projected = _project(
+                     source_attention,
+                     source_weight,
+                     (token_length, output_channels_per_core),
+                     weight_scale=source_scale,
++                    weight_scale2=out_scale2,
+                 )
+             else:
+                 _project(
+@@ -2661,6 +2713,7 @@ def _sol_attn_project_output(
+                     result=projected,
+                     output_add_assign=True,
+                     weight_scale=source_scale,
++                    weight_scale2=out_scale2,
+                 )
+         return projected
+ 
+@@ -2735,6 +2788,8 @@ def _sol_attn_full(
+     residual_gate=None,
+     residual_output=None,
+     rotate_k_weight_tiles: bool = False,
++    qkv_scale2=None,
++    out_scale2=None,
+ ):
+     """Record the complete MiniMax-H3 attention flow with Sol-Attn routing."""
+     core_id = ax.program_id(0)
+@@ -2800,6 +2855,8 @@ def _sol_attn_full(
+     )
+     q_norm = ax.dsl.load(q_norm_weight)
+     k_norm = ax.dsl.load(k_norm_weight)
++    staged_qkv_scale2 = None if qkv_scale2 is None else ax.dsl.load(qkv_scale2)
++    staged_out_scale2 = None if out_scale2 is None else ax.dsl.load(out_scale2)
+     if use_rope:
+         assert rope_cache is not None and position_ids is not None
+         assert rope_cache.shape[-1] % 2 == 0
+@@ -2810,6 +2867,7 @@ def _sol_attn_full(
+         x=x,
+         qkv_weight=qkv_weight,
+         qkv_scale=qkv_scale,
++        qkv_scale2=staged_qkv_scale2,
+         q_norm=q_norm,
+         k_norm=k_norm,
+         rope_cache=rope_cache,
+@@ -3041,6 +3099,7 @@ def _sol_attn_full(
+         attention_workspace=attention_workspace,
+         out_weight=out_weight,
+         out_scale=out_scale,
++        out_scale2=staged_out_scale2,
+         core_id=core_id,
+         core_num=core_num,
+         head_count=head_count,
+@@ -3089,6 +3148,8 @@ def sol_attn_kernel(
+     precision: str = "bf16",
+     qkv_scale=None,
+     out_scale=None,
++    qkv_scale2=None,
++    out_scale2=None,
+ ):
+     """Run the complete MiniMax-H3 attention flow with Sol-Attn routing."""
+     route_tile = _validate_sol_attn_route_tile(route_tile)
+@@ -3127,6 +3188,8 @@ def sol_attn_kernel(
+         sink_start,
+         exact_threshold,
+         triton_numerics,
++        qkv_scale2=qkv_scale2,
++        out_scale2=out_scale2,
+     )
+     return (
+         output,
+@@ -3354,6 +3417,15 @@ def run_sol_attn(
+             f"core_num must be between 1 and {HEAD_CNT} and divide hidden size "
+             f"{hidden_size}, got {core_num}"
+         )
++    if (
++        out_scale is not None
++        and out_scale.shape[0] * FP8_BLOCK_SIZE == hidden_size
++        and hidden_size // FP8_BLOCK_SIZE < core_num
++    ):
++        raise ValueError(
++            f"out_weight must provide at least one 128-channel FP8 scale "
++            f"block per {core_num} cores"
++        )
+     if not np.isfinite(tau):
+         raise ValueError(f"tau must be finite, got {tau}")
+     route_tile = _validate_sol_attn_route_tile(route_tile)
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py
+index 36ed6157bc..8f3a24c7d5 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py
+@@ -704,6 +704,37 @@ def _quantize_fp8_block_projection(weight, row_tile_size=2048):
+     return axdsl_util.np2torch(payload_u8.view(datatype.fp8_e4m3)), scale, reference
+ 
+ 
++def _quantize_nvfp4_projection(weight, row_tile_size=2048):
++    """Quantize to packed E2M1 payload with NVFP4 two-level scales."""
++    assert weight.ndim == 2 and weight.shape[-1] % 16 == 0
++    output_rows, input_channels = weight.shape
++    global_amax = 0.0
++    for row_start in range(0, output_rows, row_tile_size):
++        row_end = min(row_start + row_tile_size, output_rows)
++        global_amax = max(
++            global_amax,
++            float(weight[row_start:row_end].float().abs().max().item()),
++        )
++    global_scale = max(global_amax / 5.0, 1e-6)
++
++    payload = np.empty((output_rows, input_channels), dtype=datatype.mxfp4)
++    reference = torch.empty_like(weight)
++    for row_start in range(0, output_rows, row_tile_size):
++        row_end = min(row_start + row_tile_size, output_rows)
++        block = weight[row_start:row_end].float().numpy() / global_scale
++        fp4 = datatype.fp32_to_mxfp4(block, datatype.nvfp4)
++        dequant = datatype.mxfp4_to_fp32(fp4) * global_scale
++        payload[row_start:row_end] = fp4
++        reference[row_start:row_end] = torch.from_numpy(dequant).to(torch.bfloat16)
++
++    scale = datatype.fp32_to_fp8(
++        np.ones((output_rows, input_channels // 16), dtype=np.float32),
++        datatype.DType("FP8_E4M3"),
++    )
++    scale2 = torch.tensor([global_scale], dtype=torch.float32)
++    return axdsl_util.np2torch(payload), axdsl_util.np2torch(scale), scale2, reference
++
++
+ def _dit_block_mxfp8_validation_arguments(core_num=4, ffn_hidden=128):
+     """Build inexpensive valid-shape arguments up to the MLP ABI validation."""
+     hidden = 128
+@@ -953,7 +984,7 @@ def _block_case(
+     elif mxfp8_mlp or nvfp4_projections:
+         hidden, ffn_hidden, time_dim = 128, 128, 32
+     elif fp8_projections:
+-        hidden, ffn_hidden, time_dim = 256, 128, 32
++        hidden, ffn_hidden, time_dim = 512, 128, 32
+     else:
+         hidden, ffn_hidden, time_dim = 32, 48, 12
+     timestep_count = 2
+@@ -976,23 +1007,9 @@ def _block_case(
+     quant_scales = {}
+ 
+     def quantize_projection(name, weight):
+-        weight_np = weight.float().numpy()
+-        global_scale = max(float(abs(weight_np).max()) / 5.0, 1e-6)
+-        fp4 = datatype.fp32_to_mxfp4(weight_np / global_scale, datatype.nvfp4)
+-        dequant = torch.from_numpy(datatype.mxfp4_to_fp32(fp4) * global_scale).to(
+-            torch.bfloat16
+-        )
+-        scale_np = datatype.fp32_to_fp8(
+-            torch.ones(
+-                (weight.shape[0], weight.shape[1] // 16), dtype=torch.float32
+-            ).numpy(),
+-            datatype.DType("FP8_E4M3"),
+-        )
+-        quant_scales[name] = (
+-            axdsl_util.np2torch(scale_np),
+-            torch.tensor([global_scale], dtype=torch.float32),
+-        )
+-        return axdsl_util.np2torch(fp4), dequant
++        packed, scale, scale2, reference = _quantize_nvfp4_projection(weight)
++        quant_scales[name] = (scale, scale2)
++        return packed, reference
+ 
+     def quantize_mxfp8_projection(name, weight):
+         weight, scale, reference = _quantize_mxfp8_projection(weight)
+@@ -1025,8 +1042,8 @@ def _block_case(
+         fc1_ref, fc2_ref = fc1_weight, fc2_weight
+         adaln_ref = None
+     elif fp8_projections:
+-        qkv_weight, qkv_scale, qkv_ref = _fp8_projection_fixture(qkv_weight)
+-        out_weight, out_scale, out_ref = _fp8_projection_fixture(out_weight)
++        qkv_weight, qkv_scale, qkv_ref = _quantize_fp8_block_projection(qkv_weight)
++        out_weight, out_scale, out_ref = _quantize_fp8_block_projection(out_weight)
+         quant_scales["qkv"] = (qkv_scale, None)
+         quant_scales["out"] = (out_scale, None)
+         fc1_ref, fc2_ref = fc1_weight, fc2_weight
+@@ -1431,6 +1448,45 @@ def test_dense_and_sol_attention_share_runtime_projector():
+     assert SOL_MODULE._project is PROJECTION.project_runtime_weight
+ 
+ 
++def test_nvfp4_weight_detection_accepts_dsl_packed_dtype():
++    class LogicalWeight:
++        dtype = datatype.nvfp4
++
++    class BytePackedWeight:
++        dtype = datatype.nvfp4_x2
++
++    assert PROJECTION.is_nvfp4_weight(LogicalWeight())
++    assert PROJECTION.nvfp4_storage_factor(LogicalWeight()) == 1
++    assert PROJECTION.nvfp4_storage_factor(BytePackedWeight()) == 2
++
++
++def test_fp8_projection_scale_row_mapping_and_output_shard():
++    class Weight:
++        shape = (512, 256)
++
++    per_row_scale = torch.arange(512 * 32, dtype=torch.float32).reshape(512, 32)
++    compressed_scale = torch.arange(4 * 32, dtype=torch.float32).reshape(4, 32)
++
++    per_row_result = PROJECTION.projection_scale_rows(
++        Weight(), per_row_scale, slice(128, 384)
++    )
++    compressed_result = PROJECTION.projection_scale_rows(
++        Weight(), compressed_scale, slice(128, 384)
++    )
++    assert per_row_result.shape == (256, 32)
++    assert compressed_result.shape == (2, 32)
++    assert torch.equal(per_row_result, per_row_scale[128:384])
++    assert torch.equal(compressed_result, compressed_scale[1:3])
++    assert PROJECTION.fp8_output_shard(512, 0, 4) == (slice(0, 128), 128)
++    assert PROJECTION.fp8_output_shard(512, 3, 4) == (slice(384, 512), 128)
++    assert [PROJECTION.fp8_output_shard(5376, core, 4) for core in range(4)] == [
++        (slice(0, 1408), 1408),
++        (slice(1408, 2816), 1408),
++        (slice(2816, 4096), 1280),
++        (slice(4096, 5376), 1280),
++    ]
++
++
+ def test_sol_attn_rejects_malformed_fp8_projection_inputs():
+     """Reject malformed FP8 payload and BF16 block-scale contracts."""
+     _seed_all()
+@@ -1464,6 +1520,37 @@ def test_sol_attn_rejects_malformed_fp8_projection_inputs():
+             )
+ 
+ 
++def test_sol_attn_rejects_compressed_fp8_output_shard_without_block_per_core():
++    hidden = 256
++    x = torch.zeros((1, hidden), dtype=torch.bfloat16)
++    qkv_weight = torch.zeros((3 * head_cnt * head_dim, hidden), dtype=torch.bfloat16)
++    q_norm = torch.ones(head_dim, dtype=torch.bfloat16)
++    k_norm = torch.ones(head_dim, dtype=torch.bfloat16)
++    out_weight = torch.zeros((hidden, head_cnt * head_dim), dtype=torch.float8_e4m3fn)
++    out_scale = torch.ones(
++        (
++            hidden // PROJECTION.FP8_BLOCK_SIZE,
++            (head_cnt * head_dim) // PROJECTION.FP8_BLOCK_SIZE,
++        ),
++        dtype=torch.bfloat16,
++    )
++
++    with pytest.raises(
++        ValueError,
++        match="at least one 128-channel FP8 scale block per 4 cores",
++    ):
++        SOL_MODULE.run_sol_attn(
++            x,
++            qkv_weight,
++            q_norm,
++            k_norm,
++            out_weight,
++            out_scale=out_scale,
++            cu_seqlens=(0, 1),
++            core_num=4,
++        )
++
++
+ def _sol_case(
+     core_num,
+     use_rope,
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py
+index 82c63ee2f1..de2e73073e 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py
+@@ -12,9 +12,9 @@ from axnn.dsl.ctx import ctx as _dsl_ctx
+ from sgl_kernel_axera.minimax_h3.test_minimax_h3_attention import (
+     MINIMAX_H3_TEST_SEED,
+     _block_reference,
+-    _fp8_projection_fixture,
+     _quantize_fp8_block_projection,
+     _quantize_mxfp8_projection,
++    _quantize_nvfp4_projection,
+     _seed_all,
+ )
+ 
+@@ -49,9 +49,11 @@ REDUCED_RUNTIME_VALID_TOKENS_512 = 313
+ REDUCED_RUNTIME_VALID_TOKENS_1024 = 1000
+ DIT_BLOCK_CASES = (
+     pytest.param("dense", "bf16", id="dense"),
++    pytest.param("dense", "nvfp4", id="dense-nvfp4"),
+     pytest.param("dense", "mxfp8", id="dense-mxfp8"),
+     pytest.param("dense", "fp8", id="dense-fp8"),
+     pytest.param("sol_attn", "bf16", id="sol_attn"),
++    pytest.param("sol_attn", "nvfp4", id="sol_attn-nvfp4"),
+     pytest.param("sol_attn", "mxfp8", id="sol_attn-mxfp8"),
+     pytest.param("sol_attn", "fp8", id="sol_attn-fp8"),
+ )
+@@ -332,6 +334,7 @@ def _count_nonzero(tensor):
+         torch.float8_e4m3fn,
+         torch.float8_e5m2,
+         torch.float8_e8m0fnu,
++        torch.float4_e2m1fn_x2,
+     ):
+         tensor = tensor.view(torch.uint8)
+     return torch.count_nonzero(tensor).item()
+@@ -341,6 +344,19 @@ def _assert_weights_nonzero(weights):
+     assert all(_count_nonzero(weight) > 0 for weight in weights)
+ 
+ 
++def _quantize_dit_projection(weight_format, weight):
++    """Return payload, scales, scale2, and the dequantized CPU reference."""
++    if weight_format == "nvfp4":
++        return _quantize_nvfp4_projection(weight)
++    if weight_format == "mxfp8":
++        payload, scale, reference = _quantize_mxfp8_projection(weight)
++        return payload, scale, None, reference
++    if weight_format == "fp8":
++        payload, scale, reference = _quantize_fp8_block_projection(weight)
++        return payload, scale, None, reference
++    raise ValueError(f"unsupported DiT block weight format: {weight_format}")
++
++
+ def _format_first_values(tensor, count=8):
+     values = tensor.flatten()[:count]
+     return "[" + ", ".join(f"{value.item():.8f}" for value in values) + "]"
+@@ -676,7 +692,7 @@ def test_real_shape_time_projection_crun():
+ def _run_real_shape_dit_block_brun(
+     attention_impl, weight_format="bf16", runtime_cu_seqlens=False
+ ):
+-    assert weight_format in {"bf16", "mxfp8", "fp8"}
++    assert weight_format in {"bf16", "nvfp4", "mxfp8", "fp8"}
+     if runtime_cu_seqlens:
+         assert attention_impl == "dense"
+     _skip_unless_real_shape_run_mode(ax.RunMode.BRUN)
+@@ -698,34 +714,34 @@ def _run_real_shape_dit_block_brun(
+     k_norm_weight = _random_bf16(HEAD_DIM, scale=0.2)
+     out_weight = _random_bf16(HIDDEN, ATTENTION_WIDTH)
+     qkv_scale = None
++    qkv_scale2 = None
+     out_scale = None
+-    if weight_format != "bf16":
+-        fixture = (
+-            _quantize_mxfp8_projection
+-            if weight_format == "mxfp8"
+-            else _fp8_projection_fixture
+-        )
+-        qkv_weight, qkv_scale, qkv_reference = fixture(qkv_weight)
+-        out_weight, out_scale, out_reference = fixture(out_weight)
+-    else:
++    out_scale2 = None
++    if weight_format == "bf16":
+         qkv_reference = qkv_weight
+         out_reference = out_weight
++    else:
++        qkv_weight, qkv_scale, qkv_scale2, qkv_reference = _quantize_dit_projection(
++            weight_format, qkv_weight
++        )
++        out_weight, out_scale, out_scale2, out_reference = _quantize_dit_projection(
++            weight_format, out_weight
++        )
+     fc1_weight = _random_bf16(2 * FFN_WIDTH, HIDDEN)
+     fc2_weight = _random_bf16(HIDDEN, FFN_WIDTH)
+     fc1_scale = None
++    fc1_scale2 = None
+     fc2_scale = None
++    fc2_scale2 = None
+     fc1_reference = fc1_weight
+     fc2_reference = fc2_weight
+-    if weight_format == "mxfp8":
+-        fc1_weight, fc1_scale, fc1_ref = _quantize_mxfp8_projection(fc1_weight)
+-        fc2_weight, fc2_scale, fc2_ref = _quantize_mxfp8_projection(fc2_weight)
+-        fc1_reference = fc1_ref
+-        fc2_reference = fc2_ref
+-    elif weight_format == "fp8":
+-        fc1_weight, fc1_scale, fc1_ref = _quantize_fp8_block_projection(fc1_weight)
+-        fc2_weight, fc2_scale, fc2_ref = _quantize_fp8_block_projection(fc2_weight)
+-        fc1_reference = fc1_ref
+-        fc2_reference = fc2_ref
++    if weight_format != "bf16":
++        fc1_weight, fc1_scale, fc1_scale2, fc1_reference = _quantize_dit_projection(
++            weight_format, fc1_weight
++        )
++        fc2_weight, fc2_scale, fc2_scale2, fc2_reference = _quantize_dit_projection(
++            weight_format, fc2_weight
++        )
+     adaln_params = tuple(
+         _random_bf16(BLOCK_PLAN_ROWS, HIDDEN)
+         for _ in range(MODULE.ADALN_PARAMETER_COUNT)
+@@ -743,7 +759,7 @@ def _run_real_shape_dit_block_brun(
+             *adaln_params,
+         )
+     )
+-    if weight_format in {"mxfp8", "fp8"}:
++    if weight_format != "bf16":
+         _assert_weights_nonzero((qkv_scale, out_scale, fc1_scale, fc2_scale))
+     rope_cache = _real_rope_cache(token_count)
+     case_name = (
+@@ -782,9 +798,13 @@ def _run_real_shape_dit_block_brun(
+         fc1_weight,
+         fc2_weight,
+         qkv_scale=qkv_scale,
++        qkv_scale2=qkv_scale2,
+         out_scale=out_scale,
++        out_scale2=out_scale2,
+         fc1_scale=fc1_scale,
++        fc1_scale2=fc1_scale2,
+         fc2_scale=fc2_scale,
++        fc2_scale2=fc2_scale2,
+         cu_seqlens=launch_cu_seqlens,
+         rope_cache=rope_cache,
+         adaln_params=adaln_params,
+@@ -822,8 +842,6 @@ def _run_real_shape_dit_block_brun(
+             ),
+         )
+     del fc1_reference, fc2_reference
+-    if weight_format == "mxfp8":
+-        del fc1_ref, fc2_ref
+     if not perf_no_ref:
+         # Runtime padding rows are deliberately undefined: the contract is that
+         # consumers slice the valid prefix. Compare only that prefix.
+@@ -864,7 +882,7 @@ def _run_reduced1024_dit_block(
+     attention_impl, run_mode, weight_format="bf16", runtime_cu_seqlens=False
+ ):
+     assert attention_impl in {"dense", "sol_attn"}
+-    assert weight_format in {"bf16", "mxfp8", "fp8"}
++    assert weight_format in {"bf16", "nvfp4", "mxfp8", "fp8"}
+     if runtime_cu_seqlens:
+         assert attention_impl == "dense"
+     _skip_unless_real_shape_run_mode(run_mode)
+@@ -886,34 +904,34 @@ def _run_reduced1024_dit_block(
+     k_norm_weight = _random_bf16(HEAD_DIM, scale=0.2)
+     out_weight = _random_bf16(HIDDEN, ATTENTION_WIDTH)
+     qkv_scale = None
++    qkv_scale2 = None
+     out_scale = None
+-    if weight_format != "bf16":
+-        fixture = (
+-            _quantize_mxfp8_projection
+-            if weight_format == "mxfp8"
+-            else _fp8_projection_fixture
+-        )
+-        qkv_weight, qkv_scale, qkv_reference = fixture(qkv_weight)
+-        out_weight, out_scale, out_reference = fixture(out_weight)
+-    else:
++    out_scale2 = None
++    if weight_format == "bf16":
+         qkv_reference = qkv_weight
+         out_reference = out_weight
++    else:
++        qkv_weight, qkv_scale, qkv_scale2, qkv_reference = _quantize_dit_projection(
++            weight_format, qkv_weight
++        )
++        out_weight, out_scale, out_scale2, out_reference = _quantize_dit_projection(
++            weight_format, out_weight
++        )
+     fc1_weight = _random_bf16(2 * FFN_WIDTH, HIDDEN)
+     fc2_weight = _random_bf16(HIDDEN, FFN_WIDTH)
+     fc1_scale = None
++    fc1_scale2 = None
+     fc2_scale = None
++    fc2_scale2 = None
+     fc1_reference = fc1_weight
+     fc2_reference = fc2_weight
+-    if weight_format == "mxfp8":
+-        fc1_weight, fc1_scale, fc1_ref = _quantize_mxfp8_projection(fc1_weight)
+-        fc2_weight, fc2_scale, fc2_ref = _quantize_mxfp8_projection(fc2_weight)
+-        fc1_reference = fc1_ref
+-        fc2_reference = fc2_ref
+-    elif weight_format == "fp8":
+-        fc1_weight, fc1_scale, fc1_ref = _quantize_fp8_block_projection(fc1_weight)
+-        fc2_weight, fc2_scale, fc2_ref = _quantize_fp8_block_projection(fc2_weight)
+-        fc1_reference = fc1_ref
+-        fc2_reference = fc2_ref
++    if weight_format != "bf16":
++        fc1_weight, fc1_scale, fc1_scale2, fc1_reference = _quantize_dit_projection(
++            weight_format, fc1_weight
++        )
++        fc2_weight, fc2_scale, fc2_scale2, fc2_reference = _quantize_dit_projection(
++            weight_format, fc2_weight
++        )
+     adaln_params = tuple(
+         _random_bf16(BLOCK_PLAN_ROWS, HIDDEN)
+         for _ in range(MODULE.ADALN_PARAMETER_COUNT)
+@@ -931,7 +949,7 @@ def _run_reduced1024_dit_block(
+             *adaln_params,
+         )
+     )
+-    if weight_format in {"mxfp8", "fp8"}:
++    if weight_format != "bf16":
+         _assert_weights_nonzero((qkv_scale, out_scale, fc1_scale, fc2_scale))
+     rope_cache = _real_rope_cache(token_count)
+     case_name = (
+@@ -982,8 +1000,6 @@ def _run_reduced1024_dit_block(
+         )
+     del build_reference
+     del fc1_reference, fc2_reference
+-    if weight_format in {"mxfp8", "fp8"}:
+-        del fc1_ref, fc2_ref
+ 
+     ax.init(chip_num=1, core_num=4)
+     builder = MODULE.minimax_h3_dit_block_kernel
+@@ -1010,9 +1026,13 @@ def _run_reduced1024_dit_block(
+         fc1_weight,
+         fc2_weight,
+         qkv_scale=qkv_scale,
++        qkv_scale2=qkv_scale2,
+         out_scale=out_scale,
++        out_scale2=out_scale2,
+         fc1_scale=fc1_scale,
++        fc1_scale2=fc1_scale2,
+         fc2_scale=fc2_scale,
++        fc2_scale2=fc2_scale2,
+         cu_seqlens=bounds,
+         rope_cache=rope_cache,
+         adaln_params=adaln_params,
+@@ -1134,7 +1154,7 @@ def _run_reduced512_dit_block(
+     attention_impl, run_mode, weight_format="bf16", runtime_cu_seqlens=False
+ ):
+     assert attention_impl in {"dense", "sol_attn"}
+-    assert weight_format in {"bf16", "mxfp8", "fp8"}
++    assert weight_format in {"bf16", "nvfp4", "mxfp8", "fp8"}
+     if runtime_cu_seqlens:
+         assert attention_impl == "dense"
+     _skip_unless_real_shape_run_mode(run_mode)
+@@ -1156,34 +1176,34 @@ def _run_reduced512_dit_block(
+     k_norm_weight = _random_bf16(HEAD_DIM, scale=0.2)
+     out_weight = _random_bf16(HIDDEN, ATTENTION_WIDTH)
+     qkv_scale = None
++    qkv_scale2 = None
+     out_scale = None
+-    if weight_format != "bf16":
+-        fixture = (
+-            _quantize_mxfp8_projection
+-            if weight_format == "mxfp8"
+-            else _fp8_projection_fixture
+-        )
+-        qkv_weight, qkv_scale, qkv_reference = fixture(qkv_weight)
+-        out_weight, out_scale, out_reference = fixture(out_weight)
+-    else:
++    out_scale2 = None
++    if weight_format == "bf16":
+         qkv_reference = qkv_weight
+         out_reference = out_weight
++    else:
++        qkv_weight, qkv_scale, qkv_scale2, qkv_reference = _quantize_dit_projection(
++            weight_format, qkv_weight
++        )
++        out_weight, out_scale, out_scale2, out_reference = _quantize_dit_projection(
++            weight_format, out_weight
++        )
+     fc1_weight = _random_bf16(2 * FFN_WIDTH, HIDDEN)
+     fc2_weight = _random_bf16(HIDDEN, FFN_WIDTH)
+     fc1_scale = None
++    fc1_scale2 = None
+     fc2_scale = None
++    fc2_scale2 = None
+     fc1_reference = fc1_weight
+     fc2_reference = fc2_weight
+-    if weight_format == "mxfp8":
+-        fc1_weight, fc1_scale, fc1_ref = _quantize_mxfp8_projection(fc1_weight)
+-        fc2_weight, fc2_scale, fc2_ref = _quantize_mxfp8_projection(fc2_weight)
+-        fc1_reference = fc1_ref
+-        fc2_reference = fc2_ref
+-    elif weight_format == "fp8":
+-        fc1_weight, fc1_scale, fc1_ref = _quantize_fp8_block_projection(fc1_weight)
+-        fc2_weight, fc2_scale, fc2_ref = _quantize_fp8_block_projection(fc2_weight)
+-        fc1_reference = fc1_ref
+-        fc2_reference = fc2_ref
++    if weight_format != "bf16":
++        fc1_weight, fc1_scale, fc1_scale2, fc1_reference = _quantize_dit_projection(
++            weight_format, fc1_weight
++        )
++        fc2_weight, fc2_scale, fc2_scale2, fc2_reference = _quantize_dit_projection(
++            weight_format, fc2_weight
++        )
+     adaln_params = tuple(
+         _random_bf16(BLOCK_PLAN_ROWS, HIDDEN)
+         for _ in range(MODULE.ADALN_PARAMETER_COUNT)
+@@ -1201,7 +1221,7 @@ def _run_reduced512_dit_block(
+             *adaln_params,
+         )
+     )
+-    if weight_format in {"mxfp8", "fp8"}:
++    if weight_format != "bf16":
+         _assert_weights_nonzero((qkv_scale, out_scale, fc1_scale, fc2_scale))
+     rope_cache = _real_rope_cache(token_count)
+     case_name = (
+@@ -1245,8 +1265,6 @@ def _run_reduced512_dit_block(
+             ),
+         )
+     del fc1_reference, fc2_reference
+-    if weight_format in {"mxfp8", "fp8"}:
+-        del fc1_ref, fc2_ref
+ 
+     ax.init(chip_num=1, core_num=4)
+     builder = MODULE.minimax_h3_dit_block_kernel
+@@ -1268,9 +1286,13 @@ def _run_reduced512_dit_block(
+         fc1_weight,
+         fc2_weight,
+         qkv_scale=qkv_scale,
++        qkv_scale2=qkv_scale2,
+         out_scale=out_scale,
++        out_scale2=out_scale2,
+         fc1_scale=fc1_scale,
++        fc1_scale2=fc1_scale2,
+         fc2_scale=fc2_scale,
++        fc2_scale2=fc2_scale2,
+         cu_seqlens=bounds,
+         rope_cache=rope_cache,
+         adaln_params=adaln_params,
+-- 
+2.34.1
+

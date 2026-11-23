@@ -1,0 +1,51 @@
+From 422fc8b44eaaa8e2b5952c17d60dea2659d6829b Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Sat, 21 Nov 2026 21:06:04 +0800
+Subject: [PATCH 1/3] perf(minimax-h3): allow LoRA rank up to 128
+
+---
+ .../python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py | 2 +-
+ .../python/sgl_kernel_axera/minimax_h3/kernels.py           | 6 +++---
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+index aae0c6b10c..fc7239c08d 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+@@ -1181,7 +1181,7 @@ def _minimax_h3_attention(
+     ), "qkv and output LoRA factors must be supplied together"
+     if lora_active:
+         rank = lora_a_qkv.shape[0]
+-        assert 0 < rank <= 64
++        assert 0 < rank <= 128
+         assert lora_b_qkv.shape == (qkv_weight.shape[0], rank)
+         assert lora_a_out.shape == (rank, inner_dim)
+         assert lora_b_out.shape == (hidden_size, rank)
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+index 8ade647ce9..6bbf171eed 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+@@ -740,7 +740,7 @@ def minimax_h3_dit_block_kernel(
+         assert attention_impl == "dense", "LoRA requires the dense attention path"
+         assert all(value is not None for value in lora_values)
+         lora_rank = lora_a_qkv.shape[0]
+-        assert 0 < lora_rank <= 64
++        assert 0 < lora_rank <= 128
+         expected_lora_shapes = (
+             (lora_a_qkv, (lora_rank, hidden_size)),
+             (lora_b_qkv, (qkv_weight.shape[0], lora_rank)),
+@@ -1619,9 +1619,9 @@ def run_minimax_h3_dit_block(
+         if any(a is None or b is None for _, a, b in lora_factors):
+             raise ValueError("LoRA requires all four A/B projection pairs")
+         lora_rank = lora_a_qkv.shape[0]
+-        if not 1 <= lora_rank <= 64:
++        if not 1 <= lora_rank <= 128:
+             raise ValueError(
+-                f"LoRA rank must be at most the compiled R_max=64, got {lora_rank}"
++                f"LoRA rank must be at most the supported R_max=128, got {lora_rank}"
+             )
+         qkv_rows = qkv_weight.shape[0]
+         fc1_rows = fc1_weight.shape[0]
+-- 
+2.34.1
+

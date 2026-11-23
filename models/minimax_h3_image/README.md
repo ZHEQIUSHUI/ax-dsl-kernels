@@ -1,0 +1,29 @@
+# MiniMax-H3-Image (AX8860, 4 cores)
+
+The NPU kernels of [axdiffusion.cpp](https://github.com/AXERA-TECH/axdiffusion.cpp)'s `minimax_h3_image` model: text
+encoder (first 50 layers, paged KV), vision encoder for reference images, DiT (text-to-image, reference editing, runtime
+LoRA) and image VAE. `manifest.json` is the released kernel table (purpose, shape, file, sha256): 224 kernels.
+
+The kernels are built on npu-codebase, not on this repository's DSL helpers: the sources are a patch series over the
+commit in `npu_base_commit.txt` (branch `feat/board_minimaxh3-kernel-debug`).
+
+| directory | content |
+|---|---|
+| `patches/h3perf/` | `git am` over the base commit: image VAE kernels, text encoder, DiT workspaces, LoRA branches (R_max = 64), runtime sequence tiers (granule 256 / 512 / 1024), the 1024-row tail fix |
+| `patches/h3perf-r128/` | over `patches/h3perf/0007` (`cut runtime padding and fuse LoRA projections`): LoRA rank up to 128 with the same tiers and the same tail fix |
+| `edit/` | reference editing: `compile_dit_edit.py` (M = 2 edit block / final), context projection, VAE encoder, paged text encoder, `make_adaln_edit.py`; the first ViT build |
+| `vit/` | the released vision encoder: 6 runtime-grid kernels x 3 capacity tiers |
+| `scripts/perf/` | tier ladders (`compile_round*_*.{sh,py}`), delivery builders and checks, CRUN tail checks (`check_tailfix_rows.py`), board benches |
+| `scripts/img/`, `scripts/lora/` | first bring-up (VAE, DiT, weights packing), LoRA packing and GPU references |
+| `docs/` | kernel ABI (`KERNEL_ABI.md`), designs, the tier rounds' reports (`round6.md`, `round7.md`, `round7b.md`) |
+
+Tiers (the runtime picks the smallest padded tier with `padded - granule < used <= padded`; the host uploads
+`sequence_bounds = [0, used, padded]`):
+
+- text-to-image block / final / LoRA R64 / LoRA R128: 512 .. 4608 step 256, 5632 .. 16896 step 1024, 16640 (granule 256);
+- edit block / final: 2560 .. 10240 step 512, 11264 .. 20480 step 1024;
+- text refiner + norm: 512 .. 4608 step 512.
+
+Checks: every tier family was run on CRUN with real inputs against the GPU reference with `used` close to `padded`
+(the last row group filled: `docs/round6.md`, `docs/round7b.md`), then on the board with full images (bottom rows inspected).
+The scripts name their data and source directories on the build host.

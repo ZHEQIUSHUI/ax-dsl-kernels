@@ -1,0 +1,761 @@
+From c46611d90ba12a14d77e7397ee523d314dcb7f1e Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Sat, 21 Nov 2026 01:59:14 +0800
+Subject: [PATCH 07/14] fix(minimax-h3-image): finish AX8860 board runtime
+ support
+
+---
+ axnn/axnn/dsl/builder_.py                     |  29 +-
+ .../kernels/minimax_h3_image_vae/runner.py    |   5 +-
+ .../minimax_h3_image/__init__.py              |  20 +
+ .../minimax_h3_image/kernels.py               | 417 ++++++++++++++++++
+ torch_axera/cmake/TorchAxeraCross.cmake       |   6 +-
+ torch_axera/pyproject.toml                    |   2 +-
+ torch_axera/scripts/cross/collect_inputs.py   |  22 +-
+ torch_axera/scripts/cross/validate_inputs.py  |  17 +-
+ torch_axera/scripts/hardware/build_wheel.py   |  13 +-
+ torch_axera/scripts/hardware/wheel_utils.py   |  14 +-
+ 10 files changed, 514 insertions(+), 31 deletions(-)
+ create mode 100644 sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3_image/__init__.py
+ create mode 100644 sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3_image/kernels.py
+
+diff --git a/axnn/axnn/dsl/builder_.py b/axnn/axnn/dsl/builder_.py
+index 2bc88d9473..df773bd4e2 100644
+--- a/axnn/axnn/dsl/builder_.py
++++ b/axnn/axnn/dsl/builder_.py
+@@ -289,7 +289,11 @@ class KernelBuilder:
+             inputs = [ctx_chip.inputs[name] for name in ctx_chip.input_names]
+             outputs = [ctx_chip.outputs[name] for name in ctx_chip.output_names]
+             if rt.engine_get_num_inputs(io_info) != len(inputs) or rt.engine_get_num_outputs(io_info) != len(outputs):
+-                raise ValueError("BRUN kernel IO count does not match AXModel")
++                raise ValueError(
++                    "BRUN kernel IO count does not match AXModel: "
++                    f"kernel inputs={len(inputs)} outputs={len(outputs)}, "
++                    f"axmodel inputs={rt.engine_get_num_inputs(io_info)} outputs={rt.engine_get_num_outputs(io_info)}"
++                )
+             input_sizes = [rt.engine_get_input_size_by_index(io_info, group, i) for i in range(len(inputs))]
+             output_sizes = [rt.engine_get_output_size_by_index(io_info, group, i) for i in range(len(outputs))]
+             model = (model_id, context_id, io_info, group, input_sizes, output_sizes, [])
+@@ -316,19 +320,38 @@ class KernelBuilder:
+         inputs = [ctx_chip.inputs[name] for name in ctx_chip.input_names]
+         outputs = [ctx_chip.outputs[name] for name in ctx_chip.output_names]
+         if len(inputs) != len(input_sizes) or len(outputs) != len(output_sizes):
+-            raise ValueError("BRUN kernel IO count does not match AXModel")
++            raise ValueError(
++                "BRUN kernel IO count does not match AXModel: "
++                f"kernel inputs={len(inputs)} outputs={len(outputs)}, "
++                f"axmodel inputs={len(input_sizes)} outputs={len(output_sizes)}"
++            )
+         for kind, tensors in (("input", inputs), ("output", outputs)):
+             for i, tensor in enumerate(tensors):
+                 if tensor.device.type != "axera":
+                     raise ValueError(f"BRUN {kind} {i} must be an AXERA device tensor, got {tensor.device}")
+         io = _call(axcl, "axclrtEngineCreateIO", rt.engine_create_io, io_info, result=True)
++        zero_buffer = None
+         try:
+             for kind, tensors, sizes in (("input", inputs, input_sizes), ("output", outputs, output_sizes)):
+                 for i, (tensor, size) in enumerate(zip(tensors, sizes, strict=True)):
+                     binder = (
+                         rt.engine_set_input_buffer_by_index if kind == "input" else rt.engine_set_output_buffer_by_index
+                     )
+-                    _call(axcl, f"bind {kind} {i}", binder, io, i, tensor.data_ptr(), size)
++                    bind_size = size
++                    data_ptr = tensor.data_ptr()
++                    if size == 0:
++                        # AXCL rejects a NULL buffer even for a zero-sized IO.
++                        # Some image kernels intentionally carry empty optional
++                        # inputs (e.g. audio); bind them to a live 1-byte dummy.
++                        if zero_buffer is None:
++                            zero_buffer = torch.zeros(1, dtype=torch.uint8, device=tensor.device)
++                            keepalive = getattr(self, "_brun_zero_buffers", None)
++                            if keepalive is None:
++                                keepalive = self._brun_zero_buffers = []
++                            keepalive.append(zero_buffer)
++                        data_ptr = zero_buffer.data_ptr()
++                        bind_size = 1
++                    _call(axcl, f"bind {kind} {i}", binder, io, i, data_ptr, bind_size)
+             _call(axcl, "axclrtEngineSetDynamicBatchSize", rt.engine_set_dynamic_batch_size, io, 1)
+             _call(
+                 axcl,
+diff --git a/axnn/axnn/dsl/kernels/minimax_h3_image_vae/runner.py b/axnn/axnn/dsl/kernels/minimax_h3_image_vae/runner.py
+index 824ea0d0ce..65b26ed112 100644
+--- a/axnn/axnn/dsl/kernels/minimax_h3_image_vae/runner.py
++++ b/axnn/axnn/dsl/kernels/minimax_h3_image_vae/runner.py
+@@ -47,11 +47,14 @@ def interleave_qkv(q, k, v):
+ def pack_latent_tokens(z):
+     """[1, 24, H, W] -> [1, H*W, 24] token-major BF16."""
+     _, channels, height, width = z.shape
+-    return z[0].permute(1, 2, 0).reshape(height * width, channels).unsqueeze(0).contiguous().to(torch.bfloat16)
++    host = z.detach().cpu().float().to(torch.bfloat16)
++    tokens = host[0].permute(1, 2, 0).reshape(height * width, channels).unsqueeze(0).contiguous()
++    return tokens.to(z.device)
+ 
+ 
+ def unpack_patch_tokens(patch_tokens, height, width):
+     """[1, H*W, 768] -> [1, 3, 16H, 16W]."""
++    patch_tokens = patch_tokens.detach().cpu().float()
+     pixels = (
+         patch_tokens[0]
+         .reshape(height, width, 3, PATCH_H, PATCH_W)
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3_image/__init__.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3_image/__init__.py
+new file mode 100644
+index 0000000000..e5b1da9bf7
+--- /dev/null
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3_image/__init__.py
+@@ -0,0 +1,20 @@
++"""Image-only MiniMax-H3 AX8860 kernels.
++
++The image T2I path has no audio branch.  These launch wrappers omit the
++zero-length audio inputs that the dual-modality video kernels expose so the
++compiled BRUN model has no zero-sized parameters.
++"""
++
++from .kernels import (
++    minimax_h3_image_embedding_kernel,
++    minimax_h3_image_final_layer_kernel,
++    run_minimax_h3_image_embedding,
++    run_minimax_h3_image_final_layer,
++)
++
++__all__ = [
++    "minimax_h3_image_embedding_kernel",
++    "minimax_h3_image_final_layer_kernel",
++    "run_minimax_h3_image_embedding",
++    "run_minimax_h3_image_final_layer",
++]
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3_image/kernels.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3_image/kernels.py
+new file mode 100644
+index 0000000000..615345c399
+--- /dev/null
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3_image/kernels.py
+@@ -0,0 +1,417 @@
++"""Image-only embedding and final-layer kernels for MiniMax-H3.
++
++The upstream video kernels carry audio tensors even when the model is image
++only.  A zero-row audio activation and a zero-column audio output are rejected
++by the AX8860 BRUN runtime (``NPU_TASK_STATUS_FAILED``), so the image path has
++its own kernel signatures without those parameters.  The numerical body is the
++same as the video path's video/text branch.
++"""
++
++from __future__ import annotations
++
++import os
++
++import numpy as np
++import torch
++
++import axnn.dsl as ax
++
++from ..minimax_h3.kernels import (
++    BLOCK_TILE,
++    _load_scalar_rows,
++    _load_token_rows,
++    _modulate_norm_tile,
++    _project,
++    _project_runtime_bias,
++    _publish_for_readers,
++    _require_bf16,
++    _token_stage,
++)
++from ..minimax_h3.dense_attn_kernel import _scatter_rows, _scalar_u32
++from ..runtime import ensure_brun_session
++
++
++@ax.builder(
++    run_mode=ax.RunMode(os.environ.get("RUN_MODE", "CRUN")),
++    dump_path=os.environ.get(
++        "MINIMAX_H3_IMAGE_DUMP_PATH", "/tmp/minimax_h3_image_embedding_output"
++    ),
++    dump_dsl_perf=bool(int(os.environ.get("DUMP_DSL_PERF", 0))),
++    enable_cache=not bool(int(os.environ.get("DUMP_DSL_PERF", 0))),
++)
++def minimax_h3_image_embedding_kernel(
++    video_input,
++    text_input,
++    video_weight,
++    video_bias,
++    text_weight,
++    text_bias,
++    video_source_indices,
++    video_destination_start: int,
++    text_source_indices,
++    text_destination_start: int,
++    working,
++):
++    """Project image patches and text rows into the packed decoder input."""
++    core_id = ax.program_id(0)
++    core_num = ax.num_programs(0)
++    assert working.dtype == ax.bf16
++    hidden_size = working.shape[1]
++    assert hidden_size % core_num == 0
++    hidden_per_core = hidden_size // core_num
++    hidden_start = core_id * hidden_per_core
++    hidden_slice = slice(hidden_start, hidden_start + hidden_per_core)
++
++    def embed_rows(source, source_indices, weight, bias, destination_start, name):
++        if source_indices.shape[0] <= BLOCK_TILE:
++            rows = ax.dsl.index_select(source, source_indices, dim=0)
++            rows = _project_runtime_bias(
++                rows,
++                weight[hidden_slice, :],
++                bias[hidden_slice],
++                (rows.shape[0], hidden_per_core),
++            )
++            ax.dsl.store(
++                r=working[
++                    destination_start : destination_start + rows.shape[0],
++                    hidden_slice,
++                ],
++                x=rows,
++            )
++            return
++
++        def project(indices, start, length, write_output):
++            if indices is None:
++                indices = ax.dsl.from_numpy(
++                    np.arange(start, start + length, dtype=np.uint32),
++                    prefix=f"{name}_tail_indices",
++                )
++            selected_indices = ax.dsl.index_select(source_indices, indices, dim=0)
++            rows = ax.dsl.index_select(source, selected_indices, dim=0)
++            rows = _project_runtime_bias(
++                rows,
++                weight[hidden_slice, :],
++                bias[hidden_slice],
++                (length, hidden_per_core),
++            )
++            if indices is None:
++                destination_start_offset = destination_start + start
++                ax.dsl.store(
++                    r=working[
++                        destination_start_offset : destination_start_offset + length,
++                        hidden_slice,
++                    ],
++                    x=rows,
++                )
++            else:
++                destination_indices = ax.dsl.add(
++                    indices,
++                    _scalar_u32(destination_start, f"{name}_destination_base"),
++                )
++                _scatter_rows(working[:, hidden_slice], destination_indices, rows)
++
++        _token_stage(
++            source_indices.shape[0],
++            BLOCK_TILE,
++            core_id,
++            core_num,
++            name,
++            working,
++            project,
++            single_writer=False,
++        )
++
++    if video_input.shape[0] > 0:
++        embed_rows(
++            video_input,
++            video_source_indices,
++            video_weight,
++            video_bias,
++            video_destination_start,
++            "embedding_video",
++        )
++    if text_input.shape[0] > 0:
++        embed_rows(
++            text_input,
++            text_source_indices,
++            text_weight,
++            text_bias,
++            text_destination_start,
++            "embedding_text",
++        )
++    return working
++
++
++@ax.builder(
++    run_mode=ax.RunMode(os.environ.get("RUN_MODE", "CRUN")),
++    dump_path=os.environ.get(
++        "MINIMAX_H3_IMAGE_DUMP_PATH", "/tmp/minimax_h3_image_final_output"
++    ),
++    dump_dsl_perf=bool(int(os.environ.get("DUMP_DSL_PERF", 0))),
++    enable_cache=not bool(int(os.environ.get("DUMP_DSL_PERF", 0))),
++)
++def minimax_h3_image_final_layer_kernel(
++    x,
++    inverse_indices,
++    adaln_input,
++    norm_weight,
++    adaln_weight,
++    adaln_bias,
++    shift_input,
++    scale_input,
++    final_adaln_workspace,
++    video_weight,
++    video_bias,
++    video_output,
++    use_precomputed_adaln: bool = False,
++):
++    """Record final RMSNorm, AdaLN, and the BF16 PDD output projection."""
++    core_id = ax.program_id(0)
++    core_num = ax.num_programs(0)
++    token_count, hidden_size = x.shape
++    video_size = video_weight.shape[0]
++    assert x.dtype == ax.bf16
++    assert video_output.shape == (token_count, video_size)
++    assert hidden_size % core_num == 0
++    assert video_size % core_num == 0
++    assert norm_weight.shape == (hidden_size,)
++    assert video_weight.shape[1] == hidden_size
++
++    plan_rows = adaln_input.shape[0]
++    if use_precomputed_adaln:
++        assert shift_input.shape == (plan_rows, hidden_size)
++        assert scale_input.shape == (plan_rows, hidden_size)
++        shift = shift_input
++        scale = scale_input
++    else:
++        assert adaln_weight.shape == (2 * hidden_size, adaln_input.shape[1])
++        assert adaln_bias.shape == (2 * hidden_size,)
++        assert final_adaln_workspace.shape == (plan_rows, 2, hidden_size)
++        _project_final_adaln(
++            adaln_input,
++            adaln_weight,
++            adaln_bias,
++            final_adaln_workspace,
++            hidden_size,
++            core_id,
++            core_num,
++        )
++        params = final_adaln_workspace.reshape(plan_rows, 2, hidden_size)
++        shift = params[:, 0:1, :].reshape(plan_rows, hidden_size)
++        scale = params[:, 1:2, :].reshape(plan_rows, hidden_size)
++
++    norm_weight = ax.dsl.load(norm_weight)
++    video_per_core = video_size // core_num
++    video_slice = slice(core_id * video_per_core, (core_id + 1) * video_per_core)
++
++    def final_tile(indices, start, length, write_output):
++        x_tile = _load_token_rows(x, indices, start, length)
++        parameter_indices = _load_scalar_rows(inverse_indices, indices, start, length)
++        normalized = _modulate_norm_tile(
++            x_tile,
++            norm_weight,
++            shift,
++            scale,
++            parameter_indices,
++        )
++        video = _project(
++            normalized,
++            video_weight[video_slice, :],
++            (length, video_per_core),
++        )
++        video = ax.dsl.add(
++            video,
++            ax.dsl.load(video_bias[video_slice]),
++            output_dtype=ax.bf16,
++        )
++        if write_output:
++            if indices is None:
++                ax.dsl.store(
++                    r=video_output[start : start + length, video_slice], x=video
++                )
++            else:
++                _scatter_rows(video_output[:, video_slice], indices, video)
++
++    _token_stage(
++        token_count,
++        BLOCK_TILE,
++        core_id,
++        core_num,
++        "image_final_layer",
++        video_output,
++        final_tile,
++        single_writer=False,
++    )
++    return video_output
++
++
++def _project_final_adaln(adaln_input, adaln_weight, adaln_bias, workspace, hidden_size, core_id, core_num):
++    hidden_per_core = hidden_size // core_num
++    hidden_start = core_id * hidden_per_core
++    hidden_slice = slice(hidden_start, hidden_start + hidden_per_core)
++    for parameter in range(2):
++        row_start = parameter * hidden_size + hidden_start
++        row_end = row_start + hidden_per_core
++        projected = _project(
++            adaln_input,
++            adaln_weight[row_start:row_end, :],
++            (adaln_input.shape[0], hidden_per_core),
++        )
++        projected = ax.dsl.add(
++            projected,
++            ax.dsl.load(adaln_bias[row_start:row_end]),
++            output_dtype=adaln_input.dtype,
++        )
++        ax.dsl.store(
++            r=workspace[:, parameter : parameter + 1, hidden_slice],
++            x=projected.reshape(adaln_input.shape[0], 1, hidden_per_core),
++        )
++    _publish_for_readers(workspace, core_num)
++
++
++def run_minimax_h3_image_embedding(
++    video_input: torch.Tensor,
++    text_input: torch.Tensor,
++    video_weight: torch.Tensor,
++    video_bias: torch.Tensor,
++    text_weight: torch.Tensor,
++    text_bias: torch.Tensor,
++    *,
++    video_source_indices: torch.Tensor,
++    video_destination_indices: torch.Tensor,
++    text_source_indices: torch.Tensor,
++    text_destination_indices: torch.Tensor,
++    token_count: int,
++    core_num: int = 4,
++):
++    """Launch image/text projection and packed-row embedding assembly."""
++    if token_count <= 0 or core_num <= 0:
++        raise ValueError("token_count and core_num must be positive")
++    if video_input.ndim != 2 or text_input.ndim != 2:
++        raise ValueError("image embedding inputs must be rank-2")
++    for name, tensor in (
++        ("video_input", video_input),
++        ("text_input", text_input),
++        ("video_weight", video_weight),
++        ("video_bias", video_bias),
++        ("text_weight", text_weight),
++        ("text_bias", text_bias),
++    ):
++        if tensor.dtype != torch.bfloat16:
++            raise ValueError(f"{name} must be BF16 for AX8860 MatMul")
++    hidden = video_weight.shape[0]
++    if hidden % core_num:
++        raise ValueError(f"hidden size {hidden} must be divisible by core_num {core_num}")
++    if (
++        video_weight.shape[1] != video_input.shape[1]
++        or text_weight.shape[1] != text_input.shape[1]
++        or text_weight.shape[0] != hidden
++    ):
++        raise ValueError("embedding projection widths must agree")
++    output = torch.zeros((token_count, hidden), dtype=torch.bfloat16, device=video_input.device)
++
++    def contiguous_start(indices: torch.Tensor, name: str) -> int:
++        if indices.numel() == 0:
++            return 0
++        expected = torch.arange(
++            int(indices[0]), int(indices[0]) + indices.numel(), device=indices.device
++        )
++        if not torch.equal(indices.to(expected.device), expected):
++            raise ValueError(f"{name}_destination_indices must be contiguous")
++        return int(indices[0])
++
++    video_destination_start = contiguous_start(video_destination_indices, "video")
++    text_destination_start = contiguous_start(text_destination_indices, "text")
++    ensure_brun_session()
++    minimax_h3_image_embedding_kernel[core_num](
++        video_input,
++        text_input,
++        video_weight,
++        video_bias,
++        text_weight,
++        text_bias,
++        video_source_indices.to(torch.int32),
++        video_destination_start,
++        text_source_indices.to(torch.int32),
++        text_destination_start,
++        output,
++    )
++    return output
++
++
++def run_minimax_h3_image_final_layer(
++    x: torch.Tensor,
++    inverse_indices: torch.Tensor,
++    norm_weight: torch.Tensor,
++    video_weight: torch.Tensor,
++    video_bias: torch.Tensor,
++    *,
++    adaln_input: torch.Tensor,
++    adaln_weight: torch.Tensor | None = None,
++    adaln_bias: torch.Tensor | None = None,
++    adaln_params: tuple[torch.Tensor, torch.Tensor] | None = None,
++    core_num: int = 4,
++):
++    """Launch the image final RMSNorm/AdaLN and BF16 PDD projection."""
++    if x.ndim != 2 or x.dtype != torch.bfloat16:
++        raise ValueError("x must be BF16 [T, hidden]")
++    if adaln_input.ndim != 2 or adaln_input.dtype != torch.bfloat16:
++        raise ValueError("adaln_input must be BF16 [M, time_dim]")
++    if inverse_indices.ndim != 1 or inverse_indices.shape[0] != x.shape[0]:
++        raise ValueError("inverse_indices must be [T]")
++    if norm_weight.shape != (x.shape[1],) or norm_weight.dtype != torch.bfloat16:
++        raise ValueError("norm_weight must be BF16 [hidden]")
++    if video_weight.ndim != 2 or video_weight.shape[1] != x.shape[1]:
++        raise ValueError("video_weight must be [output, hidden]")
++    if video_bias.shape != (video_weight.shape[0],):
++        raise ValueError("video_bias shape mismatch")
++    if video_weight.dtype != torch.bfloat16 or video_bias.dtype != torch.bfloat16:
++        raise ValueError("video output parameters must be BF16")
++    if core_num <= 0 or x.shape[1] % core_num:
++        raise ValueError("core_num must divide hidden size")
++    if video_weight.shape[0] % core_num:
++        raise ValueError("core_num must divide the output width")
++
++    plan_rows = adaln_input.shape[0]
++    use_precomputed = adaln_params is not None
++    if use_precomputed:
++        if len(adaln_params) != 2:
++            raise ValueError("final adaln_params must contain shift and scale")
++        shift, scale = adaln_params
++        for name, parameter in (("shift", shift), ("scale", scale)):
++            _require_bf16(name, parameter, (plan_rows, x.shape[1]))
++        adaln_weight_input = adaln_bias_input = None
++        shift_input, scale_input = shift, scale
++    else:
++        if adaln_weight is None or adaln_bias is None:
++            raise ValueError("adaln_weight and adaln_bias are required")
++        _require_bf16(
++            "adaln_weight", adaln_weight, (2 * x.shape[1], adaln_input.shape[1])
++        )
++        _require_bf16("adaln_bias", adaln_bias, (2 * x.shape[1],))
++        adaln_weight_input, adaln_bias_input = adaln_weight, adaln_bias
++        shift_input = scale_input = None
++
++    video_output = torch.empty(
++        (x.shape[0], video_weight.shape[0]), dtype=torch.bfloat16, device=x.device
++    )
++    final_adaln_workspace = torch.zeros(
++        (plan_rows, 2, x.shape[1]), dtype=x.dtype, device=x.device
++    )
++    ensure_brun_session()
++    minimax_h3_image_final_layer_kernel[core_num](
++        x,
++        inverse_indices.to(torch.int32),
++        adaln_input,
++        norm_weight,
++        adaln_weight_input,
++        adaln_bias_input,
++        shift_input,
++        scale_input,
++        final_adaln_workspace,
++        video_weight,
++        video_bias,
++        video_output,
++        use_precomputed,
++    )
++    return video_output
+diff --git a/torch_axera/cmake/TorchAxeraCross.cmake b/torch_axera/cmake/TorchAxeraCross.cmake
+index 9d5befb506..d29b1977f6 100644
+--- a/torch_axera/cmake/TorchAxeraCross.cmake
++++ b/torch_axera/cmake/TorchAxeraCross.cmake
+@@ -49,9 +49,11 @@ if(DEFINED GLIBCXX_USE_CXX11_ABI AND NOT GLIBCXX_USE_CXX11_ABI STREQUAL _target_
+   message(FATAL_ERROR "Requested C++ ABI differs from the target Torch observation")
+ endif()
+ set(GLIBCXX_USE_CXX11_ABI "${_target_abi}")
+-set(Python_INCLUDE_DIR "${TARGET_PYTHON_ROOT}/include/python3.12" CACHE PATH "Target Python headers" FORCE)
++string(JSON _python_version GET "${_cross_json}" python_version)
++string(REGEX MATCH "^[0-9]+\\.[0-9]+" _python_major_minor "${_python_version}")
++set(Python_INCLUDE_DIR "${TARGET_PYTHON_ROOT}/include/python${_python_major_minor}" CACHE PATH "Target Python headers" FORCE)
+ # FindPython 3.22: only the target Development component, never the Interpreter.
+-find_package(Python 3.12 EXACT COMPONENTS Development.Module REQUIRED)
++find_package(Python ${_python_major_minor} EXACT COMPONENTS Development.Module REQUIRED)
+ string(JSON Python_SOABI GET "${_cross_json}" soabi)
+ string(JSON TORCH_AXERA_TARGET_EXT_SUFFIX GET "${_cross_json}" ext_suffix)
+ set(PYTHON_INCLUDE_DIR "${Python_INCLUDE_DIRS}")
+diff --git a/torch_axera/pyproject.toml b/torch_axera/pyproject.toml
+index 7d76c7b87a..9df547798a 100644
+--- a/torch_axera/pyproject.toml
++++ b/torch_axera/pyproject.toml
+@@ -10,7 +10,7 @@ build-backend = "scikit_build_core.build"
+ name = "torch_axera"
+ version = "0.1.0"
+ description = "NPU bridge for PyTorch"
+-requires-python = ">=3.12,<3.13"
++requires-python = ">=3.12,<3.14"
+ dependencies = [
+   "axnn",
+   "numpy",
+diff --git a/torch_axera/scripts/cross/collect_inputs.py b/torch_axera/scripts/cross/collect_inputs.py
+index 962fcce1ca..c52cd55a4a 100644
+--- a/torch_axera/scripts/cross/collect_inputs.py
++++ b/torch_axera/scripts/cross/collect_inputs.py
+@@ -13,18 +13,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ from validate_inputs import arm_elf, sha256
+ 
+ 
+-def collect(sdk, output):
+-    if platform.machine() != "aarch64" or sys.version_info[:3] != (3, 12, 13):
+-        raise ValueError("Collect with target AArch64 CPython 3.12.13")
++def collect(sdk, output, python_root=None):
++    if platform.machine() != "aarch64" or sys.version_info[:2] not in ((3, 12), (3, 13)):
++        raise ValueError("Collect with target AArch64 CPython 3.12 or 3.13")
+     os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+     import torch
+ 
+     if torch.__version__ != "2.13.0+cpu" or torch.version.cuda is not None:
+         raise ValueError("Collect with target CPU Torch 2.13.0+cpu")
+     sdk = sdk.resolve(strict=True)
+-    python = Path(sys.base_prefix).resolve(strict=True)
++    python = Path(python_root or sys.base_prefix).resolve(strict=True)
+     torch_root = Path(torch.__file__).resolve().parent
+-    for path in [python / "bin/python3.12", python / "lib/libpython3.12.so.1.0", sdk / "lib/libaxcl_rt.so"]:
++    py_tag = f"python{sys.version_info.major}.{sys.version_info.minor}"
++    for path in [
++        python / "bin" / py_tag,
++        python / "lib" / f"lib{py_tag}.so.1.0",
++        sdk / "lib/libaxcl_rt.so",
++    ]:
+         arm_elf(path)
+     if not (sdk / "include/axcl.h").is_file():
+         raise ValueError("SDK must contain include/axcl.h")
+@@ -34,7 +39,7 @@ def collect(sdk, output):
+         "values": {name: sysconfig.get_config_var(name) for name in ("SOABI", "EXT_SUFFIX", "SIZEOF_VOID_P")},
+         "headers": {
+             str(p.relative_to(python)): sha256(p)
+-            for p in sorted((python / "include/python3.12").rglob("*"))
++            for p in sorted((python / "include").rglob("*"))
+             if p.is_file()
+         },
+     }
+@@ -66,7 +71,7 @@ def collect(sdk, output):
+         "torch_version": torch.__version__,
+         "torch_cxx11_abi": int(torch._C._GLIBCXX_USE_CXX11_ABI),
+     }
+-    output.mkdir(parents=True)
++    output.mkdir(parents=True, exist_ok=True)
+     for name, value in [
+         ("python-metadata.json", python_metadata),
+         ("torch-metadata.json", torch_metadata),
+@@ -81,8 +86,9 @@ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--sdk", required=True, type=Path)
+     parser.add_argument("--output", required=True, type=Path)
++    parser.add_argument("--python-root", type=Path, help="Target CPython prefix (default: sys.base_prefix)")
+     args = parser.parse_args()
+-    print(json.dumps(collect(args.sdk, args.output), indent=2))
++    print(json.dumps(collect(args.sdk, args.output, args.python_root), indent=2))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/torch_axera/scripts/cross/validate_inputs.py b/torch_axera/scripts/cross/validate_inputs.py
+index 83f5fa021d..321a07762a 100644
+--- a/torch_axera/scripts/cross/validate_inputs.py
++++ b/torch_axera/scripts/cross/validate_inputs.py
+@@ -42,18 +42,21 @@ def validate(
+ ):
+     py = json.loads(python_metadata.read_text())
+     values = py["values"]
++    py_major, py_minor = (int(part) for part in py["python_version"].split(".")[:2])
++    py_tag = f"python{py_major}.{py_minor}"
++    soabi = f"cpython-{py_major}{py_minor}-aarch64-linux-gnu"
+     if (
+-        py["python_version"] != "3.12.13"
++        (py_major, py_minor) not in ((3, 12), (3, 13))
+         or py["target_arch"] != "aarch64"
+-        or values["SOABI"] != "cpython-312-aarch64-linux-gnu"
+-        or values["EXT_SUFFIX"] != ".cpython-312-aarch64-linux-gnu.so"
++        or values["SOABI"] != soabi
++        or values["EXT_SUFFIX"] != f".{soabi}.so"
+         or values["SIZEOF_VOID_P"] != 8
+     ):
+         raise ValueError("target Python version/architecture/SOABI mismatch")
+     for name, digest in py["headers"].items():
+         checked_file(python_root, name, digest)
+-    arm_elf(python_root / "bin/python3.12")
+-    arm_elf(python_root / "lib/libpython3.12.so.1.0")
++    arm_elf(python_root / "bin" / py_tag)
++    arm_elf(python_root / "lib" / f"lib{py_tag}.so.1.0")
+     torch = json.loads(torch_metadata.read_text())
+     if torch["status"] != "passed" or torch["torch_version"] != "2.13.0+cpu" or torch["torch_cxx11_abi"] not in (0, 1):
+         raise ValueError("explicit target Torch version/ABI observation required")
+@@ -122,8 +125,8 @@ def main():
+     parser.add_argument("--torch-wheel", required=True, type=Path)
+     parser.add_argument("--torch-wheel-sha256", required=True)
+     args = parser.parse_args()
+-    if sys.version_info[:3] != (3, 12, 13):
+-        raise ValueError("Build Python must match target CPython 3.12.13")
++    if sys.version_info[:2] not in ((3, 12), (3, 13)):
++        raise ValueError("Build Python must be CPython 3.12 or 3.13")
+     result = validate(
+         args.python_root,
+         args.python_metadata,
+diff --git a/torch_axera/scripts/hardware/build_wheel.py b/torch_axera/scripts/hardware/build_wheel.py
+index 3d10aa0193..f95dfaa2d8 100644
+--- a/torch_axera/scripts/hardware/build_wheel.py
++++ b/torch_axera/scripts/hardware/build_wheel.py
+@@ -77,6 +77,9 @@ def cross_inputs(args, env):
+             name: digest(inputs / name) for name in ("python-metadata.json", "torch-metadata.json", "sdk-manifest.json")
+         },
+     }
++    python_version = json.loads((inputs / "python-metadata.json").read_text())["python_version"]
++    record["python_version"] = python_version
++    record["python_version_tuple"] = [int(part) for part in python_version.split(".")[:2]]
+     return definitions, record
+ 
+ 
+@@ -118,8 +121,8 @@ def main():
+     args = parser.parse_args()
+     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "aarch64") or args.jobs < 1:
+         parser.error("Use Linux x86_64/aarch64 and a positive job count")
+-    if sys.version_info[:2] != (3, 12):
+-        parser.error("Run with the Python 3.12 build environment prepared by uv")
++    if sys.version_info[:2] not in ((3, 12), (3, 13)):
++        parser.error("Run with a Python 3.12 or 3.13 build environment prepared by uv")
+     args.source_root = args.source_root.resolve(strict=True)
+     build = args.build_dir.resolve()
+     output = args.output.resolve()
+@@ -167,7 +170,11 @@ uv --no-config --offline build {quote(str(args.source_root))} --wheel
+     wheels = list((output / "wheels").glob("torch_axera-*.whl"))
+     if len(wheels) != 1:
+         raise ValueError("Expected exactly one torch-axera output wheel")
+-    result.update(status="built", wheel=inspect_wheel(wheels[0], record["target_arch"], record["glibc"]))
++    python_version = tuple(record.get("python_version_tuple", (3, 12)))
++    result.update(
++        status="built",
++        wheel=inspect_wheel(wheels[0], record["target_arch"], record["glibc"], python_version),
++    )
+     (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+     print(json.dumps(result, indent=2))
+ 
+diff --git a/torch_axera/scripts/hardware/wheel_utils.py b/torch_axera/scripts/hardware/wheel_utils.py
+index 5b7c7972f5..f2bcf2ca3b 100644
+--- a/torch_axera/scripts/hardware/wheel_utils.py
++++ b/torch_axera/scripts/hardware/wheel_utils.py
+@@ -30,7 +30,7 @@ def elf_header_architecture(header):
+     return {62: "x86_64", 183: "aarch64"}[machine]
+ 
+ 
+-def target_tags(architecture, glibc):
++def target_tags(architecture, glibc, python_version=(3, 12)):
+     major, minor = map(int, glibc.split("."))
+     if architecture not in ("x86_64", "aarch64") or major != 2 or minor < 17:
+         raise ValueError("Expected x86_64/aarch64 and glibc >= 2.17")
+@@ -39,16 +39,18 @@ def target_tags(architecture, glibc):
+     if architecture == "x86_64":
+         platforms.extend(["manylinux2010_x86_64", "manylinux1_x86_64"])
+     platforms.append(f"linux_{architecture}")
+-    tags = list(cpython_tags((3, 12), platforms=platforms))
+-    tags.extend(compatible_tags((3, 12), interpreter="cp312", platforms=platforms))
++    interpreter = f"cp{python_version[0]}{python_version[1]}"
++    tags = list(cpython_tags(tuple(python_version), platforms=platforms))
++    tags.extend(compatible_tags(tuple(python_version), interpreter=interpreter, platforms=platforms))
+     return {tag: rank for rank, tag in enumerate(dict.fromkeys(tags))}
+ 
+ 
+-def inspect_wheel(path, architecture=None, glibc="2.28"):
++def inspect_wheel(path, architecture=None, glibc="2.28", python_version=(3, 12)):
+     path = Path(path)
+     filename_name, filename_version, _, tags = parse_wheel_filename(path.name)
+-    if architecture and not tags.intersection(target_tags(architecture, glibc)):
+-        raise ValueError(f"Wheel is incompatible with CPython 3.12/{architecture}/glibc {glibc}: {path.name}")
++    if architecture and not tags.intersection(target_tags(architecture, glibc, python_version)):
++        interpreter = f"CPython {python_version[0]}.{python_version[1]}"
++        raise ValueError(f"Wheel is incompatible with {interpreter}/{architecture}/glibc {glibc}: {path.name}")
+     with zipfile.ZipFile(path) as archive:
+         metadata_paths = [
+             name for name in archive.namelist() if name.count("/") == 1 and name.endswith(".dist-info/METADATA")
+-- 
+2.34.1
+

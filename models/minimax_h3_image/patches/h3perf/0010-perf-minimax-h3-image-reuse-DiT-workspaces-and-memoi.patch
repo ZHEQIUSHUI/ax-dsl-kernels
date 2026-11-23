@@ -1,0 +1,401 @@
+From 870f17a36d7401f6dcb90120962290a6ed0a01e7 Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Sat, 21 Nov 2026 14:23:21 +0800
+Subject: [PATCH 10/14] perf(minimax-h3-image): reuse DiT workspaces and
+ memoize host launch prep
+
+---
+ axnn/axnn/dsl/builder_.py                     |  49 +++-
+ .../minimax_h3/dense_attn_kernel.py           |  17 +-
+ .../sgl_kernel_axera/minimax_h3/kernels.py    | 215 +++++++++++++-----
+ 3 files changed, 223 insertions(+), 58 deletions(-)
+
+diff --git a/axnn/axnn/dsl/builder_.py b/axnn/axnn/dsl/builder_.py
+index 8b4f094eed..458ba89c2f 100644
+--- a/axnn/axnn/dsl/builder_.py
++++ b/axnn/axnn/dsl/builder_.py
+@@ -120,6 +120,8 @@ class KernelBuilder:
+         self.cache_toolchain_commit = None
+         self._cache_key = None
+         self._cache_hit = False
++        self._cache_key_fingerprint = None
++        self._cache_key_result = None
+         self._cached_ast = None
+         self._cached_ast_source = None
+ 
+@@ -1623,10 +1625,35 @@ class KernelBuilder:
+         arg_names = [arg.arg for arg in ctx_chip.ast.body[0].args.args]
+         const_names = [name for name in arg_names if name not in io_names]
+         const_values = [ctx_chip.args[name] for name in const_names]
++        external_vars = resolve_external_vars(self.cache_external_var_refs)
++        # ``pickle.dumps`` of the recursive helper ASTs dominates this function
++        # on the board CPU (~5 ms for the DiT block). The ASTs, dependency
++        # versions and toolchain metadata are fixed for a builder process, so
++        # only the runtime-dependent parts below can change the key. Reuse the
++        # previous key while that cheap fingerprint is unchanged; the full
++        # CacheKey is still rebuilt whenever anything dynamic differs.
++        fingerprint = (
++            tuple(tuple(shape) for shape in input_shapes),
++            tuple(str(dtype) for dtype in input_dtypes),
++            tuple(tuple(shape) for shape in output_shapes),
++            tuple(str(dtype) for dtype in output_dtypes),
++            tuple(self._cache_key_value_fingerprint(value) for value in const_values),
++            tuple(external_vars),
++            tuple(ctx_chip.grid_shape),
++            self.cache_toolchain_version,
++            self.cache_toolchain_commit,
++            tuple(sorted(self.cache_dependency_versions)),
++            ctx.be_type.value,
++            ctx.core_num,
++            ctx.chip_num,
++            self._enable_cross_block_idma_prefetch,
++        )
++        if fingerprint == self._cache_key_fingerprint:
++            return self._cache_key_result
+         cache_key = CacheKey(
+             func_asts=self.cache_func_asts,
+             dependency_versions=sorted(self.cache_dependency_versions),
+-            external_vars=resolve_external_vars(self.cache_external_var_refs),
++            external_vars=external_vars,
+             io_shapes=input_shapes + output_shapes,
+             io_dtypes=input_dtypes + output_dtypes,
+             const_values=const_values,
+@@ -1639,7 +1666,25 @@ class KernelBuilder:
+             enable_cross_block_idma_prefetch=self._enable_cross_block_idma_prefetch,
+         )
+         serialized = pickle.dumps(cache_key, protocol=pickle.HIGHEST_PROTOCOL)
+-        return hashlib.blake2b(serialized, digest_size=32).hexdigest()
++        result = hashlib.blake2b(serialized, digest_size=32).hexdigest()
++        self._cache_key_fingerprint = fingerprint
++        self._cache_key_result = result
++        return result
++
++    @staticmethod
++    def _cache_key_value_fingerprint(value):
++        """Cheap identity/value token for one CacheKey const argument."""
++        if hasattr(value, "data_ptr") and hasattr(value, "_version"):
++            return ("tensor", id(value), value._version, tuple(value.shape), str(value.dtype))
++        if isinstance(value, (tuple, list)):
++            return tuple(
++                KernelBuilder._cache_key_value_fingerprint(item) for item in value
++            )
++        try:
++            hash(value)
++        except TypeError:
++            return repr(value)
++        return value
+ 
+     def put_cache(self, key):
+         import onnx
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+index b7f6611245..04e8fe53dd 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import os
++import threading
+ from typing import Iterable, Sequence
+ 
+ import numpy as np
+@@ -1795,6 +1796,9 @@ def _normalize_bounds(cu_seqlens: Iterable[int], token_count: int) -> tuple[int,
+     return bounds
+ 
+ 
++_RUNTIME_BOUNDS_CACHE = threading.local()
++
++
+ def _validate_runtime_cu_seqlens(cu_seqlens: torch.Tensor, token_count: int):
+     """Validate the runtime ``[0, valid_len, token_count]`` packing contract."""
+     if token_count % QUERY_GROUP_TILE:
+@@ -1806,6 +1810,15 @@ def _validate_runtime_cu_seqlens(cu_seqlens: torch.Tensor, token_count: int):
+         raise ValueError(
+             f"runtime cu_seqlens must be INT32, got dtype={cu_seqlens.dtype}"
+         )
++    cached = getattr(_RUNTIME_BOUNDS_CACHE, "entry", None)
++    version = cu_seqlens._version
++    if (
++        cached is not None
++        and cached[0] is cu_seqlens
++        and cached[1] == version
++        and cached[2] == token_count
++    ):
++        return cached[3]
+     values = [int(value) for value in cu_seqlens.tolist()]
+     if values[0] != 0 or values[-1] != token_count:
+         raise ValueError(
+@@ -1817,7 +1830,9 @@ def _validate_runtime_cu_seqlens(cu_seqlens: torch.Tensor, token_count: int):
+             f"({token_count - QUERY_GROUP_TILE}, {token_count}], "
+             f"got {values[1]}"
+         )
+-    return cu_seqlens.contiguous()
++    result = cu_seqlens.contiguous()
++    _RUNTIME_BOUNDS_CACHE.entry = (cu_seqlens, version, token_count, result)
++    return result
+ 
+ 
+ def run_minimax_h3_attention(
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+index ee3ba4af8d..00d8644146 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+@@ -8,6 +8,7 @@ only bounded token, head, feature, and weight tiles reside on chip.
+ from __future__ import annotations
+ 
+ import os
++import threading
+ from typing import Sequence
+ 
+ import numpy as np
+@@ -68,6 +69,29 @@ from .dense_attn_kernel import (
+ )
+ 
+ 
++# Serving threads repeatedly launch the same block shape. Keep one scratch set
++# per thread so concurrent callers never share buffers; public outputs remain
++# caller-owned and are always allocated fresh.
++_DIT_WORKSPACE_CACHE = threading.local()
++# The serving loop reuses the same adaln-index and RoPE-position tensors for
++# every layer and step.  Validating them on device forces a stream drain per
++# launch, so cache the validated results by tensor identity plus version; any
++# in-place mutation bumps ``_version`` and invalidates the entry.
++_DIT_HOST_CACHE = threading.local()
++
++
++def _cached_host_value(slot, tensor, version, extra):
++    entry = getattr(_DIT_HOST_CACHE, slot, None)
++    if entry is not None and entry[0] is tensor and entry[1] == version and entry[2] == extra:
++        return entry[3]
++    return None
++
++
++def _store_host_value(slot, tensor, version, extra, value):
++    setattr(_DIT_HOST_CACHE, slot, (tensor, version, extra, value))
++    return value
++
++
+ def _is_fp8_scale(scale) -> bool:
+     return isinstance(scale, torch.Tensor) and "float8_e4m3" in str(scale.dtype).lower()
+ 
+@@ -1662,13 +1686,23 @@ def run_minimax_h3_dit_block(
+             f"shape={tuple(combined_indices.shape)}, dtype={combined_indices.dtype}"
+         )
+     plan_rows = adaln_input.shape[0] * ADALN_MODALITY_COUNT
+-    indices_i64 = combined_indices.to(torch.int64)
+-    if torch.any(indices_i64 < 0) or torch.any(indices_i64 >= plan_rows):
+-        raise ValueError(
+-            f"combined_indices values must be in [0, {plan_rows}), got "
+-            f"min={int(indices_i64.min())}, max={int(indices_i64.max())}"
++    combined_indices_runtime = _cached_host_value(
++        "combined_indices", combined_indices, combined_indices._version, plan_rows
++    )
++    if combined_indices_runtime is None:
++        indices_i64 = combined_indices.to(torch.int64)
++        if torch.any(indices_i64 < 0) or torch.any(indices_i64 >= plan_rows):
++            raise ValueError(
++                f"combined_indices values must be in [0, {plan_rows}), got "
++                f"min={int(indices_i64.min())}, max={int(indices_i64.max())}"
++            )
++        combined_indices_runtime = _store_host_value(
++            "combined_indices",
++            combined_indices,
++            combined_indices._version,
++            plan_rows,
++            indices_i64.to(torch.uint32).contiguous(),
+         )
+-    combined_indices_runtime = indices_i64.to(torch.uint32).contiguous()
+ 
+     use_precomputed_adaln = adaln_params is not None
+     if use_precomputed_adaln:
+@@ -1766,12 +1800,21 @@ def run_minimax_h3_dit_block(
+             raise ValueError(
+                 "rope_cache must contain [max_position, rope_dim] and [T] positions"
+             )
+-        positions = (
+-            positions.to(torch.int32)
+-            .reshape(token_count, 1)
+-            .expand(token_count, POSITION_LANES)
+-            .contiguous()
++        expanded_positions = _cached_host_value(
++            "rope_positions", positions, positions._version, token_count
+         )
++        if expanded_positions is None:
++            expanded_positions = _store_host_value(
++                "rope_positions",
++                positions,
++                positions._version,
++                token_count,
++                positions.to(torch.int32)
++                .reshape(token_count, 1)
++                .expand(token_count, POSITION_LANES)
++                .contiguous(),
++            )
++        positions = expanded_positions
+     else:
+         cos_sin_cache = None
+         positions = torch.zeros(
+@@ -1779,54 +1822,116 @@ def run_minimax_h3_dit_block(
+         )
+ 
+     workspace_heads = (HEAD_CNT + core_num - 1) // core_num
+-    kv_workspace_shape = (core_num, workspace_heads, token_count, HEAD_DIM)
+-    k_workspace = torch.zeros(kv_workspace_shape, dtype=x.dtype, device=x.device)
+-    v_workspace = torch.zeros_like(k_workspace)
+-    attention_workspace = torch.zeros(
+-        (core_num, token_count, workspace_heads, HEAD_DIM),
+-        dtype=x.dtype,
+-        device=x.device,
++    workspace_key = (
++        x.device.type,
++        x.device.index,
++        x.dtype,
++        token_count,
++        hidden_size,
++        ffn_size,
++        core_num,
++        adaln_input.shape[0],
++        attention_impl,
++        len(bounds) - 1,
++        _sol_attn_total_blocks(bounds) if attention_impl == "sol_attn" else 0,
+     )
+-    # Both attention paths stage projected Q during their K/V projection sweep.
+-    q_workspace = torch.zeros_like(attention_workspace)
+-    if attention_impl == "sol_attn":
+-        segment_count = len(bounds) - 1
+-        stats_shape = (core_num, segment_count, workspace_heads, HEAD_DIM)
+-        k_mean_workspace = torch.zeros(
+-            stats_shape, dtype=torch.float32, device=x.device
++    # Every scratch tensor is fully overwritten by the kernel. Reuse is limited
++    # to the normal path because return_intermediates exposes those buffers.
++    cache_workspaces = (
++        not return_intermediates
++        and bool(int(os.environ.get("MINIMAX_H3_REUSE_DIT_WORKSPACES", 1)))
++    )
++    cached = getattr(_DIT_WORKSPACE_CACHE, "entry", None)
++    if cache_workspaces and cached is not None and cached[0] == workspace_key:
++        (
++            k_workspace,
++            v_workspace,
++            attention_workspace,
++            q_workspace,
++            k_mean_workspace,
++            k_variance_workspace,
++            k_second_workspace,
++            k_summary_workspace,
++            v_summary_workspace,
++            adaln_workspace,
++            residual_workspace,
++            attention_output,
++            mlp_workspace,
++            ffn_workspace,
++        ) = cached[1]
++    else:
++        kv_workspace_shape = (core_num, workspace_heads, token_count, HEAD_DIM)
++        k_workspace = torch.zeros(kv_workspace_shape, dtype=x.dtype, device=x.device)
++        v_workspace = torch.zeros_like(k_workspace)
++        attention_workspace = torch.zeros(
++            (core_num, token_count, workspace_heads, HEAD_DIM),
++            dtype=x.dtype,
++            device=x.device,
+         )
+-        k_variance_workspace = torch.zeros_like(k_mean_workspace)
+-        k_second_workspace = torch.zeros(
+-            (*stats_shape, HEAD_DIM), dtype=x.dtype, device=x.device
++        # Both attention paths stage projected Q during their K/V projection sweep.
++        q_workspace = torch.zeros_like(attention_workspace)
++        if attention_impl == "sol_attn":
++            segment_count = len(bounds) - 1
++            stats_shape = (core_num, segment_count, workspace_heads, HEAD_DIM)
++            k_mean_workspace = torch.zeros(
++                stats_shape, dtype=torch.float32, device=x.device
++            )
++            k_variance_workspace = torch.zeros_like(k_mean_workspace)
++            k_second_workspace = torch.zeros(
++                (*stats_shape, HEAD_DIM), dtype=x.dtype, device=x.device
++            )
++            summary_shape = (
++                core_num,
++                workspace_heads,
++                _sol_attn_total_blocks(bounds),
++                HEAD_DIM,
++            )
++            k_summary_workspace = torch.zeros(
++                summary_shape, dtype=x.dtype, device=x.device
++            )
++            v_summary_workspace = torch.zeros_like(k_summary_workspace)
++        else:
++            k_mean_workspace = None
++            k_variance_workspace = None
++            k_second_workspace = None
++            k_summary_workspace = None
++            v_summary_workspace = None
++        adaln_workspace = torch.zeros(
++            (
++                adaln_input.shape[0],
++                ADALN_MODALITY_COUNT,
++                ADALN_PARAMETER_COUNT,
++                hidden_size,
++            ),
++            dtype=x.dtype,
++            device=x.device,
+         )
+-        summary_shape = (
+-            core_num,
+-            workspace_heads,
+-            _sol_attn_total_blocks(bounds),
+-            HEAD_DIM,
++        residual_workspace = torch.zeros_like(x)
++        attention_output = torch.zeros_like(x)
++        mlp_workspace = torch.zeros_like(x)
++        ffn_workspace = torch.zeros(
++            (token_count, ffn_size), dtype=x.dtype, device=x.device
+         )
+-        k_summary_workspace = torch.zeros(summary_shape, dtype=x.dtype, device=x.device)
+-        v_summary_workspace = torch.zeros_like(k_summary_workspace)
+-    else:
+-        k_mean_workspace = None
+-        k_variance_workspace = None
+-        k_second_workspace = None
+-        k_summary_workspace = None
+-        v_summary_workspace = None
+-    adaln_workspace = torch.zeros(
+-        (
+-            adaln_input.shape[0],
+-            ADALN_MODALITY_COUNT,
+-            ADALN_PARAMETER_COUNT,
+-            hidden_size,
+-        ),
+-        dtype=x.dtype,
+-        device=x.device,
+-    )
+-    residual_workspace = torch.zeros_like(x)
+-    attention_output = torch.zeros_like(x)
+-    mlp_workspace = torch.zeros_like(x)
+-    ffn_workspace = torch.zeros((token_count, ffn_size), dtype=x.dtype, device=x.device)
++        if cache_workspaces:
++            _DIT_WORKSPACE_CACHE.entry = (
++                workspace_key,
++                (
++                    k_workspace,
++                    v_workspace,
++                    attention_workspace,
++                    q_workspace,
++                    k_mean_workspace,
++                    k_variance_workspace,
++                    k_second_workspace,
++                    k_summary_workspace,
++                    v_summary_workspace,
++                    adaln_workspace,
++                    residual_workspace,
++                    attention_output,
++                    mlp_workspace,
++                    ffn_workspace,
++                ),
++            )
+     output = torch.empty_like(x)
+ 
+     ensure_brun_session()
+-- 
+2.34.1
+

@@ -1,0 +1,1348 @@
+{
+ "models": [
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 512, granule 256",
+   "file": "minimax_h3_dit_block_kernel.d193dbcc5f90a7180e56a8fa2fa817e349735f5570cb9c3b5f41fb5036f25be3.compiled.axmodel",
+   "bytes": 2285711
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 768, granule 256",
+   "file": "minimax_h3_dit_block_kernel.c72fb1174153b85b36d3516eba6c9181cd3b790d42d81f2475219bf84e22273d.compiled.axmodel",
+   "bytes": 2649327
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 1024, granule 256",
+   "file": "minimax_h3_dit_block_kernel.706bb1b3471570d161daa6773db8443b2a55de8c29d775bf90617c66d1beec3c.compiled.axmodel",
+   "bytes": 2285651
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 1280, granule 256",
+   "file": "minimax_h3_dit_block_kernel.a666d01ed1effe2b0114238934f606b7708902bab969553dcad4094e58a32116.compiled.axmodel",
+   "bytes": 2649311
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 1536, granule 256",
+   "file": "minimax_h3_dit_block_kernel.e2e116c2620922aaa890b5e528650626538c893ef8533f958981c22a3eafe02f.compiled.axmodel",
+   "bytes": 2285791
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 1792, granule 256",
+   "file": "minimax_h3_dit_block_kernel.a785cc89e79cf38b98b5f3bf6cf311026790e281d59a25f5500288c1aa4731c5.compiled.axmodel",
+   "bytes": 2649299
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 2048, granule 256",
+   "file": "minimax_h3_dit_block_kernel.0df7c4a6f421cc44ae6e792595650e0ad7176fdf55ca397ebd084c729e982cb4.compiled.axmodel",
+   "bytes": 2285651
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 2304, granule 256",
+   "file": "minimax_h3_dit_block_kernel.00357b5ff226503c1ef9aeb95306338b22b2824956172a5e38b85a9660ed878d.compiled.axmodel",
+   "bytes": 2649331
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 2560, granule 256",
+   "file": "minimax_h3_dit_block_kernel.12edbaccf20b116b495490695d4aba3e5fb514ba6421cd9d0119b09ca03fa9b8.compiled.axmodel",
+   "bytes": 2285683
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 2816, granule 256",
+   "file": "minimax_h3_dit_block_kernel.7ba7b1cf9f25e1e2da76a2da6bff0aa9a41bce0870315906b327cf060a1be69a.compiled.axmodel",
+   "bytes": 2649267
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 3072, granule 256",
+   "file": "minimax_h3_dit_block_kernel.eb80f3de54d66f7b3e52ccc7e17d10f1c3ceac120f819345c9a23ac77f5bf45a.compiled.axmodel",
+   "bytes": 2285747
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 3328, granule 256",
+   "file": "minimax_h3_dit_block_kernel.76eead908268d165b6e9ca208f3335f1def439f6e21309c8bb53787d0369f209.compiled.axmodel",
+   "bytes": 2649331
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 3584, granule 256",
+   "file": "minimax_h3_dit_block_kernel.398df748fbce605ab61140195dfd824646db84f3bd34d58dafc94836ca0ce467.compiled.axmodel",
+   "bytes": 2285619
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 3840, granule 256",
+   "file": "minimax_h3_dit_block_kernel.c89af87a452186c1a9c8817324a86dc3d9bac481a5f476f336840a2eb1212200.compiled.axmodel",
+   "bytes": 2649459
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 4096, granule 256",
+   "file": "minimax_h3_dit_block_kernel.d5f566325b71523a116a0be71f4b2fe924f4dafb0008fd7e677224fd99dbcbe2.compiled.axmodel",
+   "bytes": 2285683
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 4352, granule 256",
+   "file": "minimax_h3_dit_block_kernel.f6ebe39933b5a491c8ff7332875f11b4e0f1d7513423c0d89c20a2155f8426f3.compiled.axmodel",
+   "bytes": 2649311
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 4608, granule 256",
+   "file": "minimax_h3_dit_block_kernel.672ef80c8110dc6c03f0108f374d77790d4ef3d879697ed28de67a4981921ec6.compiled.axmodel",
+   "bytes": 2285695
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 5632, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.98c3671780a442b572482a403f56719ef9cbe982a17443f133ce96cdae626960.compiled.axmodel",
+   "bytes": 2386591
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 6656, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.0f099b7651f54773d9fd4a1fd357d974c74f7f484e6e3eed2c5fa6b49ed9e928.compiled.axmodel",
+   "bytes": 2386591
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 7680, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.5d58a5a28214917508913ba17b1d46ec1eca4d89c6deb71f3bdbb30acb5fc50b.compiled.axmodel",
+   "bytes": 2386591
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 8704, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.535f32abaf59441943679bddd681bab75765789a06eee16eddf2104f264f1c2d.compiled.axmodel",
+   "bytes": 2386623
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 9728, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.e4f12f9e557f95a927024b73c1acc8c0536f0faf139e3ca994bd2db75c15a63e.compiled.axmodel",
+   "bytes": 2386655
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 10752, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.96cb357a6e38ce8ba8fbf0d280babcbbec5af005242bc31093154a8afe46e721.compiled.axmodel",
+   "bytes": 2386563
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 11776, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.efb5b5f6d423a5bef3f56100f2b4a050a97b0bfb48bf0366a71d5dbcc338bee5.compiled.axmodel",
+   "bytes": 2386595
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 12800, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.c631506bc0d65dd74693707134438c374f4ebb46d03a8a6a0f108c0206d77a53.compiled.axmodel",
+   "bytes": 2386659
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 13824, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.1933df7b23a7d17c8b571b7195a80bf862c3f141d06fa7ad5e3c4b05f5275906.compiled.axmodel",
+   "bytes": 2386627
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 14848, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.44661b5150b7c8422d5ea13b397092846ecbbf28a29c9dcd318fda4eb6032a9f.compiled.axmodel",
+   "bytes": 2386595
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 15872, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.dc48b5790bc0a7205042b775af53b74e523060c1a8d49ac1016b75cfe11721b4.compiled.axmodel",
+   "bytes": 2386627
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 16640, granule 256",
+   "file": "minimax_h3_dit_block_kernel.2b6ee3331a7b639ed63ed4d53b82cf40c145d1e5c93ec89b70025eb872012fbb.compiled.axmodel",
+   "bytes": 2649457
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 16896, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.a343b52a86fb6d01fa8c767e4ca93ee275e4e17c89d4813675127afcfc9e2424.compiled.axmodel",
+   "bytes": 2386685
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 2560, granule 512",
+   "file": "minimax_h3_dit_block_kernel.4d32a2ed25c7c629de3e781f0f08d12e634707392d8bb92b12785663a97967e0.compiled.axmodel",
+   "bytes": 2285727
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 3072, granule 512",
+   "file": "minimax_h3_dit_block_kernel.aaaef6bbcd0506d020958a2cb673426455dc792323d2228eb707b42ea7ddb919.compiled.axmodel",
+   "bytes": 2285823
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 3584, granule 512",
+   "file": "minimax_h3_dit_block_kernel.a4737cb30a1473b14572a67f00a274f625278d03fdc9fb9950e069ca0166bebb.compiled.axmodel",
+   "bytes": 2285727
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 4096, granule 512",
+   "file": "minimax_h3_dit_block_kernel.2816219ab72b87b64baa3cee38765d7000cbbaf928a4e45bdd3fef5b8d69c540.compiled.axmodel",
+   "bytes": 2285759
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 4608, granule 512",
+   "file": "minimax_h3_dit_block_kernel.a72018190eb89ae2dfd12bf54b412cc70050afbd78fcfacb693390bc3308d473.compiled.axmodel",
+   "bytes": 2285759
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 5120, granule 512",
+   "file": "minimax_h3_dit_block_kernel.1ac099fce3394a609349d9ec9c9a0b8613737552c3fb757b8e1a49d200ff217c.compiled.axmodel",
+   "bytes": 2285759
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 5632, granule 512",
+   "file": "minimax_h3_dit_block_kernel.402e247f3ad0d2d27a48c780c82f251c0931104b13d407835dd867affd1637b4.compiled.axmodel",
+   "bytes": 2285727
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 6144, granule 512",
+   "file": "minimax_h3_dit_block_kernel.dc81144644be89ca28454c2f38567969b2a3f3126a31d484cb702ec59dcc21fb.compiled.axmodel",
+   "bytes": 2285823
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 6656, granule 512",
+   "file": "minimax_h3_dit_block_kernel.2c46f480b614ae1b78a9ef7a4965b6efdf5ca4d3973cf866276fde5d80213e6b.compiled.axmodel",
+   "bytes": 2285759
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 7168, granule 512",
+   "file": "minimax_h3_dit_block_kernel.e21b2b900416821054dd7e3714b625608b173d0864bb3bb10f276d581bba0873.compiled.axmodel",
+   "bytes": 2285759
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 7680, granule 512",
+   "file": "minimax_h3_dit_block_kernel.2a3b4a75df4e4d366aa741ee303706c42ae6295ed777d5f08f5c2a3efb39a500.compiled.axmodel",
+   "bytes": 2285759
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 8192, granule 512",
+   "file": "minimax_h3_dit_block_kernel.90efef15974959a46f72c0707ebc1bdf1bfac995e99bbcfe0a6672644c655988.compiled.axmodel",
+   "bytes": 2285759
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 8704, granule 512",
+   "file": "minimax_h3_dit_block_kernel.c0835330a133f0873f35de9238d21f94149e95121e578e5ba0b575508a20e4ff.compiled.axmodel",
+   "bytes": 2285791
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 9216, granule 512",
+   "file": "minimax_h3_dit_block_kernel.0fd5a7187b1b19e62dd71ed69ce06477011be1d826853518a59c855c4d926e05.compiled.axmodel",
+   "bytes": 2285823
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 9728, granule 512",
+   "file": "minimax_h3_dit_block_kernel.153df0e7d7dbeda40a66d569861d13e32edb438f8ad62746752dcfb04f186b41.compiled.axmodel",
+   "bytes": 2285823
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 10240, granule 512",
+   "file": "minimax_h3_dit_block_kernel.f99f6d86ad1447393fb35e84908fd8ae79f3e5a15981396c5498ab0a05323974.compiled.axmodel",
+   "bytes": 2285795
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 11264, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.131fce1b64063e3afeedfb171c2d111a0a34eb0f7d9ac48cbc6c7abd6ce27a80.compiled.axmodel",
+   "bytes": 2386691
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 12288, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.ada0a70ca152a3dd6636e34379fbd8fed2d9b9dd2f2efc67b3a33587d2345085.compiled.axmodel",
+   "bytes": 2386723
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 13312, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.48dd903c90fb1f058b77b3a6b841d74e50e4fce05f75958a69c4fd53652f4ace.compiled.axmodel",
+   "bytes": 2386723
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 14336, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.580028eeae431f30ce26a1cea45153a7e8ae2b9b9a5c36dce9a9bcd80f9c4585.compiled.axmodel",
+   "bytes": 2386691
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 15360, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.bba66c411a878c28f57ae4617b176233f0d6af50321fc6c6494fe95ba228c6b6.compiled.axmodel",
+   "bytes": 2386755
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 16384, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.8af033fb45e88b2252c658b2ef73fd8c529df8c0d82ce5fbb5e455e205598bf7.compiled.axmodel",
+   "bytes": 2386749
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 17408, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.2ed390003139c64ef4f6d9aaab685890e84f8b3a25b1fc0b477c4b36bd188f7f.compiled.axmodel",
+   "bytes": 2386781
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 18432, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.243202a795f91d2957da71fa201f9d9e8c822aae99300b65095bfc5ecdf89496.compiled.axmodel",
+   "bytes": 2386845
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 19456, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.39b2223bb811856eb87fbe16e73714267df3fc9f26e9bf889fcfa55ba981c098.compiled.axmodel",
+   "bytes": 2386781
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 20480, granule 1024",
+   "file": "minimax_h3_dit_block_kernel.3c02bc3a1786ba33e8c88df4fdc4c2c4a082793f5586d0beda8ab8821bb0b0ec.compiled.axmodel",
+   "bytes": 2386813
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 512, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.5e161abd2d3d59ab0626ddd92874a789bb155f03d25afd471dbee4c12a1aeb21.compiled.axmodel",
+   "bytes": 2528611
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 768, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.df0f35db93d6291dce041f29d4bfef651a30505d0ba843b66af2e61c82d0db93.compiled.axmodel",
+   "bytes": 2917027
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 1024, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.06717abb255969e76326eb640fdd48942fb1829aacb9c1e266ac64d9e93b2d7a.compiled.axmodel",
+   "bytes": 2528647
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 1280, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.1d71575ad3b420ebee6be3c29887a3e30ab81ae24b815b40f0dd5cf8d3ad91de.compiled.axmodel",
+   "bytes": 2916979
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 1536, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.3d85e6c91533c53a0c2a71fb76b38fdd690012857a2493efe6c909c142541e50.compiled.axmodel",
+   "bytes": 2528819
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 1792, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.f1ea397227e463b65ea0db8b74f4ed0419e147a88b0a3795c7f53b01fe3b76d3.compiled.axmodel",
+   "bytes": 2916903
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 2048, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.4051744de8ed378de4309ee8523bf217051a99c066f936758cded3d358c1ac97.compiled.axmodel",
+   "bytes": 2528647
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 2304, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.7371ffc95d8a2ae05f6184f9fcb1f05b6573235a76003424b80117dbd1257787.compiled.axmodel",
+   "bytes": 2916935
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 2560, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.864aee5e0950d85f4b0fadcab7a424dadca25100bdb1ae2864f0dea7bbcbffda.compiled.axmodel",
+   "bytes": 2528647
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 2816, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.8a41a18d98aabc14b2417194e5a8ccc728be58fdd2bfd82184d1971e875ea5b2.compiled.axmodel",
+   "bytes": 2916967
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 3072, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.95c60b8840a5a51a1decc8c36043fbe8d6c3bab978f559a4315a99a3be570088.compiled.axmodel",
+   "bytes": 2528647
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 3328, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.94e20e48b474ea35bb994c0509acc8db6705fb849655aa3cf55a7486dcf73e06.compiled.axmodel",
+   "bytes": 2916935
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 3584, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.2470ee39d1de5061e4506f59a949277926c1a4ff2836a3d712804a39a7d21377.compiled.axmodel",
+   "bytes": 2528615
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 3840, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.a71f3a8dd6fe4edd6214daf79b41b331ceae2f7cd956920b56483bab185bc2de.compiled.axmodel",
+   "bytes": 2917127
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 4096, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.b47796faf43382a086bc2bdd47e3f4f10f83e80afd2cb558898abe10a2b91f10.compiled.axmodel",
+   "bytes": 2528647
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 4352, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.57371fec7483e8e07cfc434173051096c1aeb9e68b6a6ed59092c0391a3e40d2.compiled.axmodel",
+   "bytes": 2916979
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 4608, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.0eb8efb480eab121ca4e16593849af7677fd4a611e96f7b1ee240d3351446bd8.compiled.axmodel",
+   "bytes": 2528659
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 5632, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.de2c7f75688c52685a9948d161c3f5bbdaddaba946c5c8ea1799ccb2f1dc8347.compiled.axmodel",
+   "bytes": 2642691
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 6656, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.ac12623598303d86b5ff07722fe6dd187087afab6b685bd386a8b3db57a4fc2f.compiled.axmodel",
+   "bytes": 2642691
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 7680, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.48eb1f5cb68cee3d8b1de293a1ee9c1f47d90ae884aa82fb8c75d891d2bd293f.compiled.axmodel",
+   "bytes": 2642691
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 8704, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.13dd3215ef658b5804560964401a93c578df3f84b3a31e477769579c6514361a.compiled.axmodel",
+   "bytes": 2642691
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 9728, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.4d51c63915c444f090f0784f882954290e526c19351cfbf3e6ebcde4bbd8951a.compiled.axmodel",
+   "bytes": 2642755
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 10752, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.4fbc4020556a965a75977976469c744e73d95a4ab305235303af4aa241b23395.compiled.axmodel",
+   "bytes": 2642631
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 11776, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.19be3ac5fa7761293224f45a4c2ad7099a12ca84ca751c2a6a4e71e3c7e163dc.compiled.axmodel",
+   "bytes": 2642727
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 12800, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.7d355656b9f0d27c6a77e38981189a0aa803e73d28b3347f75a7a130e5be1d54.compiled.axmodel",
+   "bytes": 2642727
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 13824, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.fd19a4ddc8a7d59fa17d668da50f2623414cb357dc8cd8237f030c393eef466c.compiled.axmodel",
+   "bytes": 2642727
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 14848, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.c59c3e08cc856339a86d391508bfefa2fb2d3abb5b3ddac3aa44a99604a8b214.compiled.axmodel",
+   "bytes": 2642759
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 15872, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.f7dbb25b95be94cfdaa8d95b13afe2bee0f9bff04e65f798c4de63a922a384e6.compiled.axmodel",
+   "bytes": 2642727
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 16640, granule 256, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.9ee9f5b0e8b272d600e34acd21e10e62194508d74e9461f5695a59d69089b14e.compiled.axmodel",
+   "bytes": 2917061
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 16896, granule 1024, LoRA rank 64",
+   "file": "minimax_h3_dit_block_kernel.9d0b62be7fc210a804fffb5244df5b4c8515f1272745887d0132ef2bf42512e6.compiled.axmodel",
+   "bytes": 2642785
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 512, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.4961ed4dab480cb32c8673dbcf2d8cf9404900d58c31c53ca431dae9baa1f1df.compiled.axmodel",
+   "bytes": 2510931
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 768, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.7d448995d04b82452a834a72732ae834e96e48d33d70463a92b51e2a710d2678.compiled.axmodel",
+   "bytes": 2880723
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 1024, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.9489d87bd6a53231969f83e6387dd334ae8102af9251a907766db02a0e7bb791.compiled.axmodel",
+   "bytes": 2510903
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 1280, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.4b5578ed68e661ac3b4b2ba7c4f12b2b22b9d95e1ef25692c5804bc087211b7f.compiled.axmodel",
+   "bytes": 2880663
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 1536, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.f576dfd415af096e950a5f96aab8ecb414d5dfab0345d1008f98a6f67ed0ee01.compiled.axmodel",
+   "bytes": 2511043
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 1792, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.9ac71e20e35afc497348491051afd5203a5166e4b03bb7c403d5db3f2585153c.compiled.axmodel",
+   "bytes": 2880599
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 2048, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.a839c4d57a87bd4a37a2163e6d6266be14ee2a76a4e98cbde2fd9d23161f7904.compiled.axmodel",
+   "bytes": 2510903
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 2304, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.2427ecc483cb830e2a1e2d79cc6e10363689b7241f3baca1d7ea973d5d318237.compiled.axmodel",
+   "bytes": 2880599
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 2560, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.af22a02b045f32831dd98cb07b470d03d5fe25faab76b7f751326bdb3ad5919a.compiled.axmodel",
+   "bytes": 2510967
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 2816, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.8d6976aad1453f2e49e62ee328ff8fa33b30cd2e0c967ef7a95466143b0ce88d.compiled.axmodel",
+   "bytes": 2880567
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 3072, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.13e3d2c802dff6cc0d5c8780e75faa24d365a339ffed838ba2b1545ecd4658cf.compiled.axmodel",
+   "bytes": 2510935
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 3328, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.d0aea045f647999ef6fb1f669d98762b3f9a5213b0c7202c427a8f5d75e60019.compiled.axmodel",
+   "bytes": 2880631
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 3584, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.1a1d299644b870a7ba840e167b5ba408c4cd5a1111927cb36e686c7ba808e960.compiled.axmodel",
+   "bytes": 2510839
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 3840, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.def3e37efab6d70b878d4a743c96746324b52dd5c3cb2438c08c20c0aa7d7e86.compiled.axmodel",
+   "bytes": 2880823
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 4096, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.e1906b9c659fcc4b37cfcf90795acf91015399f4a8ed4c9e924279c17be44125.compiled.axmodel",
+   "bytes": 2510967
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 4352, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.094c5ba3f3cffdff0e694d6780aa8d934d4e5ecbf7de67f67569423d32787947.compiled.axmodel",
+   "bytes": 2880599
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 4608, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.2cb798a7ec484b653fd83ba66faa8618097f00c61d45ac4bc4718ff4c188b5ce.compiled.axmodel",
+   "bytes": 2510979
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 5632, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.fb62f13418d882cb2a1b3ff80c5fe5fdb5ee7cf6b71f58a18d4cbcd020f4a806.compiled.axmodel",
+   "bytes": 2579171
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 6656, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.a47da85e25dfb1548abc9b3394b5313e35a0c42f3a2cbf294f0c6cc8f54468e9.compiled.axmodel",
+   "bytes": 2579139
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 7680, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.de99c97b3ad75516fdd5da54ee1fd65f6e2099b19dc01583a801044d1bfc6376.compiled.axmodel",
+   "bytes": 2579203
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 8704, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.dfa83b57a10df53d6c65aabbc389f00eddfc89a88c13b636d0dc1f355244b367.compiled.axmodel",
+   "bytes": 2579235
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 9728, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.e8e6be5139885b2452803831563a6d1dc618d1b750d41a9073205cd183314544.compiled.axmodel",
+   "bytes": 2579235
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 10752, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.5b73ec502e32d81522cbf430dbc45e0524137c67914aad401e56e36559b33609.compiled.axmodel",
+   "bytes": 2579207
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 11776, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.4fad058dc73194983a424ddf2605e15ae141cc5af1c0389f5b467911cc01b27e.compiled.axmodel",
+   "bytes": 2579239
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 12800, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.b85c9bcd4cb91d2821b004731071a2fb420f7654a50f4cd7ccfeb5a501ccae7f.compiled.axmodel",
+   "bytes": 2579271
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 13824, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.26335ad4e64c7e47084281d6b374d0dfe4ecfa343a70708b2946bf71195780ad.compiled.axmodel",
+   "bytes": 2579271
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 14848, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.0dcd7713cd069ef1e1171154b270a063d1893d609d51cb29eeffd48c7dbbb33e.compiled.axmodel",
+   "bytes": 2579271
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 15872, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.d016bb93ae4bb0e5a0a8271dfb29183313f516d16403ebbe48a3f9ad47457e27.compiled.axmodel",
+   "bytes": 2579303
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 16640, granule 256, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.057f2ddee1e672ad042fe9e59975b21818a41363ad214a124654d573bd4c77d9.compiled.axmodel",
+   "bytes": 2880789
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 16896, granule 1024, LoRA rank 128",
+   "file": "minimax_h3_dit_block_kernel.48aae0d24119325f600176537cad06ed4aebfb84bef0ff677f94c5ab0beaa41c.compiled.axmodel",
+   "bytes": 2579297
+  },
+  {
+   "purpose": "dit-context-proj",
+   "shape": "256-row page",
+   "file": "minimax_h3_context_proj.dcf1ea11107b16319e485bfeff95fa80aba75144ad4452470493068309e8fa42.compiled.axmodel",
+   "bytes": 179299
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 512, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.87042a63223ae3caef9e2373489e9a87e806118929652a61676c9124f7f6b072.compiled.axmodel",
+   "bytes": 120703
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 768, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.0e1ca23571ab82cf58baac269afc0ad184914905a84609b6662390fde49d3777.compiled.axmodel",
+   "bytes": 120703
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 1024, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.1f41771a7b3814fb39538fe865d4ebbb797a9c26df665511c7a986303c710514.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 1280, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.511a5c7f8b87b09c1e007bba04dafcac8a772b4997cb0d2ac8609f093e9c29f9.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 1536, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.bbe9ce45ef77031355e30fef6f9920aac45cf70638e0d7915d9f472f1e36093b.compiled.axmodel",
+   "bytes": 120780
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 1792, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.bf87aa73a00ad57d55c04f79876098b04bdddbb54e07d285afe7a3fa8493660a.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 2048, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.bf44d8168d8c141d5c8126cc09d5d49bd1e3490b982d59b7bcfdcf3791e13e9f.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 2304, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.7af87069f242a46bb05f3abe41554c2c92900bafdf1ee2550baae1f46a26fbc2.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 2560, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.407ceb222ddb97f64034120080bd3a293f5e7dbdc52ab1000210fbe143cbd931.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 2816, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.bad47455c112c6da6d1d22c5ed13e322618ca6d02a17c2657cb6388957d5afeb.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 3072, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.f1570ccf68e9ab4ae1cd841cf8206eb2057c3dd5adf94e2a8f4c48c60eeb223c.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 3328, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.354bcbfc48492a0a2c0d20ec874c39acb9e983e45b2285f7a363d6d76c8c75e5.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 3584, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.f57eb5f3b79eb7a102926f9c27c6e2a2011c744543631336b7dab173ecd0ea86.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 3840, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.4c61df13daf5ee4ad64c2e7805780e260f788820107df7fd71202f89f4e8d6be.compiled.axmodel",
+   "bytes": 120768
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 4096, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.07ce98c9ca994160391e382ea80db4adfc6b6981f442ea6e33a35cca23829efa.compiled.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 4352, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.bd9b03b50634094d34dfd10fba3a2ae725714b1c77007019be5f6c5b87d59131.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 4608, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.27dfe16aa1b4b494618791a75ac56111b75add31f596825c7c10f1fdb8e8bc47.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 5632, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.c95655e935725a77285d243029b22ddbf86db2998ccc6e7b8c7c58d953f08cff.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 6656, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.4c4e64f355026436af96743420dd6164b79d7d9b356eab2ec88b14de2b8a984c.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 7680, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.b22be6bed98fbf45082fb8767e4847dc419a111df566037c311c77b885d9c1f6.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 8704, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.6ac69ee328c42644748ae9b4c5045831a677a6fec2c4fc7e6ac3749dc0d8389c.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 9728, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.908711c8651c394776b60d0c621459a493148b6a627a54eb6acaba471932379a.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 10752, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.18c74bc1f0d804fd689b310d62d3eb9ae953f583c24404e9bb5bb5a362eda016.compiled.axmodel",
+   "bytes": 120653
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 11776, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.e8d3c448e42d868b35fe7bedfbe1d28525c87f866283d89724e7094fb919f39a.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 12800, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.f906b706e8179c1225b9c0cc35628e5e88a38fa0baa55e32bd02452eb1f3725f.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 13824, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.809469803ea1a9f4c0778f61b6d20e63670b270fe911eee5673844510ec4f920.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 14848, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.6995beb304f9d9f10f2bba4b7ec30e75a41588a962e9a63f8f5dae68640ba3ec.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 15872, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.e884afdec5c730a291b0b036354610a02774899daa8e667f456a56cec7dbafb5.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 16640, granule 256",
+   "file": "minimax_h3_image_final_layer_kernel.06d922450333d0723c561ee19d2eb7c85fd422cae693c666e2cc371e908ebc6f.compiled.axmodel",
+   "bytes": 120711
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 16896, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.e0f1af783ba9955f36846557d45b896d11848fa20e1f1b0f9148aca0e341840c.compiled.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 2560, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.155ae9adf94f460b30353c990c05eb9bc09bbae6e0aa3465f40ea86bb6b6e3c8.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 3072, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.c95036f1a938e05698ac2366320f2d95bda682cbf1a8dc9f4f523ea4caf7b338.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 3584, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.992abcd6f9081d7534679034f60d1d76c8c0147a01c9434909271876f2e4c3b6.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 4096, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.7f5c5886866f4acde572df06e77df38d35d03b904812e9b8efb99800689149e4.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 4608, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.9f73e863f47fb95d3451fff53f8a3fec5b5c1da63942811d5265b0c164d73866.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 5120, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.b56005b111bc96c74e81c71ea468ffd90557b7056586cea0ce70d9112685d97d.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 5632, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.c662691a6bfb5d6e69a3c026150e2e68d396e5b7cf2b703aae038c53d4637c19.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 6144, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.ff2273e5da97a03704862e9c75c0a464b8d2e956a5ca0114fa2dbbdd9acaab50.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 6656, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.de47881caa67f82491ab6d81956f26d8857e4290c3df490f6fb75aaf36faef7f.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 7168, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.16e44a08e7d6ce22968ee92bd84e30f08fe977fad072046f6352f33d72bc10d1.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 7680, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.cdc370db79ff60cade310921ff36431f8f16fd4144eda9ff12280a649bb375ac.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 8192, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.659a4b34161894b4897534d3bb4f0f3e1daed76744616ef37a037b760c39bd74.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 8704, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.8eae9ae94665db82325785f53ffd67aff022f27f4927bb611fbef7be303da782.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 9216, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.bf4d06a4d7aca98f4cc711367d9b82212f337c165b63197eb639d42a7d6f4d45.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 9728, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.8c000ba2e71e2c4c2f432e5e253d71699e0a40fd713bab6736305267d6e5d774.compiled.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 10240, granule 512",
+   "file": "minimax_h3_image_final_layer_kernel.6e22e473abe77401ac4712ed797d0e6e1262a6ee3101baa345a4c6acccbe9a7b.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 11264, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.8f1c69eba138f170d34d10d824fcaa15db11f1e6878912b0f38311a7ce1cb87e.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 12288, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.eb637995a7d190e605b3bda55370d588afbf433f7121a95276beeec6be14d28a.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 13312, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.1441ed563bce6bc828f651dd7aa20516b494bfcacc1050cf755ef4e9fa9f0fe2.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 14336, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.2d94fbe9af9fed5fcc31be688c8de6f305439748c72a60265d439ee2a81889e1.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 15360, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.27eb92e2e746b2189c134102afd6d401d080f3f9d75eb38bbd68070243f8de55.compiled.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 16384, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.3d213fad3280a75a38ab18cfa532a64d7fac64ebf15de0ce3065a83313516f7a.compiled.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 17408, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.7a200c552973531c97bfa2cdc67652f9f5c2f2bd0c4a1a659eb5f2b81d49dd9b.compiled.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 18432, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.22d35fa9a7ecd8a1cf4cfe2a08c509f6946ad364a97c8082d0f53d444c73510d.compiled.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 19456, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.d3364db907ce4116911f8bdae1777075503fd630e46a3c02c1589094aa6b66eb.compiled.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 20480, granule 1024",
+   "file": "minimax_h3_image_final_layer_kernel.6489ef1486c4b3a20a4f15dfe4180434b97c4926f9b0392d9c9989ddb04f21b1.compiled.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "512-row refiner buffer",
+   "file": "minimax_h3_token_refiner_kernel.2b5cfc810c388a43ec1ce7137627f3e1e2ba260cfe400793ba2cc211a307d57a.compiled.axmodel",
+   "bytes": 1923155
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "1024-row refiner buffer",
+   "file": "minimax_h3_token_refiner_kernel.8dc8233eca6d01b1a50303be0ce9e40d505a7307dd1d8c7889c5768abe623b4a.compiled.axmodel",
+   "bytes": 1923339
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "1536-row refiner buffer",
+   "file": "minimax_h3_token_refiner_kernel.355b706ca98ac7fc3b3dd86a33f1845c11bfe9e2095f2503bcea65291c71c14d.compiled.axmodel",
+   "bytes": 1924043
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "2048-row refiner buffer",
+   "file": "minimax_h3_token_refiner_kernel.ab3087e4a94168d907f97af4940985b4733c74cf55851cd77704b2236c322745.compiled.axmodel",
+   "bytes": 1923883
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "2560-row refiner buffer",
+   "file": "minimax_h3_token_refiner_kernel.8336be85316cc3487682b1e5c6ca55a0a89826ec9891516074d0c43e55687815.compiled.axmodel",
+   "bytes": 1923915
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "3072-row refiner buffer",
+   "file": "minimax_h3_token_refiner_kernel.3b80c067da55672a95b5eea149ec2e20ba08c5fdda61ad388d483fba38587de6.compiled.axmodel",
+   "bytes": 1923319
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "3584-row refiner buffer",
+   "file": "minimax_h3_token_refiner_kernel.2708447c7814a2b191f836062a1854cbbc94a13b8768afe909336509b49b8dbd.compiled.axmodel",
+   "bytes": 1923255
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "4096-row refiner buffer",
+   "file": "minimax_h3_token_refiner_kernel.b4aee6e36c0ef7fd75b547fa95d484fde622c565e2d4b1c20672a5f0e773dbd6.compiled.axmodel",
+   "bytes": 1923979
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "4608-row refiner buffer",
+   "file": "minimax_h3_token_refiner_kernel.605bd49567ba082e67a60a5ed12904cd8dcf97af4cc009b2a9e43ebc989c5db3.compiled.axmodel",
+   "bytes": 1923819
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "512-row refiner RMSNorm",
+   "file": "minimax_h3_rmsnorm_kernel.d2db1969910ea9ef819666ed86584763dfecfa68a8309cae1896ee62a90df284.compiled.axmodel",
+   "bytes": 35341
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "1024-row refiner RMSNorm",
+   "file": "minimax_h3_rmsnorm_kernel.ef945e1955c914b296ff40db10def0fed87f237746df91509f0dde26dbfdb84a.compiled.axmodel",
+   "bytes": 35362
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "1536-row refiner RMSNorm",
+   "file": "minimax_h3_rmsnorm_kernel.b45324a5294ba51704167c421707601b37dfe63c2913d4ec15398bb7cac50c19.compiled.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "2048-row refiner RMSNorm",
+   "file": "minimax_h3_rmsnorm_kernel.e73ccf3cb7637e55b60d840708edae345e877880d77a36b0e97485075bfa2194.compiled.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "2560-row refiner RMSNorm",
+   "file": "minimax_h3_rmsnorm_kernel.dfc5f4a5b5426249ce367ae9ae29c49679743f5b93e244ae33a5d8c9ae676706.compiled.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "3072-row refiner RMSNorm",
+   "file": "minimax_h3_rmsnorm_kernel.67f365a76720161b55af7ecb0dc87c30c23e55f0bd36e92e1aafaa6632cd8d2e.compiled.axmodel",
+   "bytes": 35342
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "3584-row refiner RMSNorm",
+   "file": "minimax_h3_rmsnorm_kernel.d2626a429200176633ef64c94ac491c26a7ac8d93896058200a2a0cd51c5dfca.compiled.axmodel",
+   "bytes": 35342
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "4096-row refiner RMSNorm",
+   "file": "minimax_h3_rmsnorm_kernel.22c08ffb635f7f589efa27f5678a3ef6c101132706929c64afdf64f159d3ac6a.compiled.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "4608-row refiner RMSNorm",
+   "file": "minimax_h3_rmsnorm_kernel.bf6cd1878afd653b1e6b2fb7194be91f78a94bcb56cff9b53e64d75c740688c9.compiled.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "image-vae-attn-out",
+   "shape": "1 x 261 tokens",
+   "file": "minimax_h3_vit_attn_out.abfd2cd81b3facc85c26fe8d172ba6eb114e13d5d45101659ffd6173291c4366.compiled.axmodel",
+   "bytes": 335317
+  },
+  {
+   "purpose": "image-vae-attn-out",
+   "shape": "5 x 261 tokens",
+   "file": "minimax_h3_vit_attn_out.8d8b8965814a7cbccadc0e37a3af581d6a70a6178f4151c780c048ad1edfe20c.compiled.axmodel",
+   "bytes": 1404341
+  },
+  {
+   "purpose": "image-vae-attn-proj",
+   "shape": "1 x 261 tokens",
+   "file": "minimax_h3_vit_attn_proj.92094bd2cffe5e3275e0280d9cfc2f6649c123fdc13574ef716355672208f420.compiled.axmodel",
+   "bytes": 172103
+  },
+  {
+   "purpose": "image-vae-attn-proj",
+   "shape": "5 x 261 tokens",
+   "file": "minimax_h3_vit_attn_proj.aa1fc34badae9ebccbab49d02e9d94cbaa65e964232dc71933c134a9437f7343.compiled.axmodel",
+   "bytes": 707895
+  },
+  {
+   "purpose": "image-vae-block-ffn",
+   "shape": "1 x 261 tokens",
+   "file": "minimax_h3_vit_block_ffn.7caed68a9ef0bbe309a96dd1a77a3ec7778701efc2c5af94feeb92e96c2d12fc.compiled.axmodel",
+   "bytes": 102729
+  },
+  {
+   "purpose": "image-vae-block-ffn",
+   "shape": "5 x 261 tokens",
+   "file": "minimax_h3_vit_block_ffn.220d24b1867f9e92fd2f696aa1b35a5a04cdd63346ae34923d8d85b15538983e.compiled.axmodel",
+   "bytes": 324641
+  },
+  {
+   "purpose": "image-vae-embed",
+   "shape": "1 x 256 latent tokens",
+   "file": "minimax_h3_vit_embed.af47eefd742ae3ba5055acc2d063a5c166b84044e7a27e5563e9c9e881278929.compiled.axmodel",
+   "bytes": 18539
+  },
+  {
+   "purpose": "image-vae-embed",
+   "shape": "5 x 256 latent tokens",
+   "file": "minimax_h3_vit_embed.64c7d9420d1eba8ca914678232c80063c0772d0535d624bde51e9dcf8df2fe1b.compiled.axmodel",
+   "bytes": 32459
+  },
+  {
+   "purpose": "image-vae-encode",
+   "shape": "256px tile: encoder + quant_conv",
+   "file": "minimax_h3_vae_ref_encode_tile256.axmodel",
+   "bytes": 246060434
+  },
+  {
+   "purpose": "image-vae-final",
+   "shape": "1 x 261 tokens",
+   "file": "minimax_h3_vit_final.0cddae0fd95a81428af74dc23e5d0cb0da16a83b938ddc230a9fccf8dcd54268.compiled.axmodel",
+   "bytes": 26026
+  },
+  {
+   "purpose": "image-vae-final",
+   "shape": "5 x 261 tokens",
+   "file": "minimax_h3_vit_final.0c50012b4011dcc65f8ccea07b8a04fdf87662e809451a7cf5625d9440030ea4.compiled.axmodel",
+   "bytes": 72554
+  },
+  {
+   "purpose": "text-attention-paged",
+   "shape": "256-token page, 32-page KV",
+   "file": "flash_attn_with_kvcache.758491ebc8477c1b6e8b2bb08d5bbca2cfd1312111fc900bd3d9e7c18f679381.compiled.axmodel",
+   "bytes": 2087637
+  },
+  {
+   "purpose": "text-attention-paged-deepstack",
+   "shape": "256-token page, 32-page KV, deepstack addition",
+   "file": "flash_attn_with_kvcache.86de50dd3d7362deb9d073619384e7a01944f383f3c90253e757e7bb9af42d5b.compiled.axmodel",
+   "bytes": 2079325
+  },
+  {
+   "purpose": "text-mlp-paged",
+   "shape": "256-token page",
+   "file": "mlp_kernel.25d8f7f8584b73691f42bc797a44ee98d89920b7aec91980c224e6cfed0fc2a5.compiled.axmodel",
+   "bytes": 807682
+  },
+  {
+   "purpose": "text-vocab-embedding-paged",
+   "shape": "256-token page",
+   "file": "vocab_embedding_kernel.1baa3645933e671f62d64e8f1195affbf84d31887e1daf12154e1d21034ffb4a.compiled.axmodel",
+   "bytes": 36242
+  },
+  {
+   "purpose": "vision-vit-attn",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit_attn_cap5120.axmodel",
+   "bytes": 158078
+  },
+  {
+   "purpose": "vision-vit-attn",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit_attn_cap8192.axmodel",
+   "bytes": 158078
+  },
+  {
+   "purpose": "vision-vit-attn",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit_attn_cap12800.axmodel",
+   "bytes": 158079
+  },
+  {
+   "purpose": "vision-vit-embed",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit_embed_cap5120.axmodel",
+   "bytes": 76373
+  },
+  {
+   "purpose": "vision-vit-embed",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit_embed_cap8192.axmodel",
+   "bytes": 76373
+  },
+  {
+   "purpose": "vision-vit-embed",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit_embed_cap12800.axmodel",
+   "bytes": 76374
+  },
+  {
+   "purpose": "vision-vit-merge",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit_merge_cap5120.axmodel",
+   "bytes": 342119
+  },
+  {
+   "purpose": "vision-vit-merge",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit_merge_cap8192.axmodel",
+   "bytes": 342119
+  },
+  {
+   "purpose": "vision-vit-merge",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit_merge_cap12800.axmodel",
+   "bytes": 342119
+  },
+  {
+   "purpose": "vision-vit-merge-ds",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit_merge_ds_cap5120.axmodel",
+   "bytes": 343015
+  },
+  {
+   "purpose": "vision-vit-merge-ds",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit_merge_ds_cap8192.axmodel",
+   "bytes": 343015
+  },
+  {
+   "purpose": "vision-vit-merge-ds",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit_merge_ds_cap12800.axmodel",
+   "bytes": 343015
+  },
+  {
+   "purpose": "vision-vit-post",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit_post_cap5120.axmodel",
+   "bytes": 276507
+  },
+  {
+   "purpose": "vision-vit-post",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit_post_cap8192.axmodel",
+   "bytes": 276507
+  },
+  {
+   "purpose": "vision-vit-post",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit_post_cap12800.axmodel",
+   "bytes": 276508
+  },
+  {
+   "purpose": "vision-vit-pre",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit_pre_cap5120.axmodel",
+   "bytes": 149833
+  },
+  {
+   "purpose": "vision-vit-pre",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit_pre_cap8192.axmodel",
+   "bytes": 136873
+  },
+  {
+   "purpose": "vision-vit-pre",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit_pre_cap12800.axmodel",
+   "bytes": 136876
+  }
+ ]
+}

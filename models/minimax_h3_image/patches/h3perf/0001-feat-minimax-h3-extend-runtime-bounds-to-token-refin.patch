@@ -1,0 +1,741 @@
+From c57d486ea7e8e3471e20a99adf6fc7840c4f0a01 Mon Sep 17 00:00:00 2001
+From: lijun <lijun02@axera-tech.com>
+Date: Thu, 19 Nov 2026 16:29:37 +0800
+Subject: [PATCH 01/14] feat(minimax-h3): extend runtime bounds to token
+ refiner
+
+Support runtime cu_seqlens packing in the token-refiner block and broaden
+real-shape runtime coverage. The refiner kernel now carries the prepared-Q
+workspace required by the dense runtime sweep, its launcher validates the
+three-element device tensor, and both CRUN/BRUN gates cover a non-512-aligned
+valid prefix with an aligned physical tail.
+
+Reduced 512/1,024-token DiT runtime gates now run in both modes and compare
+only the valid prefix. BRUN wrappers print the exact AXModel cache path so
+performance replay no longer selects a model by cache mtime.
+
+Update board-test guidance to require real stimulus replay with -i/-o/-l,
+record the exact model path, use the shorter -r 3 performance sample, and
+document Sol-Attn real-input plus 85%-sparsity tau requirements.
+---
+ .../benchmark-axcl-model-latency/SKILL.md     |   8 +-
+ .../run-minimax-h3-board-tests/SKILL.md       |  28 +-
+ .../references/runtime-bounds-and-perf.md     | 122 +++++++++
+ .../sgl_kernel_axera/minimax_h3/kernels.py    |  31 ++-
+ .../minimax_h3/test_minimax_h3_real_shapes.py | 259 ++++++++++++++++--
+ 5 files changed, 415 insertions(+), 33 deletions(-)
+ create mode 100644 .agents/skills/run-minimax-h3-board-tests/references/runtime-bounds-and-perf.md
+
+diff --git a/.agents/skills/benchmark-axcl-model-latency/SKILL.md b/.agents/skills/benchmark-axcl-model-latency/SKILL.md
+index 67abfcb513..ee90d83a93 100644
+--- a/.agents/skills/benchmark-axcl-model-latency/SKILL.md
++++ b/.agents/skills/benchmark-axcl-model-latency/SKILL.md
+@@ -105,11 +105,11 @@ Preserve the user-requested repeat count. A typical short sample is:
+ ```bash
+ set -o pipefail
+ MODEL=/absolute/path/to/model.compiled.axmodel
+-LOG=/board-local/path/model_axcl_run_model_r10.log
++LOG=/board-local/path/model_axcl_run_model_r3.log
+ 
+ timeout 600 "$AXCL_RUN_MODEL" \
+   -m "$MODEL" \
+-  -r 10 \
++  -r 3 \
+   2>&1 | tee "$LOG"
+ rc=${PIPESTATUS[0]}
+ ```
+@@ -121,8 +121,8 @@ the warmup or repeat count when comparing results.
+ 
+ For a more stable standalone latency measurement, increase the repeat count only after estimating
+ the total wall time from a short run. Time-consuming canonical kernels should normally keep
+-`-r 10`; a count such as 100 is suitable only for fast models or when the user explicitly accepts
+-the resulting duration. Label `-r 10` results as a short sample, not a percentile benchmark; this
++`-r 3`; a count such as 100 is suitable only for fast models or when the user explicitly accepts
++the resulting duration. Label `-r 3` results as a short sample, not a percentile benchmark; this
+ tool prints median and percentiles only when it has enough samples.
+ 
+ ## Report the Statistics
+diff --git a/.agents/skills/run-minimax-h3-board-tests/SKILL.md b/.agents/skills/run-minimax-h3-board-tests/SKILL.md
+index 7037fc4093..6c69dd8afe 100644
+--- a/.agents/skills/run-minimax-h3-board-tests/SKILL.md
++++ b/.agents/skills/run-minimax-h3-board-tests/SKILL.md
+@@ -41,6 +41,28 @@ Read the reference matching the current step:
+   logs, and cache locations.
+ - `references/debug-and-collaboration.md` — failure triage, artifact collection, and the
+   main-agent/subagent division of responsibility.
++- `references/runtime-bounds-and-perf.md` — the required BRUN replay procedure for runtime
++  `cu_seqlens` cases and board-performance measurement, plus Sol-Attn board-test requirements.
++
++## Runtime-bounds and performance gates
++
++For a real-shape runtime `cu_seqlens` case such as
++`test_real_shape_dit_block_runtime_cu_seqlens_brun`, do not infer the AXModel from cache-file
++mtime and do not benchmark a bare `axcl_run_model -m <model>` run. That replay does not provide
++the test's real tensors (including the runtime `[0, valid_len, token_count]` bounds), so its
++latency is not attributable to the tested case.
++
++Use the procedure in `references/runtime-bounds-and-perf.md`:
++
++1. run the BRUN test with `MINIMAX_H3_DUMP_STIMULUS` set to a board-local directory;
++2. read the exact AXModel path from the test's `BRUN model=...` log line;
++3. replay that model with `-i <stimulus>/input -o <stimulus>/output -l <stimulus>/list.txt`;
++4. report only that replay's `min/max/avg` as the case's whole-model board latency.
++
++For Sol-Attn board tests, the same real-input principle applies and the routing threshold must be
++configured to the intended operating point: use the test case's real input data and adjust `tau`
++so the sparse rate is approximately 85%. Do not validate Sol-Attn performance with zero/default
++inputs or a tau value that produces a different sparsity.
+ 
+ ## Execution order
+ 
+@@ -68,8 +90,10 @@ Read the reference matching the current step:
+ 6. Run the RMSNorm BRUN smoke test first.
+ 7. For a scheduler or DiT change, run the reduced 1,024-token DiT test before the canonical
+    real-shape DiT test.
+-8. Only after the targeted tests pass, run the full 12-test real-shape file.
+-9. Confirm our test wrapper, timeout, and pytest processes have exited and that AXCL reports no
++8. For a runtime-bounds or performance request, follow
++   `references/runtime-bounds-and-perf.md` after the targeted BRUN test passes.
++9. Only after the targeted tests pass, run the full 12-test real-shape file.
++10. Confirm our test wrapper, timeout, and pytest processes have exited and that AXCL reports no
+    process owned by this test.
+ 
+ ## Safety and resource rules
+diff --git a/.agents/skills/run-minimax-h3-board-tests/references/runtime-bounds-and-perf.md b/.agents/skills/run-minimax-h3-board-tests/references/runtime-bounds-and-perf.md
+new file mode 100644
+index 0000000000..60d091840a
+--- /dev/null
++++ b/.agents/skills/run-minimax-h3-board-tests/references/runtime-bounds-and-perf.md
+@@ -0,0 +1,122 @@
++# Runtime-bounds replay and performance measurement
++
++This reference owns the common mistakes made when measuring a MiniMax-H3 BRUN case with
++`axcl_run_model`, especially real-shape runtime `cu_seqlens` cases. Follow it for
++`test_minimax_h3_real_shapes.py::test_real_shape_dit_block_runtime_cu_seqlens_brun` and any
++similar runtime-bounds test.
++
++## Correct runtime-bounds procedure
++
++### 1. Run the BRUN test and dump its real stimulus
++
++Use the normal board environment from `board-commands.md`, set
++`MINIMAX_H3_DUMP_STIMULUS`, and run the target test:
++
++```bash
++export MINIMAX_H3_DUMP_STIMULUS=<isolated-home>/minimax_h3_runtime_stimulus
++export PERF_NO_REF=1
++
++timeout 3600 "$PYTHON" -m pytest -vv -s -p no:cacheprovider \
++  "$TEST::test_real_shape_dit_block_runtime_cu_seqlens_brun" \
++  2>&1 | tee "$HOME/minimax_h3_real_dit_block_runtime_cu_seqlens_brun.log"
++```
++
++`PERF_NO_REF=1` skips expensive CPU reference generation when only the compiled model and
++stimulus are needed. Keep it unset when a numerical validation is also required.
++
++The test prints a line such as:
++
++```text
++dense_fp8_runtime_cu_seqlens: dumped 30 runtime stimulus inputs to <dir> (list=<dir>/list.txt)
++```
++
++Verify that the dump contains all model inputs, including the small runtime bounds tensor:
++
++```bash
++STIMULUS=<isolated-home>/minimax_h3_runtime_stimulus/dense_fp8_runtime_cu_seqlens
++test -s "$STIMULUS/input/0/sequence_bounds.bin"
++test -s "$STIMULUS/list.txt"
++```
++
++For the canonical real-shape DiT runtime case, `sequence_bounds.bin` encodes the INT32
++little-endian values `[0, 38233, 38400]`.
++
++### 2. Identify the exact AXModel
++
++Do not select the newest `.compiled.axmodel` by mtime. Multiple kernels and source revisions can
++share the same cache directory, and mtime cannot prove model identity.
++
++The test must print the builder's actual cache key path:
++
++```text
++real_shape_dit_block_dense_fp8_runtime_cu_seqlens_brun:
++BRUN model=<cache>/minimax_h3_dit_block_kernel.<hash>.compiled.axmodel
++```
++
++Use that exact path as `MODEL`. If the log has no `BRUN model=` line, obtain the path from
++`builder._cache_model_path(builder._cache_key)` in a bounded diagnostic; do not guess.
++
++### 3. Replay with the test's real inputs
++
++`axcl_run_model` requires all three replay folders to be supplied together. A bare `-m` replay,
++or a command with `-i`/`-l` but no `-o`, is invalid for this measurement:
++
++```bash
++set -o pipefail
++MODEL=<exact-path-from-test-log>.compiled.axmodel
++STIMULUS=<isolated-home>/minimax_h3_runtime_stimulus/dense_fp8_runtime_cu_seqlens
++LOG="$HOME/minimax_h3_runtime_bounds_axcl_r3.log"
++
++rm -rf "$STIMULUS/output/0"
++mkdir -p "$STIMULUS/output/0"
++
++timeout 600 "$AXCL_RUN_MODEL" \
++  -m "$MODEL" \
++  -i "$STIMULUS/input" \
++  -o "$STIMULUS/output" \
++  -l "$STIMULUS/list.txt" \
++  -r 3 \
++  2>&1 | tee "$LOG"
++rc=${PIPESTATUS[0]}
++```
++
++The standard MiniMax-H3 performance sample uses `-r 3`. Preserve a different repeat count only
++when the user explicitly requests it. These are short samples, not percentile benchmarks.
++
++### 4. Report and verify
++
++Report the replay's printed `min/max/avg`, the exact model and stimulus paths, repeat count,
++warmup count, and log path. The values are whole-model execution latency; `axcl_run_model`
++does not provide an internal per-kernel breakdown.
++
++Afterward, confirm the replay process exited and left no AXCL process owned by this invocation.
++
++## Invalid measurement patterns
++
++- Bare replay:
++
++  ```bash
++  axcl_run_model -m "$MODEL" -r 10
++  ```
++
++  This uses replay-generated/default inputs, not the test's real tensors. It can produce a
++  plausible but unrelated latency.
++
++- Selecting the newest cache file by mtime instead of reading `BRUN model=...`.
++- Comparing a replay without `-o` or without all of `-i`, `-o`, and `-l`.
++- Treating `PERF_NO_REF=1` output as a numerical validation; it only skips the reference.
++
++## Sol-Attn board-test requirements
++
++Standalone Sol-Attn validation and performance work uses `test_minimax_h3_attention.py`.
++
++Before treating a Sol-Attn board run as representative:
++
++1. Feed the test case's real input data, not zero-filled/default replay inputs.
++2. Adjust the test's `tau` value so the sparse rate is approximately 85%.
++3. Record the configured `tau`, observed sparse rate, exact test node, model, and log path.
++4. Do not compare Sol-Attn against dense using a tau value that produces a materially different
++   sparsity; the comparison must hold the sparse-rate operating point fixed.
++
++The same replay principles apply: identify the exact AXModel, dump/reuse real inputs, and use
++`-i`, `-o`, and `-l` together for any `axcl_run_model` performance replay.
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+index 8490f972e1..f451ef299a 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+@@ -14,6 +14,7 @@ import numpy as np
+ import torch
+ 
+ import axnn.dsl as ax
++from axnn.dsl import util
+ from axnn.dsl import parallel as axd
+ from sgl_kernel_axera.runtime import ensure_brun_session
+ from .sol_attn_kernel import SOL_ATTN_DEFAULT_TAU
+@@ -1119,8 +1120,9 @@ def minimax_h3_token_refiner_kernel(
+     residual_workspace,
+     mlp_workspace,
+     ffn_workspace,
++    q_workspace,
+     output,
+-    sequence_bounds: Sequence[int],
++    sequence_bounds: Sequence[int] | torch.Tensor,
+ ):
+     """Record one standard pre-norm token-refiner block without AdaLN or RoPE."""
+     core_id = ax.program_id(0)
+@@ -1138,6 +1140,13 @@ def minimax_h3_token_refiner_kernel(
+ 
+     norm1 = ax.dsl.load(norm1_weight)
+     norm2 = ax.dsl.load(norm2_weight)
++    # Public callers pass a host sequence or the already validated runtime
++    # [0, valid_len, token_count] tensor. Only host sequences are checked here;
++    # tracing converts tensors to DslTensor before this point, and the dense
++    # attention implementation identifies the runtime path by its [3] shape.
++    if not isinstance(sequence_bounds, (torch.Tensor, util.DslTensor)):
++        assert sequence_bounds[0] == 0
++        assert sequence_bounds[-1] == token_count
+     positions = ax.dsl.zeros((token_count, POSITION_LANES), dtype=ax.int32)
+     (
+         attention_output,
+@@ -1158,6 +1167,7 @@ def minimax_h3_token_refiner_kernel(
+         attention_output,
+         sequence_bounds,
+         False,
++        q_workspace,
+         input_norm=norm1,
+     )
+     _publish_for_readers(attention_output, core_num)
+@@ -1685,9 +1695,9 @@ def run_minimax_h3_dit_block(
+         shift_msa = scale_msa = gate_msa = None
+         shift_mlp = scale_mlp = gate_mlp = None
+ 
+-    runtime_bounds = (
+-        isinstance(cu_seqlens, torch.Tensor) and tuple(cu_seqlens.shape) == (3,)
+-    )
++    runtime_bounds = isinstance(cu_seqlens, torch.Tensor) and tuple(
++        cu_seqlens.shape
++    ) == (3,)
+     if runtime_bounds:
+         # Runtime packing: ``[0, valid_len, token_count]`` on device. The dense
+         # attention path reads ``valid_len`` at run time and masks the trailing
+@@ -2097,10 +2107,13 @@ def run_minimax_h3_token_refiner(
+         raise ValueError("token-refiner MLP weight shapes are invalid")
+     if core_num <= 0 or hidden % core_num or ffn_size % core_num:
+         raise ValueError("core_num must divide hidden and ffn sizes")
+-    bounds = _normalize_bounds(
+-        cu_seqlens.tolist() if isinstance(cu_seqlens, torch.Tensor) else cu_seqlens,
+-        token_count,
+-    )
++    if isinstance(cu_seqlens, torch.Tensor) and tuple(cu_seqlens.shape) == (3,):
++        bounds = _validate_runtime_cu_seqlens(cu_seqlens, token_count)
++    else:
++        bounds = _normalize_bounds(
++            cu_seqlens.tolist() if isinstance(cu_seqlens, torch.Tensor) else cu_seqlens,
++            token_count,
++        )
+     workspace_heads = (HEAD_CNT + core_num - 1) // core_num
+     kv_workspace_shape = (core_num, workspace_heads, token_count, HEAD_DIM)
+     k_workspace = torch.zeros(kv_workspace_shape, dtype=x.dtype, device=x.device)
+@@ -2114,6 +2127,7 @@ def run_minimax_h3_token_refiner(
+     residual_workspace = torch.zeros_like(x)
+     mlp_workspace = torch.zeros_like(x)
+     ffn_workspace = torch.zeros((token_count, ffn_size), dtype=x.dtype, device=x.device)
++    q_workspace = torch.zeros_like(attention_workspace)
+     output = torch.empty_like(x)
+     ensure_brun_session()
+     minimax_h3_token_refiner_kernel[core_num](
+@@ -2133,6 +2147,7 @@ def run_minimax_h3_token_refiner(
+         residual_workspace,
+         mlp_workspace,
+         ffn_workspace,
++        q_workspace,
+         output,
+         bounds,
+     )
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py
+index ffd0ccffaa..82c63ee2f1 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py
+@@ -45,6 +45,8 @@ RUNTIME_TOKENS = (USED_ROWS + 511) // 512 * 512
+ SEQUENCE_BOUNDS = (0, USED_ROWS, TOKENS)
+ REDUCED_TOKENS = 1024
+ REDUCED_TOKENS_512 = 512
++REDUCED_RUNTIME_VALID_TOKENS_512 = 313
++REDUCED_RUNTIME_VALID_TOKENS_1024 = 1000
+ DIT_BLOCK_CASES = (
+     pytest.param("dense", "bf16", id="dense"),
+     pytest.param("dense", "mxfp8", id="dense-mxfp8"),
+@@ -443,8 +445,14 @@ def _token_refiner_reference(
+     out_weight,
+     fc1_weight,
+     fc2_weight,
++    bounds=None,
+ ):
+     tokens = x.shape[0]
++    if bounds is None:
++        bounds = (0, tokens)
++    valid_tokens = bounds[1]
++    x = x[:valid_tokens]
++    tokens = valid_tokens
+     query, key, value = (
+         (_rmsnorm_reference(x, norm1_weight) @ qkv_weight.T)
+         .reshape(tokens, 3, MODULE.HEAD_CNT, HEAD_DIM)
+@@ -488,6 +496,14 @@ def _print_build_metrics(builder, name):
+     )
+ 
+ 
++def _print_brun_model_path(builder, name):
++    """Record the exact AXModel used by a BRUN test for replay benchmarks."""
++    if builder.run_mode is not ax.RunMode.BRUN:
++        return
++    model_path = builder._cache_model_path(builder._cache_key)
++    print(f"{name}: BRUN model={model_path}")
++
++
+ def _assert_streamed_accuracy(name, got, expected, *, atol, rtol):
+     absolute_sum = 0.0
+     element_count = 0
+@@ -597,6 +613,12 @@ def test_t2va_default_five_second_real_shape_contract():
+     assert SEQUENCE_BOUNDS == (0, 38233, 38272)
+     assert RUNTIME_TOKENS == 38400
+     assert RUNTIME_TOKENS % 512 == 0
++    assert 0 < REDUCED_RUNTIME_VALID_TOKENS_1024 < REDUCED_TOKENS
++    assert REDUCED_RUNTIME_VALID_TOKENS_1024 % 512 != 0
++    assert 0 < REDUCED_RUNTIME_VALID_TOKENS_512 < REDUCED_TOKENS_512
++    assert REDUCED_RUNTIME_VALID_TOKENS_512 % 512 != 0
++    assert REDUCED_TOKENS % 512 == 0
++    assert REDUCED_TOKENS_512 % 512 == 0
+ 
+ 
+ def test_real_shape_time_projection_crun():
+@@ -820,6 +842,7 @@ def _run_real_shape_dit_block_brun(
+             rtol=0.15 if attention_impl == "sol_attn" else 0.12,
+         )
+     _assert_build(builder)
++    _print_brun_model_path(builder, f"real_shape_dit_block_{case_name}_{mode_label}")
+ 
+ 
+ @pytest.mark.parametrize(("attention_impl", "weight_format"), DIT_BLOCK_CASES)
+@@ -837,18 +860,24 @@ def test_real_shape_dit_block_runtime_cu_seqlens_brun():
+     _run_real_shape_dit_block_brun("dense", "fp8", runtime_cu_seqlens=True)
+ 
+ 
+-def _run_reduced1024_dit_block(attention_impl, run_mode, weight_format="bf16"):
++def _run_reduced1024_dit_block(
++    attention_impl, run_mode, weight_format="bf16", runtime_cu_seqlens=False
++):
+     assert attention_impl in {"dense", "sol_attn"}
+     assert weight_format in {"bf16", "mxfp8", "fp8"}
++    if runtime_cu_seqlens:
++        assert attention_impl == "dense"
+     _skip_unless_real_shape_run_mode(run_mode)
+ 
+     _seed_all()
+-    x = _random_bf16(REDUCED_TOKENS, HIDDEN, scale=0.2)
++    token_count = REDUCED_TOKENS
++    valid_tokens = REDUCED_RUNTIME_VALID_TOKENS_1024
++    x = _random_bf16(token_count, HIDDEN, scale=0.2)
+     adaln_input = torch.nn.functional.silu(
+         torch.randn(TIMESTEP_COUNT, TIME_WIDTH) * 0.2
+     ).bfloat16()
+     combined_indices = torch.randint(
+-        0, BLOCK_PLAN_ROWS, (REDUCED_TOKENS,), dtype=torch.int64
++        0, BLOCK_PLAN_ROWS, (token_count,), dtype=torch.int64
+     )
+     norm1_weight = _random_bf16(HIDDEN, scale=0.2)
+     norm2_weight = _random_bf16(HIDDEN, scale=0.2)
+@@ -904,13 +933,19 @@ def _run_reduced1024_dit_block(attention_impl, run_mode, weight_format="bf16"):
+     )
+     if weight_format in {"mxfp8", "fp8"}:
+         _assert_weights_nonzero((qkv_scale, out_scale, fc1_scale, fc2_scale))
+-    rope_cache = _real_rope_cache(REDUCED_TOKENS)
+-    bounds = (0, REDUCED_TOKENS)
++    rope_cache = _real_rope_cache(token_count)
+     case_name = (
+         attention_impl
+         if weight_format == "bf16"
+         else f"{attention_impl}_{weight_format}"
+     )
++    if runtime_cu_seqlens:
++        case_name = f"{case_name}_runtime_cu_seqlens"
++        # Non-512-aligned valid prefix plus a 512-aligned physical tail, so the
++        # dense runtime path must mask the padding rows of its final K/V block.
++        bounds = torch.tensor([0, valid_tokens, token_count], dtype=torch.int32)
++    else:
++        bounds = (0, token_count)
+     perf_no_ref = _perf_no_ref_enabled()
+ 
+     def build_reference():
+@@ -987,31 +1022,38 @@ def _run_reduced1024_dit_block(attention_impl, run_mode, weight_format="bf16"):
+     )
+     assert attention_output.shape == x.shape
+     assert attention_residual.shape == x.shape
+-    assert ffn_workspace.shape == (REDUCED_TOKENS, FFN_WIDTH)
++    assert ffn_workspace.shape == (token_count, FFN_WIDTH)
+     mode_label = _run_mode_label()
+     if not perf_no_ref:
++        # Runtime padding rows are undefined. The block contract is that a
++        # dynamic-bounds caller consumes only the valid prefix.
++        valid_rows = valid_tokens if runtime_cu_seqlens else token_count
+         _assert_streamed_accuracy(
+             f"reduced1024_dit_attention_intermediate_{case_name}_{mode_label}",
+-            attention_output,
+-            expected_attention,
++            attention_output[:valid_rows],
++            expected_attention[:valid_rows],
+             atol=0.12,
+             rtol=0.05,
+         )
+         _assert_streamed_accuracy(
+             f"reduced1024_dit_attention_residual_{case_name}_{mode_label}",
+-            attention_residual,
+-            expected_residual,
++            attention_residual[:valid_rows],
++            expected_residual[:valid_rows],
+             atol=0.12,
+             rtol=0.05,
+         )
+         _assert_streamed_accuracy(
+             f"reduced1024_dit_block_{case_name}_{mode_label}",
+-            output,
+-            expected,
++            output[:valid_rows],
++            expected[:valid_rows],
+             atol=0.08 if attention_impl == "sol_attn" else 0.04,
+             rtol=0.15 if attention_impl == "sol_attn" else 0.12,
+         )
+     _assert_build(builder)
++    _print_brun_model_path(
++        builder,
++        f"reduced1024_dit_block_{case_name}_{_run_mode_label()}",
++    )
+ 
+ 
+ @pytest.mark.parametrize(("attention_impl", "weight_format"), DIT_BLOCK_CASES)
+@@ -1024,6 +1066,25 @@ def test_reduced1024_dit_block_brun(attention_impl, weight_format):
+     _run_reduced1024_dit_block(attention_impl, ax.RunMode.BRUN, weight_format)
+ 
+ 
++def test_reduced1024_dit_block_runtime_cu_seqlens_crun():
++    """Validate reduced dense DiT CRUN with runtime 3-element bounds.
++
++    The valid 1,000-token prefix is non-512-aligned while the physical tensor
++    remains 1,024 tokens, exercising the runtime tail mask without paying for
++    the full real-shape input.
++    """
++    _run_reduced1024_dit_block(
++        "dense", ax.RunMode.CRUN, "bf16", runtime_cu_seqlens=True
++    )
++
++
++def test_reduced1024_dit_block_runtime_cu_seqlens_brun():
++    """Validate reduced dense DiT BRUN with runtime 3-element bounds."""
++    _run_reduced1024_dit_block(
++        "dense", ax.RunMode.BRUN, "bf16", runtime_cu_seqlens=True
++    )
++
++
+ def test_real_shape_embedding_crun():
+     _skip_unless_real_shape_enabled()
+ 
+@@ -1069,18 +1130,24 @@ def test_real_shape_embedding_crun():
+     _assert_build(builder)
+ 
+ 
+-def _run_reduced512_dit_block(attention_impl, run_mode, weight_format="bf16"):
++def _run_reduced512_dit_block(
++    attention_impl, run_mode, weight_format="bf16", runtime_cu_seqlens=False
++):
+     assert attention_impl in {"dense", "sol_attn"}
+     assert weight_format in {"bf16", "mxfp8", "fp8"}
++    if runtime_cu_seqlens:
++        assert attention_impl == "dense"
+     _skip_unless_real_shape_run_mode(run_mode)
+ 
+     _seed_all()
+-    x = _random_bf16(REDUCED_TOKENS_512, HIDDEN, scale=0.2)
++    token_count = REDUCED_TOKENS_512
++    valid_tokens = REDUCED_RUNTIME_VALID_TOKENS_512
++    x = _random_bf16(token_count, HIDDEN, scale=0.2)
+     adaln_input = torch.nn.functional.silu(
+         torch.randn(TIMESTEP_COUNT, TIME_WIDTH) * 0.2
+     ).bfloat16()
+     combined_indices = torch.randint(
+-        0, BLOCK_PLAN_ROWS, (REDUCED_TOKENS_512,), dtype=torch.int64
++        0, BLOCK_PLAN_ROWS, (token_count,), dtype=torch.int64
+     )
+     norm1_weight = _random_bf16(HIDDEN, scale=0.2)
+     norm2_weight = _random_bf16(HIDDEN, scale=0.2)
+@@ -1136,13 +1203,19 @@ def _run_reduced512_dit_block(attention_impl, run_mode, weight_format="bf16"):
+     )
+     if weight_format in {"mxfp8", "fp8"}:
+         _assert_weights_nonzero((qkv_scale, out_scale, fc1_scale, fc2_scale))
+-    rope_cache = _real_rope_cache(REDUCED_TOKENS_512)
+-    bounds = (0, REDUCED_TOKENS_512)
++    rope_cache = _real_rope_cache(token_count)
+     case_name = (
+         attention_impl
+         if weight_format == "bf16"
+         else f"{attention_impl}_{weight_format}"
+     )
++    if runtime_cu_seqlens:
++        case_name = f"{case_name}_runtime_cu_seqlens"
++        # A non-512-aligned valid prefix with a 512-token physical tail. The
++        # dense runtime path must mask the padding rows in the final K/V block.
++        bounds = torch.tensor([0, valid_tokens, token_count], dtype=torch.int32)
++    else:
++        bounds = (0, token_count)
+     perf_no_ref = _perf_no_ref_enabled()
+     if perf_no_ref:
+         print(
+@@ -1205,14 +1278,21 @@ def _run_reduced512_dit_block(attention_impl, run_mode, weight_format="bf16"):
+         attention_impl=attention_impl,
+     )
+     if not perf_no_ref:
++        # Runtime padding rows are undefined: dynamic-bounds callers consume
++        # only the valid prefix.
++        valid_rows = valid_tokens if runtime_cu_seqlens else token_count
+         _assert_streamed_accuracy(
+             f"reduced512_dit_block_{case_name}_{_run_mode_label()}",
+-            output,
+-            expected,
++            output[:valid_rows],
++            expected[:valid_rows],
+             atol=0.08 if attention_impl == "sol_attn" else 0.04,
+             rtol=0.15 if attention_impl == "sol_attn" else 0.12,
+         )
+     _assert_build(builder)
++    _print_brun_model_path(
++        builder,
++        f"reduced512_dit_block_{case_name}_{_run_mode_label()}",
++    )
+ 
+ 
+ @pytest.mark.parametrize(("attention_impl", "weight_format"), DIT_BLOCK_CASES)
+@@ -1225,6 +1305,20 @@ def test_reduced512_dit_block_brun(attention_impl, weight_format):
+     _run_reduced512_dit_block(attention_impl, ax.RunMode.BRUN, weight_format)
+ 
+ 
++def test_reduced512_dit_block_runtime_cu_seqlens_crun():
++    """Validate the reduced dense DiT CRUN with runtime 3-element bounds.
++
++    The 313-token valid prefix is deliberately non-512-aligned while the
++    physical tensor is 512 tokens, so the final K/V block contains padding.
++    """
++    _run_reduced512_dit_block("dense", ax.RunMode.CRUN, "bf16", runtime_cu_seqlens=True)
++
++
++def test_reduced512_dit_block_runtime_cu_seqlens_brun():
++    """Validate the reduced dense DiT BRUN with runtime 3-element bounds."""
++    _run_reduced512_dit_block("dense", ax.RunMode.BRUN, "bf16", runtime_cu_seqlens=True)
++
++
+ def test_real_shape_token_refiner_crun():
+     _skip_unless_real_shape_enabled()
+ 
+@@ -1285,6 +1379,133 @@ def test_real_shape_token_refiner_crun():
+     _print_accuracy(f"real_shape_token_refiner_{_run_mode_label()}", output, expected)
+     torch.testing.assert_close(output.float(), expected.float(), atol=0.04, rtol=0.12)
+     _assert_build(builder)
++    _print_brun_model_path(builder, f"real_shape_token_refiner_{_run_mode_label()}")
++
++
++def test_real_shape_token_refiner_runtime_cu_seqlens_crun():
++    """Validate the token refiner with a runtime 3-element cu_seqlens tensor."""
++    _skip_unless_real_shape_enabled()
++
++    _seed_all()
++    # A non-512-aligned valid prefix and 512-aligned physical tail force the
++    # dense attention runtime tail mask in the refiner block.
++    token_count = (TEXT_ROWS + 511) // 512 * 512
++    valid_tokens = TEXT_ROWS
++    x = _random_bf16(token_count, HIDDEN, scale=0.2)
++    norm1_weight = _random_bf16(HIDDEN, scale=0.2)
++    norm2_weight = _random_bf16(HIDDEN, scale=0.2)
++    qkv_weight = _random_bf16(QKV_WIDTH, HIDDEN)
++    q_norm_weight = _random_bf16(HEAD_DIM, scale=0.2)
++    k_norm_weight = _random_bf16(HEAD_DIM, scale=0.2)
++    out_weight = _random_bf16(HIDDEN, ATTENTION_WIDTH)
++    fc1_weight = _random_bf16(2 * FFN_WIDTH, HIDDEN)
++    fc2_weight = _random_bf16(HIDDEN, FFN_WIDTH)
++    _assert_weights_nonzero(
++        (
++            norm1_weight,
++            norm2_weight,
++            qkv_weight,
++            q_norm_weight,
++            k_norm_weight,
++            out_weight,
++            fc1_weight,
++            fc2_weight,
++        )
++    )
++
++    ax.init(chip_num=1, core_num=4)
++    builder = MODULE.minimax_h3_token_refiner_kernel
++    _prepare_builder(
++        builder,
++        TMP_ROOT / "minimax_h3_real_refiner_runtime_cu_seqlens",
++    )
++    output = MODULE.run_minimax_h3_token_refiner(
++        x,
++        norm1_weight,
++        norm2_weight,
++        qkv_weight,
++        q_norm_weight,
++        k_norm_weight,
++        out_weight,
++        fc1_weight,
++        fc2_weight,
++        cu_seqlens=torch.tensor([0, valid_tokens, token_count], dtype=torch.int32),
++        core_num=4,
++    )
++    assert output.shape == x.shape
++    expected = _load_or_build_reference(
++        "real_shape_token_refiner_runtime_cu_seqlens",
++        lambda: _token_refiner_reference(
++            x,
++            norm1_weight,
++            norm2_weight,
++            qkv_weight,
++            q_norm_weight,
++            k_norm_weight,
++            out_weight,
++            fc1_weight,
++            fc2_weight,
++            bounds=(0, valid_tokens),
++        ),
++    )
++    # Runtime padding rows are undefined; compare only the valid prefix.
++    _print_accuracy(
++        f"real_shape_token_refiner_runtime_cu_seqlens_{_run_mode_label()}",
++        output[:valid_tokens],
++        expected,
++    )
++    torch.testing.assert_close(
++        output[:valid_tokens].float(), expected.float(), atol=0.04, rtol=0.12
++    )
++    _assert_build(builder)
++    _print_brun_model_path(
++        builder,
++        f"real_shape_token_refiner_runtime_cu_seqlens_{_run_mode_label()}",
++    )
++
++
++def test_real_shape_token_refiner_runtime_cu_seqlens_brun():
++    """Validate the token refiner BRUN with runtime 3-element bounds."""
++    _skip_unless_real_shape_run_mode(ax.RunMode.BRUN)
++
++    _seed_all()
++    token_count = (TEXT_ROWS + 511) // 512 * 512
++    valid_tokens = TEXT_ROWS
++    x = _random_bf16(token_count, HIDDEN, scale=0.2)
++    norm1_weight = _random_bf16(HIDDEN, scale=0.2)
++    norm2_weight = _random_bf16(HIDDEN, scale=0.2)
++    qkv_weight = _random_bf16(QKV_WIDTH, HIDDEN)
++    q_norm_weight = _random_bf16(HEAD_DIM, scale=0.2)
++    k_norm_weight = _random_bf16(HEAD_DIM, scale=0.2)
++    out_weight = _random_bf16(HIDDEN, ATTENTION_WIDTH)
++    fc1_weight = _random_bf16(2 * FFN_WIDTH, HIDDEN)
++    fc2_weight = _random_bf16(HIDDEN, FFN_WIDTH)
++
++    ax.init(chip_num=1, core_num=4)
++    builder = MODULE.minimax_h3_token_refiner_kernel
++    _prepare_builder(
++        builder,
++        TMP_ROOT / "minimax_h3_real_refiner_runtime_cu_seqlens_brun",
++    )
++    output = MODULE.run_minimax_h3_token_refiner(
++        x,
++        norm1_weight,
++        norm2_weight,
++        qkv_weight,
++        q_norm_weight,
++        k_norm_weight,
++        out_weight,
++        fc1_weight,
++        fc2_weight,
++        cu_seqlens=torch.tensor([0, valid_tokens, token_count], dtype=torch.int32),
++        core_num=4,
++    )
++    assert output.shape == x.shape
++    _print_brun_model_path(
++        builder,
++        "real_shape_token_refiner_runtime_cu_seqlens_brun",
++    )
++    _assert_build(builder)
+ 
+ 
+ def test_real_shape_final_layer_crun():
+-- 
+2.34.1
+

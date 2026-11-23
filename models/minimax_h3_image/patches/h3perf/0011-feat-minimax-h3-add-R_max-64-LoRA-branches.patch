@@ -1,0 +1,518 @@
+From fe27fa549d8b0772544ef287f0e9c84aaf4141f8 Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Sat, 21 Nov 2026 15:28:25 +0800
+Subject: [PATCH 11/14] feat(minimax-h3): add R_max=64 LoRA branches
+
+---
+ .../minimax_h3/dense_attn_kernel.py           | 102 +++++++++++++
+ .../sgl_kernel_axera/minimax_h3/kernels.py    | 143 ++++++++++++++++++
+ 2 files changed, 245 insertions(+)
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+index 04e8fe53dd..ebf09eaaf7 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+@@ -24,6 +24,49 @@ from .projection import nvfp4_storage_factor as _nvfp4_storage_factor
+ from .projection import project_runtime_weight as _project
+ 
+ 
++def _lora_rank_activation(value, lora_a, result=None):
++    """Return or accumulate A @ value for an optional LoRA branch.
++
++    ``result`` lets a caller reduce a split input (for example the per-core
++    attention shards feeding the output projection) into one rank activation.
++    A ``None`` A keeps the no-LoRA graph free of every LoRA operation.
++    """
++    if lora_a is None:
++        return None
++    assert value.ndim == 2 and lora_a.ndim == 2
++    rank = lora_a.shape[0]
++    assert lora_a.shape[1] == value.shape[1]
++    output_shape = (value.shape[0], rank)
++    if result is None:
++        return _project(value, lora_a, output_shape)
++    assert result.shape == output_shape
++    _project(
++        value,
++        lora_a,
++        output_shape,
++        result=result,
++        output_add_assign=True,
++    )
++    return result
++
++
++def _lora_add_from_rank(rank_activation, lora_b, result):
++    """Add B @ rank_activation into an existing projection result in place."""
++    if rank_activation is None or lora_b is None:
++        return result
++    assert rank_activation.ndim == 2 and lora_b.ndim == 2
++    assert lora_b.shape[1] == rank_activation.shape[1]
++    assert lora_b.shape[0] == result.shape[-1]
++    _project(
++        rank_activation,
++        lora_b,
++        (result.shape[0], result.shape[-1]),
++        result=result,
++        output_add_assign=True,
++    )
++    return result
++
++
+ def _ocm_rmsnorm(value, weight):
+     """RMSNorm variant that avoids a full-width FP32 normalized buffer.
+ 
+@@ -839,6 +882,8 @@ def _project_and_store_kv_tile(
+     tile_start,
+     qkv_scale=None,
+     qkv_scale2=None,
++    lora_rank=None,
++    lora_b=None,
+ ):
+     """Project and retire K/V in bounded head waves.
+ 
+@@ -868,6 +913,8 @@ def _project_and_store_kv_tile(
+             _projection_scale_rows(qkv_weight, qkv_scale, wave_k_rows),
+             qkv_scale2,
+         )
++        if lora_rank is not None:
++            _lora_add_from_rank(lora_rank, lora_b[wave_k_rows, :], k_fc)
+         k_heads = rmsnorm(
+             k_fc.reshape(token_count, wave_heads, head_dim), k_norm, eps=RMS_EPS
+         )
+@@ -905,6 +952,10 @@ def _project_and_store_kv_tile(
+             _projection_scale_rows(qkv_weight, qkv_scale, wave_v_rows),
+             qkv_scale2,
+         ).reshape(token_count, wave_heads, head_dim)
++        if lora_rank is not None:
++            v_flat = v_fc.reshape(token_count, wave_heads * head_dim)
++            _lora_add_from_rank(lora_rank, lora_b[wave_v_rows, :], v_flat)
++            v_fc = v_flat.reshape(token_count, wave_heads, head_dim)
+         for offset in range(wave_heads):
+             head = head_start + offset
+             v_head = v_fc[:, offset : offset + 1, :]
+@@ -937,6 +988,8 @@ def _project_q_tile(
+     head_dim,
+     qkv_scale=None,
+     qkv_scale2=None,
++    lora_rank=None,
++    lora_b=None,
+ ):
+     """Project, normalize, rotate, and scale one query tile in head waves."""
+     query_length = x_tile.shape[0]
+@@ -967,6 +1020,8 @@ def _project_q_tile(
+             _projection_scale_rows(qkv_weight, qkv_scale, wave_q_rows),
+             qkv_scale2,
+         )
++        if lora_rank is not None:
++            _lora_add_from_rank(lora_rank, lora_b[wave_q_rows, :], q_fc)
+         q_wave = rmsnorm(
+             q_fc.reshape(query_length, wave_heads, head_dim),
+             q_norm,
+@@ -1031,6 +1086,10 @@ def _minimax_h3_attention(
+     residual_source=None,
+     residual_gate=None,
+     residual_output=None,
++    lora_a_qkv=None,
++    lora_b_qkv=None,
++    lora_a_out=None,
++    lora_b_out=None,
+ ):
+     """Record MiniMax H3 attention for one chip and an arbitrary TP core count."""
+     core_id = ax.program_id(0)
+@@ -1055,6 +1114,22 @@ def _minimax_h3_attention(
+     out_storage_factor = _nvfp4_storage_factor(out_weight) if out_fp4 else 1
+     assert qkv_weight.shape[1] * qkv_storage_factor == hidden_size
+     assert out_weight.shape == (hidden_size, inner_dim // out_storage_factor)
++    lora_active = lora_a_qkv is not None or lora_a_out is not None
++    assert not lora_active or (
++        lora_a_qkv is not None
++        and lora_b_qkv is not None
++        and lora_a_out is not None
++        and lora_b_out is not None
++    ), "qkv and output LoRA factors must be supplied together"
++    if lora_active:
++        rank = lora_a_qkv.shape[0]
++        assert 0 < rank <= 64
++        assert lora_b_qkv.shape == (qkv_weight.shape[0], rank)
++        assert lora_a_out.shape == (rank, inner_dim)
++        assert lora_b_out.shape == (hidden_size, rank)
++        assert lora_a_qkv.shape == (rank, hidden_size)
++        assert lora_a_qkv.dtype == ax.bf16 and lora_b_qkv.dtype == ax.bf16
++        assert lora_a_out.dtype == ax.bf16 and lora_b_out.dtype == ax.bf16
+     # K/V stay head-major so the hot K/V sweep never transposes a block; Q and
+     # attention stay token-major because query/output projections gather rows.
+     assert k_workspace.shape == (core_num, workspace_heads, token_count, head_dim)
+@@ -1181,6 +1256,7 @@ def _minimax_h3_attention(
+             )
+             x_tile = ax.dsl.index_select(x, token_indices, dim=0)
+             x_tile = prepare_input_tile(x_tile, token_indices, 0)
++            lora_qkv_rank = _lora_rank_activation(x_tile, lora_a_qkv)
+             pos_tile = None
+             if use_rope:
+                 pos_tile = _padded_scalar_tile(
+@@ -1203,6 +1279,8 @@ def _minimax_h3_attention(
+                 0,
+                 qkv_scale,
+                 staged_qkv_scale2,
++                lora_qkv_rank,
++                lora_b_qkv,
+             )
+             if core_q is not None:
+                 q_heads = _project_q_tile(
+@@ -1217,6 +1295,8 @@ def _minimax_h3_attention(
+                     head_dim,
+                     qkv_scale,
+                     staged_qkv_scale2,
++                    lora_qkv_rank,
++                    lora_b_qkv,
+                 )
+                 _scatter_rows(core_q, token_indices, q_heads)
+             return x, position_ids, core_k, core_v
+@@ -1237,6 +1317,7 @@ def _minimax_h3_attention(
+         tail_start = full_kv_tiles * input_tile_size
+         x_tile = ax.dsl.load(x[tail_start:, :])
+         x_tile = prepare_input_tile(x_tile, None, tail_start)
++        lora_qkv_rank = _lora_rank_activation(x_tile, lora_a_qkv)
+         pos_tile = (
+             _padded_scalar_tile(position_ids, None, tail_start, kv_tail)
+             if use_rope
+@@ -1259,6 +1340,8 @@ def _minimax_h3_attention(
+             tail_start,
+             qkv_scale,
+             staged_qkv_scale2,
++            lora_qkv_rank,
++            lora_b_qkv,
+         )
+         if core_q is not None:
+             q_heads = _project_q_tile(
+@@ -1273,6 +1356,8 @@ def _minimax_h3_attention(
+                 head_dim,
+                 qkv_scale,
+                 staged_qkv_scale2,
++                lora_qkv_rank,
++                lora_b_qkv,
+             )
+             ax.dsl.store(r=core_q[tail_start:, :, :], x=q_heads)
+ 
+@@ -1501,6 +1586,7 @@ def _minimax_h3_attention(
+                 if core_q is None:
+                     x_tile = ax.dsl.index_select(x, query_indices, dim=0)
+                     x_tile = prepare_input_tile(x_tile, query_indices, 0)
++                    lora_qkv_rank = _lora_rank_activation(x_tile, lora_a_qkv)
+                     pos_tile = None
+                     if use_rope:
+                         pos_tile = _padded_scalar_tile(
+@@ -1518,6 +1604,8 @@ def _minimax_h3_attention(
+                         head_dim,
+                         qkv_scale,
+                         staged_qkv_scale2,
++                        lora_qkv_rank,
++                        lora_b_qkv,
+                     )
+                 else:
+                     q_heads = ax.dsl.index_select(core_q, query_indices, dim=0)
+@@ -1575,6 +1663,7 @@ def _minimax_h3_attention(
+             query_start = segment_start + full_query_tiles * query_projection_tile
+             x_tile = ax.dsl.load(x[query_start:segment_end, :])
+             x_tile = prepare_input_tile(x_tile, None, query_start)
++            lora_qkv_rank = _lora_rank_activation(x_tile, lora_a_qkv)
+             pos_tile = (
+                 _padded_scalar_tile(position_ids, None, query_start, query_tail)
+                 if use_rope
+@@ -1592,6 +1681,8 @@ def _minimax_h3_attention(
+                 head_dim,
+                 qkv_scale,
+                 staged_qkv_scale2,
++                lora_qkv_rank,
++                lora_b_qkv,
+             )
+             attention = _query_tile_attention(
+                 q_heads,
+@@ -1647,6 +1738,7 @@ def _minimax_h3_attention(
+ 
+     def project_output_tile(token_start, token_length, dynamic):
+         projected = None
++        lora_out_rank = None
+         source_indices = None
+         if dynamic:
+             source_indices = _token_indices(token_start, QUERY_TILE, "output_attention")
+@@ -1678,6 +1770,11 @@ def _minimax_h3_attention(
+                         :,
+                     ]
+                 ).reshape(token_length, source_inner_dim)
++            lora_out_rank = _lora_rank_activation(
++                source_attention,
++                None if lora_a_out is None else lora_a_out[:, source_columns],
++                lora_out_rank,
++            )
+             source_scale = None
+             if out_scale is not None:
+                 # Weight columns and scale groups live in different layouts.
+@@ -1710,6 +1807,11 @@ def _minimax_h3_attention(
+                     result=projected,
+                     output_add_assign=True,
+                 )
++        _lora_add_from_rank(
++            lora_out_rank,
++            None if lora_b_out is None else lora_b_out[output_rows, :],
++            projected,
++        )
+         return projected
+ 
+     if full_output_tiles:
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+index 00d8644146..c11d47f9ee 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+@@ -56,6 +56,8 @@ from .dense_attn_kernel import (
+     _combined_indices_tile,
+     _load_scalar_rows,
+     _load_token_rows,
++    _lora_add_from_rank,
++    _lora_rank_activation,
+     _minimax_h3_attention,
+     _modulate_norm_tile,
+     _normalize_bounds,
+@@ -292,6 +294,10 @@ def _project_dit_mlp(
+     core_id,
+     core_num,
+     output_dtype,
++    lora_a_fc1=None,
++    lora_b_fc1=None,
++    lora_a_fc2=None,
++    lora_b_fc2=None,
+ ):
+     """Publish the attention residual and record the shared DiT MLP stages."""
+     token_count, hidden_size = output.shape
+@@ -312,6 +318,10 @@ def _project_dit_mlp(
+     ffn_end = ffn_start + ffn_per_core
+     gate_rows = slice(ffn_start, ffn_end)
+     up_rows = slice(ffn_size + ffn_start, ffn_size + ffn_end)
++    lora_fc1_active = lora_a_fc1 is not None
++    assert not lora_fc1_active or (lora_b_fc1 is not None)
++    lora_fc2_active = lora_a_fc2 is not None
++    assert not lora_fc2_active or (lora_b_fc2 is not None)
+ 
+     def project_fc1(indices, start, length, write_output):
+         x_tile = _load_token_rows(residual_workspace, indices, start, length)
+@@ -321,6 +331,7 @@ def _project_dit_mlp(
+         x_tile = _modulate_norm_tile(
+             x_tile, norm2, shift_mlp, scale_mlp, parameter_indices
+         )
++        lora_fc1_rank = _lora_rank_activation(x_tile, lora_a_fc1)
+         gate_weight = fc1_weight[gate_rows, :]
+         up_weight = fc1_weight[up_rows, :]
+         if block_fp8_fc1:
+@@ -407,6 +418,20 @@ def _project_dit_mlp(
+                 output_start,
+                 "block_fc1_up",
+             )
++            if lora_fc1_rank is not None:
++                gate_full_rows = slice(
++                    ffn_start + output_start, ffn_start + output_end
++                )
++                up_full_rows = slice(
++                    ffn_size + ffn_start + output_start,
++                    ffn_size + ffn_start + output_end,
++                )
++                _lora_add_from_rank(
++                    lora_fc1_rank, lora_b_fc1[gate_full_rows, :], gate
++                )
++                _lora_add_from_rank(
++                    lora_fc1_rank, lora_b_fc1[up_full_rows, :], up
++                )
+             activation = ax.dsl.mul(
+                 ax.dsl.silu(gate, output_dtype=x_tile.dtype),
+                 up,
+@@ -444,6 +469,7 @@ def _project_dit_mlp(
+ 
+     def project_fc2(indices, start, length, write_output):
+         projected = None
++        lora_fc2_rank = None
+         for source_core in range(core_num):
+             source_start = source_core * ffn_per_core
+             source_end = source_start + ffn_per_core
+@@ -456,6 +482,11 @@ def _project_dit_mlp(
+                 activation = ax.dsl.load(
+                     ffn_workspace[start : start + length, source_slice]
+                 )
++            lora_fc2_rank = _lora_rank_activation(
++                activation,
++                None if lora_a_fc2 is None else lora_a_fc2[:, source_slice],
++                lora_fc2_rank,
++            )
+             source_scale = None
+             if fc2_scale is not None:
+                 if fp4_fc2:
+@@ -508,6 +539,12 @@ def _project_dit_mlp(
+                     output_add_assign=True,
+                 )
+ 
++        _lora_add_from_rank(
++            lora_fc2_rank,
++            None if lora_b_fc2 is None else lora_b_fc2[hidden_slice, :],
++            projected,
++        )
++
+         residual_source = residual_workspace[:, hidden_slice]
+         residual = _load_token_rows(residual_source, indices, start, length)
+         parameter_indices = _combined_indices_tile(
+@@ -601,6 +638,14 @@ def minimax_h3_dit_block_kernel(
+     sol_sink_start: int = 0,
+     sol_thresh_type: str = "diag",
+     sol_precision: str = "bf16",
++    lora_a_qkv=None,
++    lora_b_qkv=None,
++    lora_a_out=None,
++    lora_b_out=None,
++    lora_a_fc1=None,
++    lora_b_fc1=None,
++    lora_a_fc2=None,
++    lora_b_fc2=None,
+ ):
+     """Record the complete MiniMaxH3DiTBlock forward path."""
+     core_id = ax.program_id(0)
+@@ -664,6 +709,35 @@ def minimax_h3_dit_block_kernel(
+         _is_mxfp8_weight(fc2_weight, fc2_scale)
+         or _is_block_fp8_weight(fc2_weight, fc2_scale)
+     )
++    lora_values = (
++        lora_a_qkv,
++        lora_b_qkv,
++        lora_a_out,
++        lora_b_out,
++        lora_a_fc1,
++        lora_b_fc1,
++        lora_a_fc2,
++        lora_b_fc2,
++    )
++    lora_active = any(value is not None for value in lora_values)
++    if lora_active:
++        assert attention_impl == "dense", "LoRA requires the dense attention path"
++        assert all(value is not None for value in lora_values)
++        lora_rank = lora_a_qkv.shape[0]
++        assert 0 < lora_rank <= 64
++        expected_lora_shapes = (
++            (lora_a_qkv, (lora_rank, hidden_size)),
++            (lora_b_qkv, (qkv_weight.shape[0], lora_rank)),
++            (lora_a_out, (lora_rank, HEAD_CNT * HEAD_DIM)),
++            (lora_b_out, (hidden_size, lora_rank)),
++            (lora_a_fc1, (lora_rank, hidden_size)),
++            (lora_b_fc1, (fc1_weight.shape[0], lora_rank)),
++            (lora_a_fc2, (lora_rank, ffn_size)),
++            (lora_b_fc2, (hidden_size, lora_rank)),
++        )
++        for value, shape in expected_lora_shapes:
++            assert value.shape == shape, (value.shape, shape)
++            assert value.dtype == ax.bf16
+ 
+     plan_rows = adaln_input.shape[0] * ADALN_MODALITY_COUNT
+     if use_precomputed_adaln:
+@@ -750,6 +824,10 @@ def minimax_h3_dit_block_kernel(
+             residual_source=x,
+             residual_gate=gate_msa,
+             residual_output=residual_workspace,
++            lora_a_qkv=lora_a_qkv,
++            lora_b_qkv=lora_b_qkv,
++            lora_a_out=lora_a_out,
++            lora_b_out=lora_b_out,
+         )
+     else:
+         assert attention_impl == "sol_attn"
+@@ -816,6 +894,10 @@ def minimax_h3_dit_block_kernel(
+         core_id=core_id,
+         core_num=core_num,
+         output_dtype=x.dtype,
++        lora_a_fc1=lora_a_fc1,
++        lora_b_fc1=lora_b_fc1,
++        lora_a_fc2=lora_a_fc2,
++        lora_b_fc2=lora_b_fc2,
+     )
+ 
+     return (
+@@ -1458,6 +1540,14 @@ def run_minimax_h3_dit_block(
+     sol_sink_start: int | None = None,
+     sol_thresh_type: str = "diag",
+     sol_precision: str = "bf16",
++    lora_a_qkv: torch.Tensor | None = None,
++    lora_b_qkv: torch.Tensor | None = None,
++    lora_a_out: torch.Tensor | None = None,
++    lora_b_out: torch.Tensor | None = None,
++    lora_a_fc1: torch.Tensor | None = None,
++    lora_b_fc1: torch.Tensor | None = None,
++    lora_a_fc2: torch.Tensor | None = None,
++    lora_b_fc2: torch.Tensor | None = None,
+ ):
+     """Launch the complete MiniMaxH3DiTBlock forward path.
+ 
+@@ -1498,6 +1588,51 @@ def run_minimax_h3_dit_block(
+         raise ValueError(
+             f"hidden size {hidden_size} must be divisible by core_num {core_num}"
+         )
++    lora_factors = (
++        ("qkv", lora_a_qkv, lora_b_qkv),
++        ("out", lora_a_out, lora_b_out),
++        ("fc1", lora_a_fc1, lora_b_fc1),
++        ("fc2", lora_a_fc2, lora_b_fc2),
++    )
++    lora_active = any(
++        value is not None for _, a, b in lora_factors for value in (a, b)
++    )
++    if lora_active:
++        if attention_impl != "dense":
++            raise ValueError("LoRA is only supported by the dense attention path")
++        if any(a is None or b is None for _, a, b in lora_factors):
++            raise ValueError("LoRA requires all four A/B projection pairs")
++        lora_rank = lora_a_qkv.shape[0]
++        if not 1 <= lora_rank <= 64:
++            raise ValueError(
++                f"LoRA rank must be at most the compiled R_max=64, got {lora_rank}"
++            )
++        qkv_rows = qkv_weight.shape[0]
++        fc1_rows = fc1_weight.shape[0]
++        if fc1_rows % 2:
++            raise ValueError("fc1_weight must have shape [2 * ffn_hidden, K]")
++        expected_lora_shapes = (
++            ("lora_a_qkv", lora_a_qkv, (lora_rank, hidden_size)),
++            ("lora_b_qkv", lora_b_qkv, (qkv_rows, lora_rank)),
++            ("lora_a_out", lora_a_out, (lora_rank, HEAD_CNT * HEAD_DIM)),
++            ("lora_b_out", lora_b_out, (hidden_size, lora_rank)),
++            ("lora_a_fc1", lora_a_fc1, (lora_rank, hidden_size)),
++            ("lora_b_fc1", lora_b_fc1, (fc1_rows, lora_rank)),
++            ("lora_a_fc2", lora_a_fc2, (lora_rank, fc1_rows // 2)),
++            ("lora_b_fc2", lora_b_fc2, (hidden_size, lora_rank)),
++        )
++        for name, value, shape in expected_lora_shapes:
++            if value.dtype != torch.bfloat16 or not value.is_contiguous():
++                raise ValueError(f"{name} must be contiguous BF16")
++            if tuple(value.shape) != shape:
++                raise ValueError(
++                    f"{name} must have shape {shape}, got {tuple(value.shape)}"
++                )
++            if value.device != x.device:
++                raise ValueError(f"{name} must be on the same device as x")
++    else:
++        lora_rank = None
++
+     _require_bf16("norm1_weight", norm1_weight, (hidden_size,))
+     _require_bf16("norm2_weight", norm2_weight, (hidden_size,))
+     for name, weight, scale, scale2, logical_k in (
+@@ -1993,6 +2128,14 @@ def run_minimax_h3_dit_block(
+         sol_sink_start,
+         sol_thresh_type,
+         sol_precision,
++        lora_a_qkv,
++        lora_b_qkv,
++        lora_a_out,
++        lora_b_out,
++        lora_a_fc1,
++        lora_b_fc1,
++        lora_a_fc2,
++        lora_b_fc2,
+     )
+     if return_intermediates:
+         return (
+-- 
+2.34.1
+
