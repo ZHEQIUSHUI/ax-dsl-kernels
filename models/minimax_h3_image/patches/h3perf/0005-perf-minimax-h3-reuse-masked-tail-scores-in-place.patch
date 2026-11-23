@@ -1,7 +1,7 @@
 From 99c939aa7496d613d551b00d8e4ffce4f7b70b8b Mon Sep 17 00:00:00 2001
 From: lijun <lijun02@axera-tech.com>
 Date: Fri, 20 Nov 2026 20:04:57 +0800
-Subject: [PATCH 05/14] perf(minimax-h3): reuse masked tail scores in place
+Subject: [PATCH 05/15] perf(minimax-h3): reuse masked tail scores in place
 
 Keep the production two-head tile for the masked runtime tail and overwrite its score buffer when applying the column penalty. This removes a second 512 KiB BF16 score allocation that forced allocation-reuse serialization between TENG softmax work and the next QK convolution.
 

@@ -1,7 +1,7 @@
 From c57d486ea7e8e3471e20a99adf6fc7840c4f0a01 Mon Sep 17 00:00:00 2001
 From: lijun <lijun02@axera-tech.com>
 Date: Thu, 19 Nov 2026 16:29:37 +0800
-Subject: [PATCH 01/14] feat(minimax-h3): extend runtime bounds to token
+Subject: [PATCH 01/15] feat(minimax-h3): extend runtime bounds to token
  refiner
 
 Support runtime cu_seqlens packing in the token-refiner block and broaden

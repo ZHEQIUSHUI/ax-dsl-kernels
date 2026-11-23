@@ -1,7 +1,7 @@
 From 7a8f7b9e95d96248b01f1bd7a88df70cf9a0713d Mon Sep 17 00:00:00 2001
 From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
 Date: Sun, 22 Nov 2026 14:33:14 +0800
-Subject: [PATCH 2/3] perf(minimax-h3): support 1024-row runtime tails through
+Subject: [PATCH 2/4] perf(minimax-h3): support 1024-row runtime tails through
  R128
 
 ---

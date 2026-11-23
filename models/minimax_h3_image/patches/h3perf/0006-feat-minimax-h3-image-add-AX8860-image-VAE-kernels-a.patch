@@ -1,7 +1,7 @@
 From e887a593d66a461d7a31ae3e8501ba421e981997 Mon Sep 17 00:00:00 2001
 From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
 Date: Fri, 20 Nov 2026 23:40:43 +0800
-Subject: [PATCH 06/14] feat(minimax-h3-image): add AX8860 image VAE kernels
+Subject: [PATCH 06/15] feat(minimax-h3-image): add AX8860 image VAE kernels
  and board bring-up
 
 ---

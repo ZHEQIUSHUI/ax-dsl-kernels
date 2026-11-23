@@ -1,7 +1,7 @@
 From f7a0ab4452951b754fc8a19dbcf56b90c6bdf95b Mon Sep 17 00:00:00 2001
 From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
 Date: Sat, 21 Nov 2026 05:39:47 +0800
-Subject: [PATCH 09/14] feat(h3img): keep text encoder resident for the image
+Subject: [PATCH 09/15] feat(h3img): keep text encoder resident for the image
  service
 
 ---

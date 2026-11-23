@@ -1,7 +1,7 @@
 From ed4799b000d31e479dfd9437b1f511c1c3ba151d Mon Sep 17 00:00:00 2001
 From: lijun <lijun02@axera-tech.com>
 Date: Fri, 20 Nov 2026 16:52:16 +0800
-Subject: [PATCH 04/14] perf(minimax-h3): unguard runtime tail and shrink its
+Subject: [PATCH 04/15] perf(minimax-h3): unguard runtime tail and shrink its
  head tile
 
 Replace the guarded runtime K/V tail with one unconditional masked merge,

@@ -1,7 +1,7 @@
 From fe27fa549d8b0772544ef287f0e9c84aaf4141f8 Mon Sep 17 00:00:00 2001
 From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
 Date: Sat, 21 Nov 2026 15:28:25 +0800
-Subject: [PATCH 11/14] feat(minimax-h3): add R_max=64 LoRA branches
+Subject: [PATCH 11/15] feat(minimax-h3): add R_max=64 LoRA branches
 
 ---
  .../minimax_h3/dense_attn_kernel.py           | 102 +++++++++++++

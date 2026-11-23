@@ -1,7 +1,7 @@
 From 32613a53871a050eb4222ae3cac5221d11a00356 Mon Sep 17 00:00:00 2001
 From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
 Date: Sat, 21 Nov 2026 19:36:48 +0800
-Subject: [PATCH 12/14] perf(minimax-h3): cut runtime padding and fuse LoRA
+Subject: [PATCH 12/15] perf(minimax-h3): cut runtime padding and fuse LoRA
  projections
 
 ---

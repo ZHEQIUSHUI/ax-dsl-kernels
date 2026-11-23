@@ -1,7 +1,7 @@
 From 2560e4bfb0281ff555a81870a7b4eccc748a934f Mon Sep 17 00:00:00 2001
 From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
 Date: Sun, 22 Nov 2026 18:23:49 +0800
-Subject: [PATCH 14/14] fix(minimax-h3): keep 1024-row runtime tails in query
+Subject: [PATCH 14/15] fix(minimax-h3): keep 1024-row runtime tails in query
  groups
 
 ---

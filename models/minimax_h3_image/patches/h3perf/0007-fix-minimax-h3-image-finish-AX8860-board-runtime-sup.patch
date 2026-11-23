@@ -1,7 +1,7 @@
 From c46611d90ba12a14d77e7397ee523d314dcb7f1e Mon Sep 17 00:00:00 2001
 From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
 Date: Sat, 21 Nov 2026 01:59:14 +0800
-Subject: [PATCH 07/14] fix(minimax-h3-image): finish AX8860 board runtime
+Subject: [PATCH 07/15] fix(minimax-h3-image): finish AX8860 board runtime
  support
 
 ---

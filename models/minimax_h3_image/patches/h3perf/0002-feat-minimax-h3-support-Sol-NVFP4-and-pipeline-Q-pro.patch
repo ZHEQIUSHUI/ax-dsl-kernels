@@ -1,7 +1,7 @@
 From 8f1d1529db9fea55570f5d34836731508e4008bc Mon Sep 17 00:00:00 2001
 From: lijun <lijun02@axera-tech.com>
 Date: Thu, 19 Nov 2026 14:35:44 +0800
-Subject: [PATCH 02/14] feat(minimax-h3): support Sol NVFP4 and pipeline Q
+Subject: [PATCH 02/15] feat(minimax-h3): support Sol NVFP4 and pipeline Q
  projections
 
 Project dense and Sol query tiles in independent head waves so RMSNorm and RoPE can overlap subsequent projection tiles. Propagate NVFP4 secondary tensor scales through Sol QKV and output projections, handle packed output channels, and add Sol-Attn NVFP4 real-shape coverage.

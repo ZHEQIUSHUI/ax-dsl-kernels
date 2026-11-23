@@ -1,7 +1,7 @@
 From 569ea19faa13d68ec162f6c0a357678ac02ac37a Mon Sep 17 00:00:00 2001
 From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
 Date: Sat, 21 Nov 2026 04:00:20 +0800
-Subject: [PATCH 08/14] feat(h3img): cut board host overhead and add text
+Subject: [PATCH 08/15] feat(h3img): cut board host overhead and add text
  encoder
 
 - reuse one AXCL IO handle per AXModel and drain the stream before rebinding

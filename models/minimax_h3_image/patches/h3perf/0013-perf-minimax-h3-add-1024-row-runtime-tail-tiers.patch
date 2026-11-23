@@ -1,7 +1,7 @@
 From a17528beb5513f69d850da7269719d1205cd2ab7 Mon Sep 17 00:00:00 2001
 From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
 Date: Sun, 22 Nov 2026 14:33:14 +0800
-Subject: [PATCH 13/14] perf(minimax-h3): add 1024-row runtime tail tiers
+Subject: [PATCH 13/15] perf(minimax-h3): add 1024-row runtime tail tiers
 
 ---
  axnn/axnn/backend/ax8860/simulator.py         | 46 ++++++----

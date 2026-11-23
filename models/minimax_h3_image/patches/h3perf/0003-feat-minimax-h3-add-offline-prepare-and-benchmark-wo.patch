@@ -1,7 +1,7 @@
 From 588eda33f3c713028f871fe2b0cb15950bfb114a Mon Sep 17 00:00:00 2001
 From: lijun <lijun02@axera-tech.com>
 Date: Thu, 19 Nov 2026 20:33:50 +0800
-Subject: [PATCH 03/14] feat(minimax-h3): add offline prepare and benchmark
+Subject: [PATCH 03/15] feat(minimax-h3): add offline prepare and benchmark
  workflow
 
 ---
