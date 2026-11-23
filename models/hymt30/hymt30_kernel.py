@@ -11,6 +11,7 @@ pieces are the router parameters (sigmoid / bias / norm / scale, minimal
 kwargs added to ``moe_experts``) and the final output head.  The RoPE tables
 are global.
 """
+import os
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
 
@@ -334,8 +335,11 @@ def forward_hyv3(
             argmax_into(head_logits[r:r + 1], head_ids[r:r + 1], (1,), head_logits.shape[1] - 1)
         # The sampler consumes the last row's logits (the next token); prefill's
         # head computes up to eight rows, so pick hr - 1 rather than row 0.
-        _topk_chunks(head_logits[hr - 1:hr], head_topk_v[0:1], head_topk_i[0:1],
-                     head_vmax[0:1], head_sumexp[0:1])
+        # The host samples from head_logits only; HYMT_NO_TOPK=1 drops the
+        # unused top-K (and its max/sumexp) from the decode head.
+        if os.environ.get("HYMT_NO_TOPK") != "1":
+            _topk_chunks(head_logits[hr - 1:hr], head_topk_v[0:1], head_topk_i[0:1],
+                         head_vmax[0:1], head_sumexp[0:1])
         return (state,)
 
     ax.dsl.range(head_index, zero, head_stop, one, head_body, head_state, unroll_factor=1)
