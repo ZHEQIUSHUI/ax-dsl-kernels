@@ -10,7 +10,7 @@
    "purpose": "dit-block",
    "shape": "runtime sequence, padded 768, granule 256",
    "file": "dit/block/block_seq00768.axmodel",
-   "bytes": 2649327
+   "bytes": 2691443
   },
   {
    "purpose": "dit-block",
@@ -22,7 +22,7 @@
    "purpose": "dit-block",
    "shape": "runtime sequence, padded 1280, granule 256",
    "file": "dit/block/block_seq01280.axmodel",
-   "bytes": 2649311
+   "bytes": 2691415
   },
   {
    "purpose": "dit-block",
@@ -34,7 +34,7 @@
    "purpose": "dit-block",
    "shape": "runtime sequence, padded 1792, granule 256",
    "file": "dit/block/block_seq01792.axmodel",
-   "bytes": 2649299
+   "bytes": 2691383
   },
   {
    "purpose": "dit-block",
@@ -46,7 +46,7 @@
    "purpose": "dit-block",
    "shape": "runtime sequence, padded 2304, granule 256",
    "file": "dit/block/block_seq02304.axmodel",
-   "bytes": 2649331
+   "bytes": 2691447
   },
   {
    "purpose": "dit-block",
@@ -58,7 +58,7 @@
    "purpose": "dit-block",
    "shape": "runtime sequence, padded 2816, granule 256",
    "file": "dit/block/block_seq02816.axmodel",
-   "bytes": 2649267
+   "bytes": 2691415
   },
   {
    "purpose": "dit-block",
@@ -70,7 +70,7 @@
    "purpose": "dit-block",
    "shape": "runtime sequence, padded 3328, granule 256",
    "file": "dit/block/block_seq03328.axmodel",
-   "bytes": 2649331
+   "bytes": 2691415
   },
   {
    "purpose": "dit-block",
@@ -82,7 +82,7 @@
    "purpose": "dit-block",
    "shape": "runtime sequence, padded 3840, granule 256",
    "file": "dit/block/block_seq03840.axmodel",
-   "bytes": 2649459
+   "bytes": 2691575
   },
   {
    "purpose": "dit-block",
@@ -94,7 +94,7 @@
    "purpose": "dit-block",
    "shape": "runtime sequence, padded 4352, granule 256",
    "file": "dit/block/block_seq04352.axmodel",
-   "bytes": 2649311
+   "bytes": 2691447
   },
   {
    "purpose": "dit-block",
@@ -172,7 +172,7 @@
    "purpose": "dit-block",
    "shape": "runtime sequence, padded 16640, granule 256",
    "file": "dit/block/block_seq16640.axmodel",
-   "bytes": 2649457
+   "bytes": 2691637
   },
   {
    "purpose": "dit-block",
@@ -190,7 +190,7 @@
    "purpose": "dit-block-lora-r128",
    "shape": "runtime sequence, padded 768, granule 256, LoRA rank 128",
    "file": "dit/block_lora_r128/block_lora_r128_seq00768.axmodel",
-   "bytes": 2880723
+   "bytes": 2909399
   },
   {
    "purpose": "dit-block-lora-r128",
@@ -202,7 +202,7 @@
    "purpose": "dit-block-lora-r128",
    "shape": "runtime sequence, padded 1280, granule 256, LoRA rank 128",
    "file": "dit/block_lora_r128/block_lora_r128_seq01280.axmodel",
-   "bytes": 2880663
+   "bytes": 2909339
   },
   {
    "purpose": "dit-block-lora-r128",
@@ -214,7 +214,7 @@
    "purpose": "dit-block-lora-r128",
    "shape": "runtime sequence, padded 1792, granule 256, LoRA rank 128",
    "file": "dit/block_lora_r128/block_lora_r128_seq01792.axmodel",
-   "bytes": 2880599
+   "bytes": 2909211
   },
   {
    "purpose": "dit-block-lora-r128",
@@ -226,7 +226,7 @@
    "purpose": "dit-block-lora-r128",
    "shape": "runtime sequence, padded 2304, granule 256, LoRA rank 128",
    "file": "dit/block_lora_r128/block_lora_r128_seq02304.axmodel",
-   "bytes": 2880599
+   "bytes": 2909307
   },
   {
    "purpose": "dit-block-lora-r128",
@@ -238,7 +238,7 @@
    "purpose": "dit-block-lora-r128",
    "shape": "runtime sequence, padded 2816, granule 256, LoRA rank 128",
    "file": "dit/block_lora_r128/block_lora_r128_seq02816.axmodel",
-   "bytes": 2880567
+   "bytes": 2909275
   },
   {
    "purpose": "dit-block-lora-r128",
@@ -250,7 +250,7 @@
    "purpose": "dit-block-lora-r128",
    "shape": "runtime sequence, padded 3328, granule 256, LoRA rank 128",
    "file": "dit/block_lora_r128/block_lora_r128_seq03328.axmodel",
-   "bytes": 2880631
+   "bytes": 2909275
   },
   {
    "purpose": "dit-block-lora-r128",
@@ -262,7 +262,7 @@
    "purpose": "dit-block-lora-r128",
    "shape": "runtime sequence, padded 3840, granule 256, LoRA rank 128",
    "file": "dit/block_lora_r128/block_lora_r128_seq03840.axmodel",
-   "bytes": 2880823
+   "bytes": 2909531
   },
   {
    "purpose": "dit-block-lora-r128",
@@ -274,7 +274,7 @@
    "purpose": "dit-block-lora-r128",
    "shape": "runtime sequence, padded 4352, granule 256, LoRA rank 128",
    "file": "dit/block_lora_r128/block_lora_r128_seq04352.axmodel",
-   "bytes": 2880599
+   "bytes": 2909275
   },
   {
    "purpose": "dit-block-lora-r128",
@@ -352,7 +352,7 @@
    "purpose": "dit-block-lora-r128",
    "shape": "runtime sequence, padded 16640, granule 256, LoRA rank 128",
    "file": "dit/block_lora_r128/block_lora_r128_seq16640.axmodel",
-   "bytes": 2880789
+   "bytes": 2909497
   },
   {
    "purpose": "dit-block-lora-r128",
@@ -370,7 +370,7 @@
    "purpose": "dit-block-lora",
    "shape": "runtime sequence, padded 768, granule 256, LoRA rank 64",
    "file": "dit/block_lora_r64/block_lora_r64_seq00768.axmodel",
-   "bytes": 2917027
+   "bytes": 2934727
   },
   {
    "purpose": "dit-block-lora",
@@ -382,7 +382,7 @@
    "purpose": "dit-block-lora",
    "shape": "runtime sequence, padded 1280, granule 256, LoRA rank 64",
    "file": "dit/block_lora_r64/block_lora_r64_seq01280.axmodel",
-   "bytes": 2916979
+   "bytes": 2934667
   },
   {
    "purpose": "dit-block-lora",
@@ -394,7 +394,7 @@
    "purpose": "dit-block-lora",
    "shape": "runtime sequence, padded 1792, granule 256, LoRA rank 64",
    "file": "dit/block_lora_r64/block_lora_r64_seq01792.axmodel",
-   "bytes": 2916903
+   "bytes": 2934667
   },
   {
    "purpose": "dit-block-lora",
@@ -406,7 +406,7 @@
    "purpose": "dit-block-lora",
    "shape": "runtime sequence, padded 2304, granule 256, LoRA rank 64",
    "file": "dit/block_lora_r64/block_lora_r64_seq02304.axmodel",
-   "bytes": 2916935
+   "bytes": 2934667
   },
   {
    "purpose": "dit-block-lora",
@@ -418,7 +418,7 @@
    "purpose": "dit-block-lora",
    "shape": "runtime sequence, padded 2816, granule 256, LoRA rank 64",
    "file": "dit/block_lora_r64/block_lora_r64_seq02816.axmodel",
-   "bytes": 2916967
+   "bytes": 2934667
   },
   {
    "purpose": "dit-block-lora",
@@ -430,7 +430,7 @@
    "purpose": "dit-block-lora",
    "shape": "runtime sequence, padded 3328, granule 256, LoRA rank 64",
    "file": "dit/block_lora_r64/block_lora_r64_seq03328.axmodel",
-   "bytes": 2916935
+   "bytes": 2934667
   },
   {
    "purpose": "dit-block-lora",
@@ -442,7 +442,7 @@
    "purpose": "dit-block-lora",
    "shape": "runtime sequence, padded 3840, granule 256, LoRA rank 64",
    "file": "dit/block_lora_r64/block_lora_r64_seq03840.axmodel",
-   "bytes": 2917127
+   "bytes": 2934859
   },
   {
    "purpose": "dit-block-lora",
@@ -454,7 +454,7 @@
    "purpose": "dit-block-lora",
    "shape": "runtime sequence, padded 4352, granule 256, LoRA rank 64",
    "file": "dit/block_lora_r64/block_lora_r64_seq04352.axmodel",
-   "bytes": 2916979
+   "bytes": 2934699
   },
   {
    "purpose": "dit-block-lora",
@@ -532,7 +532,7 @@
    "purpose": "dit-block-lora",
    "shape": "runtime sequence, padded 16640, granule 256, LoRA rank 64",
    "file": "dit/block_lora_r64/block_lora_r64_seq16640.axmodel",
-   "bytes": 2917061
+   "bytes": 2934889
   },
   {
    "purpose": "dit-block-lora",

@@ -30,4 +30,7 @@ Checks: every tier family was run on CRUN with real inputs against the GPU refer
 (the last row group filled: `docs/round6.md`, `docs/round7b.md`), then on the board with full images (bottom rows inspected).
 The edit LoRA blocks: CRUN at 2560 and 5632 against the GPU with a real LoRA (cos 0.99993 .. 0.99997), and on the board
 every tier and both ranks with a zero-strength LoRA against the plain edit block (latent cos >= 0.99998 after one step).
+Round 9 (`docs/round9.md`, `patches/h3perf/0016`, `patches/h3perf-r128/0005`): tiers whose padded length is an odd multiple of 256
+(768 .. 4352, 16640) computed part of the last 256 rows wrong (corrupted bottom of the image); they now run the last
+rows through an overlapping 512-row query group. 27 kernels recompiled, checked on CRUN and on the board.
 The scripts name their data and source directories on the build host.
