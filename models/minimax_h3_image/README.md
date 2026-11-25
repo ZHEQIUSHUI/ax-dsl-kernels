@@ -33,4 +33,6 @@ every tier and both ranks with a zero-strength LoRA against the plain edit block
 Round 9 (`docs/round9.md`, `patches/h3perf/0016`, `patches/h3perf-r128/0005`): tiers whose padded length is an odd multiple of 256
 (768 .. 4352, 16640) computed part of the last 256 rows wrong (corrupted bottom of the image); they now run the last
 rows through an overlapping 512-row query group. 27 kernels recompiled, checked on CRUN and on the board.
+VAE encoder (, ): the released tile kernel keeps activations in bf16 and
+folds GroupNorm into one scale/shift; about 40% faster per tile, same I/O.
 The scripts name their data and source directories on the build host.

@@ -1546,7 +1546,7 @@
    "purpose": "image-vae-encode",
    "shape": "256px tile: encoder + quant_conv",
    "file": "vae/encode_tile256.axmodel",
-   "bytes": 246060434
+   "bytes": 244036154
   },
   {
    "purpose": "vision-vit-attn",
