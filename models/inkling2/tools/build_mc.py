@@ -211,7 +211,9 @@ def main():
                  "new_paconv", "new_pmconv", "scratch"]
         values = dict(zip(names, args)); values.update(w)
         print("compile prefill", flush=True); t0 = time.time()
-        k = create_kernel(inkling2_prefill_model, w, run_mode=ax.RunMode.CRUN,
+        import inkling2_prefill_mc as _pm2
+        pref_fn = _pm2.inkling2_prefill_model_tiled if os.environ.get("INK_PREF_TILED") == "1" else inkling2_prefill_model
+        k = create_kernel(pref_fn, w, run_mode=ax.RunMode.CRUN,
                           enable_cache=os.environ.get("INK_CACHE", "1") == "1",
                           dump_path=os.path.join(OUT, "build_prefill"))
         if os.environ.get("INK_VALIDATE_ONLY") == "1":

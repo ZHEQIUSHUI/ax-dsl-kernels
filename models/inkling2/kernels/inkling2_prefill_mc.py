@@ -25,7 +25,7 @@ import os as _os
 RT = int(_os.environ.get('INK_RT', '32'))          # attention row tile
 ACC = ax.fp32 if _os.environ.get('INK_MOE_ACC', 'fp32') == 'fp32' else ax.bf16   # bring-up switch
 USE_SCRATCH = _os.environ.get('INK_PREF_SCRATCH', '1') == '1'                     # bring-up switch
-NSCR = 12        # per-core DDR scratch slots: 8 block states + 4 saved hidden (see inkling2_prefill_model)
+NSCR = int(_os.environ.get("INK_NSCR", "12"))   # per-core DDR scratch slots: 8 block states + 4 saved hidden (see inkling2_prefill_model)
 KW = 4
 
 
@@ -104,7 +104,7 @@ GATHER = _os.environ.get('INK_MOE_GATHER', 'rows')     # bring-up bisect: rows |
 _MOE_DBG = [None]   # bring-up: intermediate hook set by prefill_layer_mc
 
 
-def _moe_rows_mc(c, normed, router_w, router_b, w_up, s_up, up2, w_dn, s_dn, dn2):
+def _moe_rows_mc(c, normed, router_w, router_b, w_up, s_up, up2, w_dn, s_dn, dn2, lg_full=None, x_src=None):
     """Upstream sparse prefill MoE (m_qwen3.moe_experts, board-proven), with Inkling routing/activation.
 
     Experts are interleaved over the cores (e % 4 == core); flat 1-D scatters build the aligned [E,stride]
@@ -112,11 +112,19 @@ def _moe_rows_mc(c, normed, router_w, router_b, w_up, s_up, up2, w_dn, s_dn, dn2
     tokens, and one runtime Range runs (expert, 32-row offset) tasks with the full expert weights.  The
     per-core BF16 partial sums meet in the upstream four-step SHARED_OCM reduction.  Returns this core's
     [T,576] hidden columns."""
-    t = int(normed.shape[0])
+    # Tiled prefill: lg_full is the [T,128] router logits and x_src the [T+1,H] DDR input (zero row T),
+    # both written by the row-tile pass; the expert rows are gathered straight from DDR.
+    t = int(normed.shape[0]) if x_src is None else int(x_src.shape[0]) - 1
     chunk = min(CHUNK, t)
     epc = EXPERTS // CORES
-    lg = _bf_linear(normed, router_w[c * EC:(c + 1) * EC], out_dtype=ax.fp32)        # [T,32]
-    logits = exchange(lg, (t, EXPERTS), ax.fp32, slice(c * EC, (c + 1) * EC))
+    if lg_full is None:
+        lg = _bf_linear(normed, router_w[c * EC:(c + 1) * EC], out_dtype=ax.fp32)    # [T,32]
+        logits = exchange(lg, (t, EXPERTS), ax.fp32, slice(c * EC, (c + 1) * EC))
+    elif isinstance(lg_full, tuple):     # (hi, lo) bf16 halves of the fp32 logits (IO scratch is bf16)
+        logits = ax.dsl.add(ax.dsl.cast(_load(lg_full[0]), dtype=ax.fp32), ax.dsl.cast(_load(lg_full[1]), dtype=ax.fp32),
+                            output_dtype=ax.fp32)
+    else:
+        logits = _load(lg_full)
     scores = ax.dsl.sigmoid(logits, output_dtype=ax.fp32)
     biased = ax.dsl.add(scores, _load(router_b).reshape(1, EXPERTS), output_dtype=ax.fp32)
     _, ids = ax.dsl.topk(biased, k=TOP_K, dim=-1)
@@ -170,8 +178,11 @@ def _moe_rows_mc(c, normed, router_w, router_b, w_up, s_up, up2, w_dn, s_dn, dn2
     coords = ax.dsl.from_numpy(np.stack((np.repeat(np.arange(epc, dtype=np.int32), offsets.size),
                                          np.tile(offsets, epc)), axis=1))
 
-    x_collect = ax.dsl.zeros((t + 1, H), ax.bf16)
-    ax.dsl.move(r=x_collect[:t, :], x=normed)
+    if x_src is None:
+        x_collect = ax.dsl.zeros((t + 1, H), ax.bf16)
+        ax.dsl.move(r=x_collect[:t, :], x=normed)
+    else:
+        x_collect = x_src
     # FP32 accumulation and cross-core sum (decode and the reference accumulate experts in FP32)
     mlp_out = ax.dsl.zeros((t + 1, H), ACC)
     pos = ax.dsl.from_numpy(np.arange(chunk, dtype=np.int32))
@@ -666,7 +677,10 @@ def inkling2_prefill_model(
     # The host masks/relative indices are reloaded from DDR by every app: held on chip for the whole
     # call, the global pair (used last by app 47, six apps after app 41) came back corrupted on the
     # board in a few rows, nondeterministically (11-30 bisect: q/k/v/rs equal across runs, attn not).
-    MASK_RELOAD = _os.environ.get("INK_MASK_RELOAD", "1") == "1"
+    # "gather" (default): attention gathers each row tile's mask/index rows straight from DDR (no [T,W]
+    # table on chip, needed for T >= 128); "1": per-app load of the whole table; "0": one resident load.
+    MASK_MODE = _os.environ.get("INK_MASK_RELOAD", "gather")
+    MASK_RELOAD = MASK_MODE != "0"
     if not MASK_RELOAD:
         rb_l0 = _load(rel_idx_l[0:T, 0:Cl + T])
         rb_g0 = _load(rel_idx_g[0:T, 0:Cg + T])
@@ -676,6 +690,8 @@ def inkling2_prefill_model(
     def tables(full):
         if not MASK_RELOAD:
             return (rb_g0, mk_g0) if full else (rb_l0, mk_l0)
+        if MASK_MODE == "gather":
+            return (rel_idx_g, mask_g) if full else (rel_idx_l, mask_l)
         if full:
             return _load(rel_idx_g[0:T, 0:Cg + T]), _load(mask_g[0:T, 0:Cg + T])
         return _load(rel_idx_l[0:T, 0:Cl + T]), _load(mask_l[0:T, 0:Cl + T])
@@ -828,3 +844,406 @@ def inkling2_prefill_layer_mc(
     ax.dsl.store(r["pastate"], r=new_pastate[:, hc])
     ax.dsl.store(r["pmstate"], r=new_pmstate[:, hc])
     return y_out
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Row-tiled whole-model prefill (the upstream 35B structure): every slot application runs its row-local
+# front (block attention, q/k/v, conv, attention, o-proj, residual, MoE input, router) in a runtime Range
+# over TL-row tiles, then ONE MoE pass over all T rows (each expert's weights are streamed once per call),
+# then a second tiled Range for the MLP conv and the residual add.  All [T,*] intermediates live in DDR;
+# only one tile is on chip.  The conv histories (3 rows) are Range-carried.  The call's new K/V rows are
+# written straight into the new_keys/new_values outputs, which later tiles read back (zeroed first: rows
+# not yet written are read under a -inf mask).
+TL = int(_os.environ.get("INK_TILE", "64"))
+HEAD_ROWS = int(_os.environ.get("INK_HEAD_ROWS", "256"))
+
+
+TILE_STATIC = _os.environ.get("INK_TILE_STATIC", "0") == "1"
+
+
+def _tile_range(T, body, *state):
+    """Run body(start, *state) over the TL-row tiles: a runtime Range, or (INK_TILE_STATIC=1) a static Python
+    loop.  DDR tensors carried through a runtime Range lost whole layers' writes on the board."""
+    if TILE_STATIC:
+        for s0 in range(0, T, TL):
+            state = body(ax.dsl.full((1,), ax.int32, s0), *state)
+            state = tuple(state) if isinstance(state, (tuple, list)) else (state,)
+        return state
+    return ax.dsl.range(ax.dsl.zeros((1,), ax.int32), ax.dsl.zeros((1,), ax.int32), ax.dsl.full((1,), ax.int32, T),
+                        ax.dsl.full((1,), ax.int32, TL), body, *state, unroll_factor=1)
+
+
+def _ddr(shape, dtype):
+    return ax.dsl.create_tensor(shape, dtype, ax.MemoryType.DDR)
+
+
+def _barrier(*ts):
+    for t_ in ts:
+        axd.pub(t_)
+    for t_ in ts:
+        axd.sub(t_)
+
+
+def _tile_front(c, x, p, start, ridx_ddr, mk_ddr, blocks_t, messages_t, kh_b, vh_b, kv_len, call_k, call_v,
+                kstate, vstate, pastate, attn_input_q, mlp_input_q, has_attn_input, full_layer, boundary,
+                use_messages, w):
+    """prefill_layer_mc up to the MoE input, for one TL-row tile (x [TL,H] full width on every core).
+
+    call_k/call_v(): [KVH,T,HD] of this call's new K/V (all rows; read after this tile's rows are stored by
+    the caller through store_kv).  Returns the tile tensors the caller stores."""
+    t = int(x.shape[0])
+    hq = slice(c * QH * HD, (c + 1) * QH * HD)
+    hk = slice(c * KVH * HD, (c + 1) * KVH * HD)
+    hc = slice(c * HC, (c + 1) * HC)
+    if has_attn_input:
+        ai = _ocm(_block_attn_list(blocks_t, x, attn_input_q, 3 if full_layer else 1))
+        if full_layer:
+            af = ai.reshape(t * 3, H)
+            qrows = np.arange(0, t * 3, 3, dtype=np.int32)
+            qh = ax.dsl.index_select(af, ax.dsl.from_numpy(qrows), dim=0)
+            kh = ax.dsl.index_select(af, ax.dsl.from_numpy(qrows + 1), dim=0)
+            vh = ax.dsl.index_select(af, ax.dsl.from_numpy(qrows + 2), dim=0)
+            if use_messages:
+                qh = _message_gate_rows(qh, messages_t[0:1], w, 0)
+                kh = _message_gate_rows(kh, messages_t[1:2], w, 1)
+                vh = _message_gate_rows(vh, messages_t[2:3], w, 2)
+            q_in = _rms(qh, w["attn_q_norm_w"])
+            k_in = _rms(kh, w["attn_k_norm_w"])
+            v_in = _rms(vh, w["attn_v_norm_w"])
+        else:
+            base = ai.reshape(t, H)
+            if use_messages:
+                q_in = _rms(_message_gate_rows(base, messages_t[0:1], w, 0), w["attn_norm_w"])
+                k_in = _rms(_message_gate_rows(base, messages_t[1:2], w, 1), w["attn_norm_w"])
+                v_in = _rms(_message_gate_rows(base, messages_t[2:3], w, 2), w["attn_norm_w"])
+            else:
+                q_in = k_in = v_in = _rms(base, w["attn_norm_w"])
+    else:
+        q_in = k_in = v_in = _rms(x, w["attn_norm_w"] if not full_layer else w["attn_q_norm_w"])
+
+    q = _nv_linear(q_in, w["wq"][hq], w["wq_s"][hq], w["wq_s2"]).reshape(t, QH, HD)
+    q = ax.dsl.mul(ax.dsl.cast(q, dtype=ax.fp32), _load(w["q_scale"][c * QH:(c + 1) * QH]).reshape(1, QH, HD),
+                   output_dtype=ax.fp32)
+    q = _l2clip(ax.dsl.cast(q, dtype=ax.bf16), QK_CLIP)
+    if full_layer:
+        q = _log_scale_rows(q, p)
+    q = _ocm(ax.dsl.cast(q, dtype=ax.bf16))
+    kpre = _nv_linear(k_in, w["wk"][hk], w["wk_s"][hk], w["wk_s2"])
+    vpre = _nv_linear(v_in, w["wv"][hk], w["wv_s"][hk], w["wv_s2"])
+    if full_layer:
+        pr = slice(c * KVH * 4, (c + 1) * KVH * 4)
+        kc, khist_new = _dynamic_conv4_rows_c(kpre, kstate, w["k_conv_static"][:, hk], w["k_conv_proj"][pr],
+                                              k_in, 3.0, KVH)
+        vc, vhist_new = _dynamic_conv4_rows_c(vpre, vstate, w["v_conv_static"][:, hk], w["v_conv_proj"][pr],
+                                              v_in, 3.0, KVH)
+    else:
+        kc, khist_new = _conv4_rows_c(kpre, kstate, w["k_conv"][:, hk], np.sqrt(5.0))
+        vc, vhist_new = _conv4_rows_c(vpre, vstate, w["v_conv"][:, hk], np.sqrt(5.0))
+    k = _l2clip(kc.reshape(t, KVH, HD), QK_CLIP)
+    v = _rms(vc.reshape(t, KVH, HD))
+    return dict(q_in=q_in, q=q, k=_ocm(ax.dsl.cast(k, dtype=ax.bf16)), v=_ocm(ax.dsl.cast(v, dtype=ax.bf16)),
+                kstate=khist_new, vstate=vhist_new)
+
+
+def _tile_back(c, x, p, start, ridx_ddr, mk_ddr, blocks_t, messages_t, kh_b, vh_b, kv_len, knew, vnew,
+               q_in, q, pastate, mlp_input_q, full_layer, boundary, use_messages, w):
+    """Attention (this tile's queries vs history + the call's K/V), o-proj, attention conv, residual, MoE
+    input and router logits for one tile."""
+    t = int(x.shape[0])
+    hq = slice(c * QH * HD, (c + 1) * QH * HD)
+    hc = slice(c * HC, (c + 1) * HC)
+    rs = _bf_linear(q_in, w["rel_linear"][c * QH * 16:(c + 1) * QH * 16], out_dtype=ax.fp32).reshape(t, QH, 16)
+    rs = ax.dsl.mul(rs, _load(w["rel_scale"][c * QH:(c + 1) * QH]).reshape(1, QH, 16), output_dtype=ax.fp32)
+    rs = _l2clip(ax.dsl.cast(rs, dtype=ax.bf16), REL_CLIP)
+    if full_layer:
+        rs = _log_scale_rows(rs, p)
+    rs = _ocm(ax.dsl.cast(rs, dtype=ax.bf16).reshape(t * QH, 16))
+    sink_all = _bf_linear(q_in, w["sink_proj"], out_dtype=ax.fp32).reshape(t * NQ, 1)
+    srows = (np.arange(t)[:, None] * NQ + c * QH + np.arange(QH)[None, :]).reshape(-1).astype(np.int32)
+    sink = _ocm(ax.dsl.index_select(sink_all, ax.dsl.from_numpy(srows), dim=0))
+    W = kv_len + int(knew.shape[1])
+    qf = q.reshape(t * QH, HD)
+    outs = []
+    for r0 in range(0, t, RT):
+        rt = min(RT, t - r0)
+        perm_b = np.empty((KVH * rt * 3,), dtype=np.int32)
+        perm_o = np.empty((KVH * rt * 3,), dtype=np.int32)
+        for ti in range(rt):
+            for h in range(KVH):
+                for j in range(3):
+                    b = h * (rt * 3) + ti * 3 + j
+                    o = (r0 + ti) * QH + h * 3 + j
+                    perm_b[b] = o
+                    perm_o[o - r0 * QH] = b
+        pi_b = ax.dsl.from_numpy(perm_b)
+        qb = ax.dsl.index_select(qf, pi_b, dim=0).reshape(KVH, rt * 3, HD)
+        sink_b = ax.dsl.index_select(sink, pi_b, dim=0).reshape(KVH, rt * 3, 1)
+        # this sub-tile's mask / relative-index rows, gathered straight from the host tables in DDR
+        tok3 = ax.dsl.add(start, ax.dsl.from_numpy(np.repeat(np.arange(r0, r0 + rt, dtype=np.int32), 3)),
+                          output_dtype=ax.int32)
+        ridx3 = ax.dsl.index_select(ridx_ddr, tok3, dim=0)                            # [rt*3,W]
+        mk3 = ax.dsl.index_select(mk_ddr, tok3, dim=0)
+        parts = []
+        for h in range(KVH):
+            rows = np.empty((rt * 3,), dtype=np.int32)
+            for ti in range(rt):
+                for j in range(3):
+                    rows[ti * 3 + j] = (r0 + ti) * QH + h * 3 + j
+            relh = _bf_linear(ax.dsl.index_select(rs, ax.dsl.from_numpy(rows), dim=0), w["rel_proj"],
+                              out_dtype=ax.fp32)
+            b_h = ax.dsl.gather(relh, ridx3, dim=1)
+            parts.append(ax.dsl.add(b_h, mk3, output_dtype=ax.fp32))
+        bias_b = ax.dsl.concat(*parts, dim=0).reshape(KVH, rt * 3, W)
+        res = _attn_batched(qb, kh_b, vh_b, kv_len, knew, vnew, bias_b, sink_b)
+        o = ax.dsl.index_select(res.reshape(KVH * rt * 3, HD), ax.dsl.from_numpy(perm_o), dim=0)
+        outs.append(_ocm(o.reshape(rt, QH * HD)))
+    attn = outs[0] if len(outs) == 1 else ax.dsl.concat(*outs, dim=0)
+    gate = ax.dsl.sigmoid(ax.dsl.cast(_nv_linear(q_in, w["attn_gate"][hq], w["attn_gate_s"][hq],
+                                                 w["attn_gate_s2"]), dtype=ax.fp32), output_dtype=ax.fp32)
+    gated = ax.dsl.cast(ax.dsl.mul(ax.dsl.cast(attn, dtype=ax.fp32), gate, output_dtype=ax.fp32), dtype=ax.bf16)
+    gated_full = exchange(gated, (t, NQ * HD), ax.bf16, hq)
+    proj = _nv_linear(gated_full, w["wo"][hc], w["wo_s"][hc], w["wo_s2"])
+    post_attn, pastate_new = _conv4_rows_c(proj, pastate, w["attn_conv"][:, hc], np.sqrt(5.0))
+    post_attn = _ocm(post_attn)
+    if boundary:
+        blocks_after = list(blocks_t) + [x]
+        residual = post_attn
+    else:
+        blocks_after = blocks_t
+        residual = ax.dsl.cast(ax.dsl.add(ax.dsl.cast(x[:, hc], dtype=ax.fp32),
+                                          ax.dsl.cast(post_attn, dtype=ax.fp32), output_dtype=ax.fp32),
+                               dtype=ax.bf16)
+    residual = _ocm(residual)
+    residual_full = exchange(residual, (t, H), ax.bf16, hc)
+    moe_in = _ocm(_block_attn_list(blocks_after, residual_full, mlp_input_q, 1))
+    if use_messages:
+        moe_in = _message_gate_rows(moe_in.reshape(t, H), messages_t[3:4], w, 3)
+    moe_in = _ocm(_rms(moe_in.reshape(t, H), w["ffn_norm_w"]))
+    lg = _bf_linear(moe_in, w["router_w"], out_dtype=ax.fp32)                             # [t,128] (every core)
+    return dict(residual=residual, moe_in=moe_in, lg=lg, pastate=pastate_new)
+
+
+def _app_tiled(c, i, x_in, blocks, msg_spec, full, boundary, has_attn_input, w, p_ddr, ridx_ddr, mk_ddr,
+               kb, vb, idx, nk, nv, slot, kconv, vconv, paconv, pmconv, new_kconv, new_vconv, new_paconv,
+               new_pmconv, apps_out, bufs, x_out):
+    """One slot application over all T rows: tiled front, one MoE pass, tiled back.  x_in and every block
+    are [T,H] DDR tensors; returns (x_out DDR, blocks_after)."""
+    T = int(x_in.shape[0])
+    hk = slice(c * KVH * HD, (c + 1) * KVH * HD)
+    hc = slice(c * HC, (c + 1) * HC)
+    kvh = slice(c * KVH, (c + 1) * KVH)
+    kv_len = int(kb.shape[1])
+    use_msg = msg_spec is not None
+    lanes = ax.dsl.from_numpy(np.arange(TL, dtype=np.int32))
+    zero = ax.dsl.zeros((1,), ax.int32)
+
+    def kh_b(off, n):
+        t_ = ax.dsl.load(kb[idx:idx + 1, off:off + n, kvh, :]).reshape(n, KVH, HD)
+        return ax.dsl.transpose(t_, perm=(1, 0, 2))
+
+    def vh_b(off, n):
+        t_ = ax.dsl.load(vb[idx:idx + 1, off:off + n, kvh, :]).reshape(n, KVH, HD)
+        return ax.dsl.transpose(t_, perm=(1, 0, 2))
+
+    ax.dsl.store(ax.dsl.zeros((1, T, KVH, HD), ax.bf16), r=nk[idx:idx + 1, 0:T, kvh, :])
+    ax.dsl.store(ax.dsl.zeros((1, T, KVH, HD), ax.bf16), r=nv[idx:idx + 1, 0:T, kvh, :])
+    # [T,*] intermediates live in the IO scratch buffer: kernel-internal DDR tensors written through
+    # select_scatter in a Range come back wrong (CRUN too; seen on the Flash-Next MoE output)
+    resid, moe_x, lg_d, moe_d = bufs["resid"], bufs["moe_x"], bufs["lg"], bufs["moe_d"]
+    ax.dsl.store(ax.dsl.zeros((1, H), ax.bf16), r=moe_x[T:T + 1, :])
+    blocks_after = list(blocks) + [x_in] if boundary else list(blocks)
+
+    def front_body(start, kst, vst, pst, nk_c, nv_c, resid_c, moe_c, lg_c):
+        rows = ax.dsl.add(start, lanes, output_dtype=ax.int32)
+        x = _ocm(ax.dsl.index_select(x_in, rows, dim=0))                                # [TL,H]
+        p = ax.dsl.index_select(p_ddr, rows, dim=0).reshape(TL)
+        blocks_t = [ax.dsl.index_select(b, rows, dim=0) for b in blocks]
+        messages_t = None
+        if use_msg:
+            pb, ph, mq = msg_spec
+            msg = _block_attn_list([ax.dsl.index_select(b, rows, dim=0) for b in pb],
+                                   ax.dsl.index_select(ph, rows, dim=0), mq, 4)
+            messages_t = ax.dsl.transpose(msg, perm=(1, 0, 2))
+        f = _tile_front(c, x, p, start, ridx_ddr, mk_ddr, blocks_t, messages_t, kh_b, vh_b, kv_len, None, None,
+                        kst, vst, None, w["attn_input_q"], w["mlp_input_q"], has_attn_input, full, boundary,
+                        use_msg, w)
+        ax.dsl.select_scatter(f["k"].reshape(1, TL, KVH, HD), rows, dim=1, r=nk_c[idx:idx + 1, 0:T, kvh, :])
+        ax.dsl.select_scatter(f["v"].reshape(1, TL, KVH, HD), rows, dim=1, r=nv_c[idx:idx + 1, 0:T, kvh, :])
+        knew = _ocm(ax.dsl.transpose(ax.dsl.load(nk_c[idx:idx + 1, 0:T, kvh, :]).reshape(T, KVH, HD),
+                                     perm=(1, 0, 2)))
+        vnew = _ocm(ax.dsl.transpose(ax.dsl.load(nv_c[idx:idx + 1, 0:T, kvh, :]).reshape(T, KVH, HD),
+                                     perm=(1, 0, 2)))
+        b_ = _tile_back(c, x, p, start, ridx_ddr, mk_ddr, blocks_t, messages_t, kh_b, vh_b, kv_len, knew, vnew,
+                        f["q_in"], f["q"], pst, w["mlp_input_q"], full, boundary, use_msg, w)
+        ax.dsl.select_scatter(b_["residual"], rows, dim=0, r=resid_c[:, hc])
+        ax.dsl.select_scatter(b_["moe_in"], rows, dim=0, r=moe_c[0:T, :])
+        hi = ax.dsl.cast(b_["lg"], dtype=ax.bf16)
+        lo = ax.dsl.cast(ax.dsl.sub(b_["lg"], ax.dsl.cast(hi, dtype=ax.fp32), output_dtype=ax.fp32), dtype=ax.bf16)
+        ax.dsl.select_scatter(hi, rows, dim=0, r=lg_c[:, 0:EXPERTS])
+        ax.dsl.select_scatter(lo, rows, dim=0, r=lg_c[:, EXPERTS:2 * EXPERTS])
+        return f["kstate"], f["vstate"], b_["pastate"], nk_c, nv_c, resid_c, moe_c, lg_c
+
+    kst0 = ax.dsl.load(kconv[slot:slot + 1, :, hk]).reshape(KW - 1, KVH * HD)
+    vst0 = ax.dsl.load(vconv[slot:slot + 1, :, hk]).reshape(KW - 1, KVH * HD)
+    pst0 = ax.dsl.load(paconv[slot:slot + 1, :, hc]).reshape(KW - 1, HC)
+    st = _tile_range(T, front_body, kst0, vst0, pst0, nk, nv, resid, moe_x, lg_d)
+    kst, vst, pst, nk, nv, resid, moe_x, lg_d = st
+    ax.dsl.store(kst.reshape(1, KW - 1, KVH * HD), r=new_kconv[slot:slot + 1, :, hk])
+    ax.dsl.store(vst.reshape(1, KW - 1, KVH * HD), r=new_vconv[slot:slot + 1, :, hk])
+    ax.dsl.store(pst.reshape(1, KW - 1, HC), r=new_paconv[slot:slot + 1, :, hc])
+
+    moe = _moe_rows_mc(c, None, w["router_w"], w["router_b"], w["wup"], w["wup_s"], w["wup_s2"],
+                       w["wdn"], w["wdn_s"], w["wdn_s2"], lg_full=(lg_d[:, 0:EXPERTS], lg_d[:, EXPERTS:2 * EXPERTS]),
+                       x_src=moe_x)                                                            # [T,576]
+    ax.dsl.store(moe, r=moe_d[:, hc])
+
+    def back_body(start, pmst, x_c, apps_c):
+        rows = ax.dsl.add(start, lanes, output_dtype=ax.int32)
+        m = ax.dsl.index_select(moe_d[:, hc], rows, dim=0)
+        r_ = ax.dsl.index_select(resid[:, hc], rows, dim=0)
+        post_mlp, pm_new = _conv4_rows_c(m, pmst, w["mlp_conv"][:, hc], np.sqrt(5.0))
+        y = ax.dsl.cast(ax.dsl.add(ax.dsl.cast(r_, dtype=ax.fp32), ax.dsl.cast(post_mlp, dtype=ax.fp32),
+                                   output_dtype=ax.fp32), dtype=ax.bf16)
+        y = _ocm(y)
+        # every core keeps a full private copy of the hidden: no core reads DDR another core wrote
+        y_full = exchange(y, (TL, H), ax.bf16, hc)
+        ax.dsl.select_scatter(y_full, rows, dim=0, r=x_c)
+        ax.dsl.select_scatter(y.reshape(1, TL, HC), rows, dim=1, r=apps_c[i:i + 1, 0:T, hc])
+        return pm_new, x_c, apps_c
+
+    pm0 = ax.dsl.load(pmconv[slot:slot + 1, :, hc]).reshape(KW - 1, HC)
+    pmst, x_out_r, apps_out_ = _tile_range(T, back_body, pm0, x_out, apps_out)
+    ax.dsl.store(pmst.reshape(1, KW - 1, HC), r=new_pmconv[slot:slot + 1, :, hc])
+    return x_out, blocks_after, nk, nv, apps_out_
+
+
+def inkling2_prefill_model_tiled(
+    x, pos,
+    rel_idx_l, rel_idx_g, mask_l, mask_g,
+    keys_l, values_l, keys_g, values_g,
+    kconv, vconv, paconv, pmconv,
+    apps_out, logits, final_hidden,
+    new_keys_l, new_values_l, new_keys_g, new_values_g,
+    new_kconv, new_vconv, new_paconv, new_pmconv, scratch,
+    **weights,
+):
+    """Same IO as inkling2_prefill_model; T may be any multiple of TL (scratch is unused)."""
+    c = ax.program_id(0)
+    T = int(x.shape[0])
+    assert T % TL == 0
+    hc = slice(c * HC, (c + 1) * HC)
+
+    def bank(u):
+        if _has_packs(weights):
+            return _bank_from_packs(weights, u)
+        pre = f"l{u}_"
+        return {k[len(pre):]: v for k, v in weights.items() if k.startswith(pre)}
+
+    banks = {u: bank(u) for u in range(24)}
+    message_q = weights["message_input_q"]
+    p_ddr = pos.reshape(T, 1)
+    state = {"nkl": new_keys_l, "nvl": new_values_l, "nkg": new_keys_g, "nvg": new_values_g, "apps": apps_out}
+    nslots = int(scratch.shape[0]) // CORES          # this core's private slots
+    flat = scratch.reshape(int(scratch.shape[0]) * T, H)
+    sv = lambda k, n=T: flat[(c * nslots + k) * T:(c * nslots + k) * T + n]
+    bufs = {"resid": sv(0), "moe_x": sv(1, T + 1), "moe_d": sv(3), "lg": sv(4), "fin": sv(5)}   # slot 2 row 0 = sentinel
+    slot_of = {}
+    keep = {"extra": []}
+
+    def alloc(live):
+        used = {slot_of[id(t_)] for t_ in live if id(t_) in slot_of}
+        for k in range(6, nslots):
+            if k not in used:
+                v = sv(k)
+                slot_of[id(v)] = k
+                return v
+        raise AssertionError("inkling2 tiled prefill: scratch slots exhausted")
+
+    napps = int(_os.environ.get("INK_PREF_NAPPS", "48"))
+
+    class _StopT(Exception):
+        pass
+
+    def step(i, u, slot, x_cur, blocks_cur, msg_spec):
+        if i >= napps:
+            raise _StopT()
+        full = u in FULL
+        idx = GLOBAL_INDEX[slot] if full else LOCAL_INDEX[slot]
+        kb, vb = (keys_g, values_g) if full else (keys_l, values_l)
+        ridx, mk = (rel_idx_g, mask_g) if full else (rel_idx_l, mask_l)
+        nkk, nvk = ("nkg", "nvg") if full else ("nkl", "nvl")
+        live = [x_cur] + list(blocks_cur) + keep["extra"] + (list(msg_spec[0]) + [msg_spec[1]] if msg_spec else [])
+        x_new = alloc(live)
+        x_out, blocks_after, state[nkk], state[nvk], state["apps"] = _app_tiled(
+            c, i, x_cur, blocks_cur, msg_spec, full, u % 6 == 0, u != 0, banks[u], p_ddr, ridx, mk,
+            kb, vb, idx, state[nkk], state[nvk], slot, kconv, vconv, paconv, pmconv,
+            new_kconv, new_vconv, new_paconv, new_pmconv, state["apps"], bufs, x_new)
+        return x_out, blocks_after
+
+    try:
+        xc, blocks = _apps_tiled(step, x, message_q, keep)
+    except _StopT:
+        return (apps_out, logits, final_hidden,
+                new_keys_l, new_values_l, new_keys_g, new_values_g,
+                new_kconv, new_vconv, new_paconv, new_pmconv)
+    # final block attention + norm (tiled), then the output head over HEAD_ROWS-row chunks
+    lanes = ax.dsl.from_numpy(np.arange(TL, dtype=np.int32))
+    fin_d = bufs["fin"]
+
+    def final_body(start, fd):
+        rows = ax.dsl.add(start, lanes, output_dtype=ax.int32)
+        parts = [ax.dsl.index_select(b, rows, dim=0) for b in blocks]
+        f = _block_attn_list(parts, ax.dsl.index_select(xc, rows, dim=0), weights["attn_res_final_q"], 1)
+        f = _ocm(ax.dsl.cast(_rms(f.reshape(TL, H), weights["output_norm"]), dtype=ax.bf16))
+        ax.dsl.select_scatter(f, rows, dim=0, r=fd)
+        return (fd,)
+
+    (fin_d,) = _tile_range(T, final_body, fin_d)
+    if c == 0:
+        for r0 in range(0, T, HEAD_ROWS):
+            r1 = min(T, r0 + HEAD_ROWS)
+            ax.dsl.store(ax.dsl.load(fin_d[r0:r1]), r=final_hidden[r0:r1])
+    v0, v1 = VSPLIT[c], VSPLIT[c + 1]
+    head_s2 = ax.dsl.load(weights["head_s2"])
+    for r0 in range(0, T, HEAD_ROWS):
+        r1 = min(T, r0 + HEAD_ROWS)
+        final = _ocm(ax.dsl.load(fin_d[r0:r1]))
+        for t0 in range(v0, v1, TILE):
+            t1 = min(v1, t0 + TILE)
+            tile = ax.dsl.create_tensor((r1 - r0, t1 - t0), ax.fp32, ax.MemoryType.OCM)
+            hw = ax.dsl.load(weights["head_w"][t0:t1])
+            hs = ax.dsl.load(weights["head_s"][t0:t1])
+            ax.dsl.matmul(final, hw, w_scale=hs, w_scale2=head_s2, transposed=True, output_dtype=ax.fp32, r=tile)
+            tile = ax.dsl.mul(ax.dsl.tanh(ax.dsl.mul(tile, _scalar(1.0 / 30.0), output_dtype=ax.fp32),
+                                         output_dtype=ax.fp32), _scalar(30.0), output_dtype=ax.fp32)
+            ax.dsl.store(tile, r=logits[r0:r1, t0:t1])
+
+    return (apps_out, logits, final_hidden,
+            new_keys_l, new_values_l, new_keys_g, new_values_g,
+            new_kconv, new_vconv, new_paconv, new_pmconv)
+
+
+def _apps_tiled(step, x, message_q, keep):
+    """The 48 slot applications of the tiled prefill (same schedule as _apps); keep["extra"] lists the
+    hidden/block buffers that must stay allocated besides the current ones."""
+    xc, blocks = x, []
+    for i in range(6):
+        xc, blocks = step(i, MODULES[i], SLOTS[i], xc, blocks, None)
+    pre_hidden, pre_blocks = xc, list(blocks)
+    keep["extra"] = [pre_hidden] + pre_blocks
+    for i in range(6, 18):
+        xc, blocks = step(i, MODULES[i], SLOTS[i], xc, blocks, None)
+    prev_hidden, prev_blocks = xc, blocks[-1:]
+    keep["extra"] = [pre_hidden] + pre_blocks + [prev_hidden] + prev_blocks
+    for base in (18, 30):
+        xc, blocks = pre_hidden, list(pre_blocks)
+        for j in range(12):
+            xc, blocks = step(base + j, 6 + j, SLOTS[base + j], xc, blocks,
+                              (prev_blocks, prev_hidden, message_q[j:j + 1]))
+        if base == 18:
+            prev_hidden, prev_blocks = xc, blocks[-1:]
+            keep["extra"] = [pre_hidden] + pre_blocks + [prev_hidden] + prev_blocks
+    keep["extra"] = []
+    for i in range(42, 48):
+        xc, blocks = step(i, MODULES[i], SLOTS[i], xc, blocks, None)
+    return xc, blocks
