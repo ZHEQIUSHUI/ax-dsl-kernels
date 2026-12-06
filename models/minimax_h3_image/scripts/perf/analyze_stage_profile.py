@@ -204,7 +204,7 @@ def main() -> None:
         )
         eu_cycles = collections.Counter()
         for eu, cycles in entry["eu"].items():
-            eu_cycles[eu.rstrip("0$BOARD_PW789")] += cycles
+            eu_cycles[eu.rstrip("0123456789")] += cycles
         rows.append(
             {
                 "stage": stage,

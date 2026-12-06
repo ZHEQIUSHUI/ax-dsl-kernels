@@ -1,0 +1,200 @@
+From fafa17c1578bb578700b9cabd92696be25b005bd Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Fri, 4 Dec 2026 23:29:56 +0800
+Subject: [PATCH] perf(minimax-h3): stage NVFP4 scales and prebias AdaLN
+
+Load each NVFP4 per-OC scale slice once and slice it on chip for every IC
+wave instead of re-issuing a DDR scale load per wave. Apply the same
+staging to the FC1 runtime-scale path. Precompute (scale + 1) once per
+AdaLN modulation source and reuse it across token tiles, removing a
+per-tile add in both MLP and attention input modulation. Add a
+MINIMAX_H3_NVFP4_OC_TILE override for OC wave experiments.
+
+1280 runtime block, 1024^2 t2i: board 17.861 -> 15.789 ms/block (-11.6%,
+median of 3). Real-input CRUN used=1279 global cos 0.9999547; used=1029
+tail min row cos 0.9998855, 0 rows < 0.999.
+---
+ .../minimax_h3/dense_attn_kernel.py           | 26 +++++++++++++--
+ .../sgl_kernel_axera/minimax_h3/kernels.py    | 25 +++++++++-----
+ .../sgl_kernel_axera/minimax_h3/projection.py | 33 ++++++++++++-------
+ 3 files changed, 61 insertions(+), 23 deletions(-)
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+index ae51bb02c1..bac21a6f51 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+@@ -307,7 +307,15 @@ def _padded_scalar_tile(tensor, indices, start: int, length: int):
+     return ax.dsl.load(tensor[start : start + length, :1]).reshape(length)
+ 
+ 
+-def _modulate_norm_tile(x_tile, norm_weight, shift, scale, indices):
++def _modulate_norm_tile(
++    x_tile,
++    norm_weight,
++    shift,
++    scale,
++    indices,
++    *,
++    scale_is_biased: bool = False,
++):
+     one = ax.dsl.full((1,), dtype=x_tile.dtype, fill_value=1.0)
+     denominator = rmsnorm_sqrt(x_tile, eps=RMS_EPS)
+     modulated = ax.dsl.create_tensor(x_tile.shape, dtype=x_tile.dtype)
+@@ -325,7 +333,11 @@ def _modulate_norm_tile(x_tile, norm_weight, shift, scale, indices):
+         ax.dsl.mul(normalized, norm_weight[channels], r=modulated[:, channels])
+ 
+         scale_tile = ax.dsl.index_select(scale[:, channels], indices, dim=0)
+-        scale_factor = ax.dsl.add(scale_tile, one, output_dtype=x_tile.dtype)
++        scale_factor = (
++            scale_tile
++            if scale_is_biased
++            else ax.dsl.add(scale_tile, one, output_dtype=x_tile.dtype)
++        )
+         scaled = ax.dsl.mul(
+             modulated[:, channels],
+             scale_factor,
+@@ -1307,6 +1319,13 @@ def _minimax_h3_attention(
+     # RMSNorm materializes a temporary. Use the narrower token tile only on that
+     # path; plain attention keeps the wider performance tile.
+     input_tile_size = BLOCK_TILE if use_input_modulation else QUERY_TILE
++    input_scale_biased = None
++    if use_input_modulation:
++        one = ax.dsl.full((1,), dtype=input_scale.dtype, fill_value=1.0)
++        input_scale_ocm = ax.dsl.load(input_scale)
++        input_scale_biased = ax.dsl.add(
++            input_scale_ocm, one, output_dtype=input_scale.dtype
++        )
+ 
+     def prepare_input_tile(x_tile, token_indices, static_start):
+         if not use_input_modulation:
+@@ -1322,8 +1341,9 @@ def _minimax_h3_attention(
+                 x_tile[tile_start:tile_end, :],
+                 input_norm,
+                 input_shift,
+-                input_scale,
++                input_scale_biased,
+                 parameter_indices[tile_start:tile_end],
++                scale_is_biased=True,
+             )
+             ax.dsl.move(r=modulated[tile_start:tile_end, :], x=value)
+         return modulated
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+index 8ade647ce9..cecfac8f09 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+@@ -305,6 +305,9 @@ def _project_dit_mlp(
+     fp4_fc2 = _is_nvfp4_weight(fc2_weight)
+     fc1_oc_tile = NVFP4_WEIGHT_OC_TILE if fp4_fc1 else WEIGHT_OC_TILE
+     fc1_ic_tile = NVFP4_PROJECTION_IC_TILE if fp4_fc1 else FC1_MATMUL_IC_TILE
++    one = ax.dsl.full((1,), dtype=scale_mlp.dtype, fill_value=1.0)
++    scale_mlp_ocm = ax.dsl.load(scale_mlp)
++    scale_mlp_biased = ax.dsl.add(scale_mlp_ocm, one, output_dtype=scale_mlp.dtype)
+     fc2_storage_factor = _nvfp4_storage_factor(fc2_weight) if fp4_fc2 else 1
+     mxfp8_fc2 = _is_mxfp8_weight(fc2_weight, fc2_scale)
+     block_fp8_fc1 = _is_block_fp8_weight(fc1_weight, fc1_scale)
+@@ -328,7 +331,12 @@ def _project_dit_mlp(
+             combined_indices, indices, start, length
+         )
+         x_tile = _modulate_norm_tile(
+-            x_tile, norm2, shift_mlp, scale_mlp, parameter_indices
++            x_tile,
++            norm2,
++            shift_mlp,
++            scale_mlp_biased,
++            parameter_indices,
++            scale_is_biased=True,
+         )
+         lora_fc1_rank = _lora_rank_activation(x_tile, lora_a_fc1)
+         gate_weight = fc1_weight[gate_rows, :]
+@@ -353,6 +361,9 @@ def _project_dit_mlp(
+                 dtype=x_tile.dtype,
+                 name=f"{name}_result_oc{output_start}",
+             )
++            staged_runtime_scale = (
++                None if runtime_scale is None else ax.dsl.load(runtime_scale)
++            )
+             # Split the long FC1 reduction so each resident weight tile is
+             # bounded while accumulating all IC partials into one output tile.
+             for input_start in range(0, logical_input_channels, fc1_ic_tile):
+@@ -369,15 +380,13 @@ def _project_dit_mlp(
+                     r=weight_tile,
+                 )
+                 scale_tile = None
+-                if runtime_scale is not None:
++                if staged_runtime_scale is not None:
+                     assert logical_input_channels % runtime_scale.shape[-1] == 0
+                     scale_block = logical_input_channels // runtime_scale.shape[-1]
+-                    scale_tile = ax.dsl.load(
+-                        runtime_scale[
+-                            ...,
+-                            input_start // scale_block : input_end // scale_block,
+-                        ]
+-                    )
++                    scale_tile = staged_runtime_scale[
++                        ...,
++                        input_start // scale_block : input_end // scale_block,
++                    ]
+                 ax.dsl.matmul(
+                     x_tile[:, input_start:input_end],
+                     weight_tile,
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py
+index e32e2818e1..8b5ce84fcf 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py
+@@ -15,7 +15,7 @@ WEIGHT_IC_LOAD_TILE = 256
+ # NVFP4 projections need at least 256 channels on both IC and OC for efficient
+ # execution. The generic IC load tile is already 256; only OC needs a separate
+ # policy because BF16/FP8 retain their measured 128-output schedule.
+-NVFP4_WEIGHT_OC_TILE = 256
++NVFP4_WEIGHT_OC_TILE = int(os.environ.get("MINIMAX_H3_NVFP4_OC_TILE", 256))
+ MXFP8_BLOCK_SIZE = 32
+ FP8_BLOCK_SIZE = 128
+ NVFP4_BLOCK_SIZE = 16
+@@ -234,6 +234,19 @@ def project_runtime_weight(
+     for output_start in range(0, output_channels, weight_oc_tile):
+         output_end = min(output_start + weight_oc_tile, output_channels)
+         use_ic_wave = selected_ic_tile > 0
++        staged_scale_tile = None
++
++        if use_ic_wave and weight_scale is not None:
++            # The scale slice for one OC tile is much smaller than the weight
++            # tile. Stage it once and slice it on chip for every IC wave so the
++            # DDR-to-OCM command count follows OC tiles, not OC x IC waves.
++            staged_scale_tile = ax.dsl.load(
++                weight_scale[
++                    output_start // scale_output_block_size : output_end
++                    // scale_output_block_size,
++                    :,
++                ]
++            )
+ 
+         if use_ic_wave:
+             if weight_scale is not None:
+@@ -260,17 +273,13 @@ def project_runtime_weight(
+                 )
+                 scale_tile = (
+                     None
+-                    if weight_scale is None
+-                    else ax.dsl.load(
+-                        weight_scale[
+-                            output_start
+-                            // scale_output_block_size : output_end
+-                            // scale_output_block_size,
+-                            input_start
+-                            // scale_block_size : input_end
+-                            // scale_block_size,
+-                        ]
+-                    )
++                    if staged_scale_tile is None
++                    else staged_scale_tile[
++                        :,
++                        input_start
++                        // scale_block_size : input_end
++                        // scale_block_size,
++                    ]
+                 )
+                 ax.dsl.matmul(
+                     x[:, input_start:input_end],
+-- 
+2.34.1
+
