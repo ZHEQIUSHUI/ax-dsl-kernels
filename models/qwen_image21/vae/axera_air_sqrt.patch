@@ -1,0 +1,17 @@
+diff --git a/torch_axera/third_party/axera_air/ops/inference/math.py b/torch_axera/third_party/axera_air/ops/inference/math.py
+index 1099ace86d..c41dfd413b 100644
+--- a/torch_axera/third_party/axera_air/ops/inference/math.py
++++ b/torch_axera/third_party/axera_air/ops/inference/math.py
+@@ -339,6 +339,12 @@ def convert_sin(node: torch.fx.Node, state: dict[str, Any]) -> Aten2AxResult:
+     return _convert_unary_math(node, state, "AxSin")
+ 
+ 
++@aten_op_shared("aten::sqrt")
++def convert_sqrt(node: torch.fx.Node, state: dict[str, Any]) -> Aten2AxResult:
++    """sqrt(self) -> AxSqrt (e.g. RMSNorm / GroupNorm denominators)."""
++    return _convert_unary_math(node, state, "AxSqrt")
++
++
+ @aten_op_shared("aten::neg")
+ def convert_neg(node: torch.fx.Node, state: dict[str, Any]) -> Aten2AxResult:
+     """neg(self) → AxNeg (used by rotary rotate_half)."""
