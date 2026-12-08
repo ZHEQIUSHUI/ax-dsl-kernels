@@ -1,0 +1,10 @@
+2dfde4caa539e1aa595b00ca8caf5bc0  dec_loop28.axmodel
+cce680b184fa9df897d9ea14232bc3cc  manifest.json
+f3893b8e9f726f3f4adf4913fa8dd691  minicpm5-banks.json
+bf6b494726ccd7f85bda70686de0cf86  pre_attn_pages.axmodel
+7658498d383029b3576543ba456ffef6  pre_dense.axmodel
+e95a7523b076ddff292ec9d60643d292  pre_head.axmodel
+7f8f2b01ecfbdcbdf80ddd7c61f01351  pre_moe_1024.axmodel
+1b99ec316840c2f69681b365750f3656  pre_moe_2048.axmodel
+91a2346e319972a5fbcc447ab2e77c89  pre_moe_256.axmodel
+7059448eac5410457d584e51abc59d58  pre_moe_4096.axmodel

@@ -1,0 +1,3634 @@
+{
+ "format": 1,
+ "model": "minicpm5_moe",
+ "context": 262144,
+ "cores": 4,
+ "params": {},
+ "model_config": {
+  "model_type": "minicpm5_moe",
+  "hidden": 2048,
+  "vocab": 130560,
+  "rotary": 128,
+  "n_layers": 28,
+  "attn_heads": 32,
+  "kv_heads": 2,
+  "head_dim": 128,
+  "dense_inter": 8192,
+  "dense_layers": 1,
+  "experts": 160,
+  "top_k": 16,
+  "moe_inter": 512,
+  "shared_inter": 512,
+  "routed_scale": 3.66,
+  "rms_eps": 1e-06,
+  "rope_theta": 5000000.0,
+  "context": 262144,
+  "layer_types": [
+   "dense",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe",
+   "moe"
+  ]
+ },
+ "kernels": {
+  "pre_dense": {
+   "file": "pre_dense.axmodel",
+   "in": [
+    {
+     "name": "res_in",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      256,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "ffn_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "w_gate",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      8192,
+      2048
+     ],
+     "bytes": 16777216
+    },
+    {
+     "name": "w_gate_scale",
+     "dtype": 8,
+     "internal_dtype": 2,
+     "dtype_name": "u8",
+     "shape": [
+      8192,
+      64
+     ],
+     "bytes": 524288
+    },
+    {
+     "name": "w_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "w_up",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      8192,
+      2048
+     ],
+     "bytes": 16777216
+    },
+    {
+     "name": "w_up_scale",
+     "dtype": 8,
+     "internal_dtype": 2,
+     "dtype_name": "u8",
+     "shape": [
+      8192,
+      64
+     ],
+     "bytes": 524288
+    },
+    {
+     "name": "w_up_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "w_down",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      2048,
+      8192
+     ],
+     "bytes": 16777216
+    },
+    {
+     "name": "w_down_scale",
+     "dtype": 8,
+     "internal_dtype": 2,
+     "dtype_name": "u8",
+     "shape": [
+      2048,
+      256
+     ],
+     "bytes": 524288
+    },
+    {
+     "name": "w_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    }
+   ],
+   "out": [
+    {
+     "name": "res_out",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      256,
+      2048
+     ],
+     "bytes": 1048576
+    }
+   ]
+  },
+  "pre_moe_256": {
+   "file": "pre_moe_256.axmodel",
+   "in": [
+    {
+     "name": "res_in",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      256,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "ffn_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "valid_tokens",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_scratch",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      4,
+      257,
+      2048
+     ],
+     "bytes": 4210688
+    },
+    {
+     "name": "moe_route",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      160,
+      2048
+     ],
+     "bytes": 655360
+    },
+    {
+     "name": "moe_route_scale",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    },
+    {
+     "name": "moe_route_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_correction_bias",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    },
+    {
+     "name": "shared_gate",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      512,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_gate_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      512,
+      64
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "shared_up",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      512,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_up_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      512,
+      64
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_up_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "shared_down",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      2048,
+      512
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_down_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      2048,
+      16
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "expert_gate",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      160,
+      1024,
+      2048
+     ],
+     "bytes": 167772160
+    },
+    {
+     "name": "expert_gate_scale",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      160,
+      1024,
+      128
+     ],
+     "bytes": 20971520
+    },
+    {
+     "name": "expert_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160,
+      2
+     ],
+     "bytes": 1280
+    },
+    {
+     "name": "expert_down",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      160,
+      2048,
+      512
+     ],
+     "bytes": 83886080
+    },
+    {
+     "name": "expert_down_scale",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      160,
+      2048,
+      32
+     ],
+     "bytes": 10485760
+    },
+    {
+     "name": "expert_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    }
+   ],
+   "out": [
+    {
+     "name": "res_out",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      256,
+      2048
+     ],
+     "bytes": 1048576
+    }
+   ]
+  },
+  "pre_moe_1024": {
+   "file": "pre_moe_1024.axmodel",
+   "in": [
+    {
+     "name": "res_in",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2048
+     ],
+     "bytes": 4194304
+    },
+    {
+     "name": "ffn_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "valid_tokens",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_scratch",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      4,
+      1025,
+      2048
+     ],
+     "bytes": 16793600
+    },
+    {
+     "name": "moe_route",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      160,
+      2048
+     ],
+     "bytes": 655360
+    },
+    {
+     "name": "moe_route_scale",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    },
+    {
+     "name": "moe_route_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_correction_bias",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    },
+    {
+     "name": "shared_gate",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      512,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_gate_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      512,
+      64
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "shared_up",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      512,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_up_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      512,
+      64
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_up_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "shared_down",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      2048,
+      512
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_down_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      2048,
+      16
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "expert_gate",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      160,
+      1024,
+      2048
+     ],
+     "bytes": 167772160
+    },
+    {
+     "name": "expert_gate_scale",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      160,
+      1024,
+      128
+     ],
+     "bytes": 20971520
+    },
+    {
+     "name": "expert_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160,
+      2
+     ],
+     "bytes": 1280
+    },
+    {
+     "name": "expert_down",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      160,
+      2048,
+      512
+     ],
+     "bytes": 83886080
+    },
+    {
+     "name": "expert_down_scale",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      160,
+      2048,
+      32
+     ],
+     "bytes": 10485760
+    },
+    {
+     "name": "expert_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    }
+   ],
+   "out": [
+    {
+     "name": "res_out",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2048
+     ],
+     "bytes": 4194304
+    }
+   ]
+  },
+  "pre_moe_2048": {
+   "file": "pre_moe_2048.axmodel",
+   "in": [
+    {
+     "name": "res_in",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048,
+      2048
+     ],
+     "bytes": 8388608
+    },
+    {
+     "name": "ffn_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "valid_tokens",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_scratch",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      4,
+      2049,
+      2048
+     ],
+     "bytes": 33570816
+    },
+    {
+     "name": "moe_route",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      160,
+      2048
+     ],
+     "bytes": 655360
+    },
+    {
+     "name": "moe_route_scale",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    },
+    {
+     "name": "moe_route_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_correction_bias",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    },
+    {
+     "name": "shared_gate",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      512,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_gate_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      512,
+      64
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "shared_up",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      512,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_up_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      512,
+      64
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_up_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "shared_down",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      2048,
+      512
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_down_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      2048,
+      16
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "expert_gate",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      160,
+      1024,
+      2048
+     ],
+     "bytes": 167772160
+    },
+    {
+     "name": "expert_gate_scale",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      160,
+      1024,
+      128
+     ],
+     "bytes": 20971520
+    },
+    {
+     "name": "expert_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160,
+      2
+     ],
+     "bytes": 1280
+    },
+    {
+     "name": "expert_down",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      160,
+      2048,
+      512
+     ],
+     "bytes": 83886080
+    },
+    {
+     "name": "expert_down_scale",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      160,
+      2048,
+      32
+     ],
+     "bytes": 10485760
+    },
+    {
+     "name": "expert_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    }
+   ],
+   "out": [
+    {
+     "name": "res_out",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048,
+      2048
+     ],
+     "bytes": 8388608
+    }
+   ]
+  },
+  "pre_moe_4096": {
+   "file": "pre_moe_4096.axmodel",
+   "in": [
+    {
+     "name": "res_in",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      4096,
+      2048
+     ],
+     "bytes": 16777216
+    },
+    {
+     "name": "ffn_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "valid_tokens",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_scratch",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      4,
+      4097,
+      2048
+     ],
+     "bytes": 67125248
+    },
+    {
+     "name": "moe_route",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      160,
+      2048
+     ],
+     "bytes": 655360
+    },
+    {
+     "name": "moe_route_scale",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    },
+    {
+     "name": "moe_route_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_correction_bias",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    },
+    {
+     "name": "shared_gate",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      512,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_gate_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      512,
+      64
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "shared_up",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      512,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_up_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      512,
+      64
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_up_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "shared_down",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      2048,
+      512
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "shared_down_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      2048,
+      16
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "shared_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "expert_gate",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      160,
+      1024,
+      2048
+     ],
+     "bytes": 167772160
+    },
+    {
+     "name": "expert_gate_scale",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      160,
+      1024,
+      128
+     ],
+     "bytes": 20971520
+    },
+    {
+     "name": "expert_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160,
+      2
+     ],
+     "bytes": 1280
+    },
+    {
+     "name": "expert_down",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      160,
+      2048,
+      512
+     ],
+     "bytes": 83886080
+    },
+    {
+     "name": "expert_down_scale",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      160,
+      2048,
+      32
+     ],
+     "bytes": 10485760
+    },
+    {
+     "name": "expert_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      160
+     ],
+     "bytes": 640
+    }
+   ],
+   "out": [
+    {
+     "name": "res_out",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      4096,
+      2048
+     ],
+     "bytes": 16777216
+    }
+   ]
+  },
+  "pre_head": {
+   "file": "pre_head.axmodel",
+   "in": [
+    {
+     "name": "res_in",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      256,
+      2048
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "output_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "lm_head",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      130560,
+      2048
+     ],
+     "bytes": 267386880
+    },
+    {
+     "name": "lm_head_scale",
+     "dtype": 8,
+     "internal_dtype": 2,
+     "dtype_name": "u8",
+     "shape": [
+      130560,
+      64
+     ],
+     "bytes": 8355840
+    },
+    {
+     "name": "lm_head_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    }
+   ],
+   "out": [
+    {
+     "name": "logits",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      256,
+      130560
+     ],
+     "bytes": 66846720
+    }
+   ]
+  },
+  "pre_attn_pages": {
+   "file": "pre_attn_pages.axmodel",
+   "in": [
+    {
+     "name": "res_in",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      2048,
+      2048
+     ],
+     "bytes": 8388608
+    },
+    {
+     "name": "attn_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "w_q",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      8192,
+      2048
+     ],
+     "bytes": 16777216
+    },
+    {
+     "name": "w_q_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      8192,
+      64
+     ],
+     "bytes": 524288
+    },
+    {
+     "name": "w_q_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "w_k",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      256,
+      2048
+     ],
+     "bytes": 524288
+    },
+    {
+     "name": "w_k_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      256,
+      64
+     ],
+     "bytes": 16384
+    },
+    {
+     "name": "w_k_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "w_v",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      256,
+      2048
+     ],
+     "bytes": 524288
+    },
+    {
+     "name": "w_v_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      256,
+      64
+     ],
+     "bytes": 16384
+    },
+    {
+     "name": "w_v_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "w_o",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      2048,
+      4096
+     ],
+     "bytes": 8388608
+    },
+    {
+     "name": "w_o_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      2048,
+      128
+     ],
+     "bytes": 262144
+    },
+    {
+     "name": "w_o_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "q_norm_w",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      128
+     ],
+     "bytes": 512
+    },
+    {
+     "name": "k_norm_w",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      128
+     ],
+     "bytes": 512
+    },
+    {
+     "name": "cos",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      262144,
+      64
+     ],
+     "bytes": 67108864
+    },
+    {
+     "name": "sin",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      262144,
+      64
+     ],
+     "bytes": 67108864
+    },
+    {
+     "name": "position_ids",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      262144
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "attn_cache",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "cache_locations",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1024,
+      2
+     ],
+     "bytes": 8192
+    },
+    {
+     "name": "paging_indptr",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1024,
+      2
+     ],
+     "bytes": 8192
+    },
+    {
+     "name": "paging_last",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1024
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "indices",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1024
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "kv_write_page_offset",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "page_count",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "base_pages",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    }
+   ],
+   "out": [
+    {
+     "name": "res_out",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      2048,
+      2048
+     ],
+     "bytes": 8388608
+    }
+   ]
+  },
+  "dec_loop28": {
+   "file": "dec_loop28.axmodel",
+   "in": [
+    {
+     "name": "res_in",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "attn_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      28,
+      2048
+     ],
+     "bytes": 114688
+    },
+    {
+     "name": "w_q",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      28,
+      8192,
+      2048
+     ],
+     "bytes": 469762048
+    },
+    {
+     "name": "w_q_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      28,
+      8192,
+      64
+     ],
+     "bytes": 14680064
+    },
+    {
+     "name": "w_q_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      28,
+      1
+     ],
+     "bytes": 112
+    },
+    {
+     "name": "w_k",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      28,
+      256,
+      2048
+     ],
+     "bytes": 14680064
+    },
+    {
+     "name": "w_k_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      28,
+      256,
+      64
+     ],
+     "bytes": 458752
+    },
+    {
+     "name": "w_k_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      28,
+      1
+     ],
+     "bytes": 112
+    },
+    {
+     "name": "w_v",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      28,
+      256,
+      2048
+     ],
+     "bytes": 14680064
+    },
+    {
+     "name": "w_v_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      28,
+      256,
+      64
+     ],
+     "bytes": 458752
+    },
+    {
+     "name": "w_v_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      28,
+      1
+     ],
+     "bytes": 112
+    },
+    {
+     "name": "w_o",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      28,
+      2048,
+      4096
+     ],
+     "bytes": 234881024
+    },
+    {
+     "name": "w_o_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      28,
+      2048,
+      128
+     ],
+     "bytes": 7340032
+    },
+    {
+     "name": "w_o_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      28,
+      1
+     ],
+     "bytes": 112
+    },
+    {
+     "name": "qk_dummy",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      128
+     ],
+     "bytes": 512
+    },
+    {
+     "name": "cos",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      262144,
+      64
+     ],
+     "bytes": 67108864
+    },
+    {
+     "name": "sin",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      262144,
+      64
+     ],
+     "bytes": 67108864
+    },
+    {
+     "name": "position_ids",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      262144
+     ],
+     "bytes": 1048576
+    },
+    {
+     "name": "indptr",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      2
+     ],
+     "bytes": 8
+    },
+    {
+     "name": "indices",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1024
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "last_page_len",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "cache_location",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      2
+     ],
+     "bytes": 8
+    },
+    {
+     "name": "valid_tokens",
+     "dtype": 6,
+     "internal_dtype": 6,
+     "dtype_name": "i32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_scratch",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      4,
+      2,
+      2048
+     ],
+     "bytes": 32768
+    },
+    {
+     "name": "kv0",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv1",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv2",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv3",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv4",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv5",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv6",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv7",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv8",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv9",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv10",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv11",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv12",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv13",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv14",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv15",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv16",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv17",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv18",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv19",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv20",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv21",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv22",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv23",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv24",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv25",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv26",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "kv27",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1024,
+      2,
+      256,
+      2,
+      128
+     ],
+     "bytes": 268435456
+    },
+    {
+     "name": "ffn_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      28,
+      2048
+     ],
+     "bytes": 114688
+    },
+    {
+     "name": "dense_gate",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      1,
+      8192,
+      2048
+     ],
+     "bytes": 16777216
+    },
+    {
+     "name": "dense_gate_scale",
+     "dtype": 8,
+     "internal_dtype": 2,
+     "dtype_name": "u8",
+     "shape": [
+      1,
+      8192,
+      64
+     ],
+     "bytes": 524288
+    },
+    {
+     "name": "dense_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1,
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "dense_up",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      1,
+      8192,
+      2048
+     ],
+     "bytes": 16777216
+    },
+    {
+     "name": "dense_up_scale",
+     "dtype": 8,
+     "internal_dtype": 2,
+     "dtype_name": "u8",
+     "shape": [
+      1,
+      8192,
+      64
+     ],
+     "bytes": 524288
+    },
+    {
+     "name": "dense_up_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1,
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "dense_down",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      1,
+      2048,
+      8192
+     ],
+     "bytes": 16777216
+    },
+    {
+     "name": "dense_down_scale",
+     "dtype": 8,
+     "internal_dtype": 2,
+     "dtype_name": "u8",
+     "shape": [
+      1,
+      2048,
+      256
+     ],
+     "bytes": 524288
+    },
+    {
+     "name": "dense_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1,
+      1
+     ],
+     "bytes": 4
+    },
+    {
+     "name": "moe_route",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      27,
+      160,
+      2048
+     ],
+     "bytes": 17694720
+    },
+    {
+     "name": "moe_route_scale",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      27,
+      160
+     ],
+     "bytes": 17280
+    },
+    {
+     "name": "moe_route_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      27,
+      1
+     ],
+     "bytes": 108
+    },
+    {
+     "name": "moe_correction_bias",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      27,
+      160
+     ],
+     "bytes": 17280
+    },
+    {
+     "name": "shared_gate",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      27,
+      512,
+      2048
+     ],
+     "bytes": 28311552
+    },
+    {
+     "name": "shared_gate_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      27,
+      512,
+      64
+     ],
+     "bytes": 884736
+    },
+    {
+     "name": "shared_gate_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      27,
+      1
+     ],
+     "bytes": 108
+    },
+    {
+     "name": "shared_up",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      27,
+      512,
+      2048
+     ],
+     "bytes": 28311552
+    },
+    {
+     "name": "shared_up_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      27,
+      512,
+      64
+     ],
+     "bytes": 884736
+    },
+    {
+     "name": "shared_up_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      27,
+      1
+     ],
+     "bytes": 108
+    },
+    {
+     "name": "shared_down",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      27,
+      2048,
+      512
+     ],
+     "bytes": 28311552
+    },
+    {
+     "name": "shared_down_scale",
+     "dtype": 8,
+     "internal_dtype": 24,
+     "dtype_name": "e8m0",
+     "shape": [
+      27,
+      2048,
+      16
+     ],
+     "bytes": 884736
+    },
+    {
+     "name": "shared_down_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      27,
+      1
+     ],
+     "bytes": 108
+    },
+    {
+     "name": "expert_gate_g0",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      7,
+      160,
+      1024,
+      2048
+     ],
+     "bytes": 1174405120
+    },
+    {
+     "name": "expert_gate_scale_g0",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      7,
+      160,
+      1024,
+      128
+     ],
+     "bytes": 146800640
+    },
+    {
+     "name": "expert_gate_scale2_g0",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      7,
+      160,
+      2
+     ],
+     "bytes": 8960
+    },
+    {
+     "name": "expert_down_g0",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      7,
+      160,
+      2048,
+      512
+     ],
+     "bytes": 587202560
+    },
+    {
+     "name": "expert_down_scale_g0",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      7,
+      160,
+      2048,
+      32
+     ],
+     "bytes": 73400320
+    },
+    {
+     "name": "expert_down_scale2_g0",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      7,
+      160
+     ],
+     "bytes": 4480
+    },
+    {
+     "name": "expert_gate_g1",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      7,
+      160,
+      1024,
+      2048
+     ],
+     "bytes": 1174405120
+    },
+    {
+     "name": "expert_gate_scale_g1",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      7,
+      160,
+      1024,
+      128
+     ],
+     "bytes": 146800640
+    },
+    {
+     "name": "expert_gate_scale2_g1",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      7,
+      160,
+      2
+     ],
+     "bytes": 8960
+    },
+    {
+     "name": "expert_down_g1",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      7,
+      160,
+      2048,
+      512
+     ],
+     "bytes": 587202560
+    },
+    {
+     "name": "expert_down_scale_g1",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      7,
+      160,
+      2048,
+      32
+     ],
+     "bytes": 73400320
+    },
+    {
+     "name": "expert_down_scale2_g1",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      7,
+      160
+     ],
+     "bytes": 4480
+    },
+    {
+     "name": "expert_gate_g2",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      7,
+      160,
+      1024,
+      2048
+     ],
+     "bytes": 1174405120
+    },
+    {
+     "name": "expert_gate_scale_g2",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      7,
+      160,
+      1024,
+      128
+     ],
+     "bytes": 146800640
+    },
+    {
+     "name": "expert_gate_scale2_g2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      7,
+      160,
+      2
+     ],
+     "bytes": 8960
+    },
+    {
+     "name": "expert_down_g2",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      7,
+      160,
+      2048,
+      512
+     ],
+     "bytes": 587202560
+    },
+    {
+     "name": "expert_down_scale_g2",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      7,
+      160,
+      2048,
+      32
+     ],
+     "bytes": 73400320
+    },
+    {
+     "name": "expert_down_scale2_g2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      7,
+      160
+     ],
+     "bytes": 4480
+    },
+    {
+     "name": "expert_gate_g3",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      6,
+      160,
+      1024,
+      2048
+     ],
+     "bytes": 1006632960
+    },
+    {
+     "name": "expert_gate_scale_g3",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      6,
+      160,
+      1024,
+      128
+     ],
+     "bytes": 125829120
+    },
+    {
+     "name": "expert_gate_scale2_g3",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      6,
+      160,
+      2
+     ],
+     "bytes": 7680
+    },
+    {
+     "name": "expert_down_g3",
+     "dtype": 15,
+     "internal_dtype": 23,
+     "dtype_name": "fp4x2",
+     "shape": [
+      6,
+      160,
+      2048,
+      512
+     ],
+     "bytes": 503316480
+    },
+    {
+     "name": "expert_down_scale_g3",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      6,
+      160,
+      2048,
+      32
+     ],
+     "bytes": 62914560
+    },
+    {
+     "name": "expert_down_scale2_g3",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      6,
+      160
+     ],
+     "bytes": 3840
+    },
+    {
+     "name": "output_norm",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "lm_head",
+     "dtype": 11,
+     "internal_dtype": 17,
+     "dtype_name": "fp8",
+     "shape": [
+      130560,
+      2048
+     ],
+     "bytes": 267386880
+    },
+    {
+     "name": "lm_head_scale",
+     "dtype": 8,
+     "internal_dtype": 2,
+     "dtype_name": "u8",
+     "shape": [
+      130560,
+      64
+     ],
+     "bytes": 8355840
+    },
+    {
+     "name": "lm_head_scale2",
+     "dtype": 3,
+     "internal_dtype": 1,
+     "dtype_name": "f32",
+     "shape": [
+      1
+     ],
+     "bytes": 4
+    }
+   ],
+   "out": [
+    {
+     "name": "logits",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      130560
+     ],
+     "bytes": 261120
+    },
+    {
+     "name": "layer_out0",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out1",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out2",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out3",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out4",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out5",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out6",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out7",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out8",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out9",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out10",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out11",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out12",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out13",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out14",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out15",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out16",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out17",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out18",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out19",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out20",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out21",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out22",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out23",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out24",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out25",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out26",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    },
+    {
+     "name": "layer_out27",
+     "dtype": 9,
+     "internal_dtype": 16,
+     "dtype_name": "bf16",
+     "shape": [
+      1,
+      1,
+      2048
+     ],
+     "bytes": 4096
+    }
+   ]
+  }
+ },
+ "prefill_layers": {
+  "version": 2,
+  "rows": 256,
+  "cores": 4,
+  "page_rows": 256,
+  "max_pages": 16,
+  "head_pages": "all",
+  "tail_prefill": true,
+  "attention": {
+   "page_rows": 256,
+   "max_pages": 1024,
+   "cache": "attn_cache",
+   "layout": [
+    1024,
+    2,
+    256,
+    2,
+    128
+   ],
+   "per_layer": true
+  },
+  "residual": {
+   "dtype": "bf16",
+   "shape": [
+    4096,
+    2048
+   ],
+   "buffers": [
+    "res_a",
+    "res_b"
+   ],
+   "mid": "res_mid"
+  },
+  "scratch": {
+   "res_mid": {
+    "dtype": "bf16",
+    "shape": [
+     4096,
+     2048
+    ]
+   },
+   "moe_scratch": {
+    "dtype": "bf16",
+    "shape": [
+     4,
+     4097,
+     2048
+    ]
+   }
+  },
+  "moe": [
+   {
+    "pages": 1,
+    "kernel": "pre_moe_256"
+   },
+   {
+    "pages": 4,
+    "kernel": "pre_moe_1024",
+    "allowed_rows": [
+     1024
+    ]
+   },
+   {
+    "pages": 8,
+    "kernel": "pre_moe_2048"
+   },
+   {
+    "pages": 16,
+    "kernel": "pre_moe_4096"
+   }
+  ],
+  "calls": [
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 0,
+    "index": 0
+   },
+   {
+    "kernel": "pre_dense",
+    "layer": 0
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 1,
+    "index": 1
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 1
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 2,
+    "index": 2
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 2
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 3,
+    "index": 3
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 3
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 4,
+    "index": 4
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 4
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 5,
+    "index": 5
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 5
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 6,
+    "index": 6
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 6
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 7,
+    "index": 7
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 7
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 8,
+    "index": 8
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 8
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 9,
+    "index": 9
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 9
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 10,
+    "index": 10
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 10
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 11,
+    "index": 11
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 11
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 12,
+    "index": 12
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 12
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 13,
+    "index": 13
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 13
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 14,
+    "index": 14
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 14
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 15,
+    "index": 15
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 15
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 16,
+    "index": 16
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 16
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 17,
+    "index": 17
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 17
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 18,
+    "index": 18
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 18
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 19,
+    "index": 19
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 19
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 20,
+    "index": 20
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 20
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 21,
+    "index": 21
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 21
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 22,
+    "index": 22
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 22
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 23,
+    "index": 23
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 23
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 24,
+    "index": 24
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 24
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 25,
+    "index": 25
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 25
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 26,
+    "index": 26
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 26
+   },
+   {
+    "kernel": "pre_attn_pages",
+    "layer": 27,
+    "index": 27
+   },
+   {
+    "kernel": "pre_moe",
+    "layer": 27
+   },
+   {
+    "kernel": "pre_head"
+   }
+  ]
+ },
+ "decode_layers": {
+  "version": 1,
+  "rows": 1,
+  "cores": 4,
+  "residual": {
+   "dtype": "bf16",
+   "shape": [
+    1,
+    2048
+   ],
+   "buffers": [
+    "res_a",
+    "res_b"
+   ],
+   "mid": "res_mid"
+  },
+  "scratch": {
+   "res_mid": {
+    "dtype": "bf16",
+    "shape": [
+     1,
+     2048
+    ]
+   },
+   "moe_scratch": {
+    "dtype": "bf16",
+    "shape": [
+     4,
+     2,
+     2048
+    ]
+   }
+  },
+  "calls": [
+   {
+    "kernel": "dec_loop28"
+   }
+  ]
+ }
+}
