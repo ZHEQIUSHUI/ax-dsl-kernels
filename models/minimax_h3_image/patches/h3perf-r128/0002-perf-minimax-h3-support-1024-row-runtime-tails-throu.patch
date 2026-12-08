@@ -1,0 +1,155 @@
+From 7a8f7b9e95d96248b01f1bd7a88df70cf9a0713d Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Sun, 22 Nov 2026 14:33:14 +0800
+Subject: [PATCH 2/4] perf(minimax-h3): support 1024-row runtime tails through
+ R128
+
+---
+ .../minimax_h3/dense_attn_kernel.py           | 84 ++++++++++++++-----
+ 1 file changed, 65 insertions(+), 19 deletions(-)
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+index fc7239c08d..fb4faa155b 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+@@ -158,6 +158,38 @@ def _tail_column_penalty(offset, valid_len, width: int | None = None):
+     )
+ 
+ 
++def _runtime_tail_layout(token_count: int) -> tuple[int, int, bool]:
++    """Return (valid-prefix window, K/V tail width, custom geometry).
++
++    The historical dense path supports a final 256-row granule for widths that
++    end in an odd 256-row query state, and a final 512-row granule for widths
++    divisible by 512. High-resolution tiers may opt into a larger tail through
++    ``MINIMAX_H3_RUNTIME_GRANULE`` at trace/compile time. The value becomes a
++    graph constant; runtime ABI remains the same three INT32 sequence bounds.
++    """
++    default_tail = (
++        QUERY_GROUP_TILE
++        if token_count % QUERY_GROUP_TILE == 0
++        else QUERY_STATE_TILE
++    )
++    override = os.environ.get("MINIMAX_H3_RUNTIME_GRANULE")
++    valid_window = int(override) if override else default_tail
++    tail_size = max(default_tail, valid_window)
++    if valid_window < QUERY_STATE_TILE or valid_window % QUERY_STATE_TILE:
++        raise ValueError(
++            f"runtime granule must be a multiple of 256, got {valid_window}"
++        )
++    if tail_size > token_count:
++        raise ValueError(
++            f"runtime granule {tail_size} exceeds token_count {token_count}"
++        )
++    if (token_count - tail_size) % QUERY_GROUP_TILE:
++        raise ValueError(
++            f"runtime tail start {token_count - tail_size} must be 512-aligned"
++        )
++    return valid_window, tail_size, tail_size != default_tail
++
++
+ def _floor_to_granule(value, granule: int):
+     """Floor a positive runtime INT32 scalar to a whole token granule."""
+     quotient = ax.dsl.div(
+@@ -1429,12 +1461,10 @@ def _minimax_h3_attention(
+         assert QUERY_GROUP_TILE == KV_TILE * KV_MERGE_BLOCKS
+         assert token_count % QUERY_STATE_TILE == 0
+         # Tiers whose width is not a multiple of the 512-row query group end in
+-        # one 256-row query/K/V granule. Keeping that tail separate lets 1280
+-        # and 4352 use runtime bounds without rounding up to 1536/4608.
+-        runtime_tail_size = (
+-            QUERY_GROUP_TILE
+-            if token_count % QUERY_GROUP_TILE == 0
+-            else QUERY_STATE_TILE
++        # one 256-row query/K/V granule. High-resolution tiers can compile a
++        # larger tail granule while retaining the same runtime bounds ABI.
++        runtime_valid_window, runtime_tail_size, custom_runtime_tail = (
++            _runtime_tail_layout(token_count)
+         )
+         assert token_count >= runtime_tail_size
+         # The runtime tensor is ``[0, valid_len, token_count]``. Public callers
+@@ -1443,7 +1473,11 @@ def _minimax_h3_attention(
+         # final K/V granule is merged with a valid_len-derived mask.
+         runtime_valid_len = ax.dsl.load(sequence_bounds[1:2])
+         valid_group_stop = _scalar_i32(
+-            token_count - token_count % QUERY_GROUP_TILE,
++            (
++                token_count - runtime_tail_size
++                if custom_runtime_tail
++                else token_count - token_count % QUERY_GROUP_TILE
++            ),
+             "query_group_runtime_stop",
+         )
+         runtime_tail_offset = _scalar_u32(
+@@ -1462,6 +1496,7 @@ def _minimax_h3_attention(
+         runtime_kv_stop = None
+         runtime_tail_offset = None
+         runtime_tail_penalty = None
++        custom_runtime_tail = False
+ 
+     for segment_index, (segment_start, segment_end) in enumerate(
+         zip(host_sequence_bounds[:-1], host_sequence_bounds[1:])
+@@ -1606,13 +1641,25 @@ def _minimax_h3_attention(
+             )
+ 
+         if core_q is not None:
+-            # The prepared-Q odd 256-token state and query tail are contiguous.
+-            # Sweep them as one true-length final state instead of making the
+-            # remaining queries traverse K/V twice.
+-            final_query_start = segment_start + full_query_groups * QUERY_GROUP_TILE
++            # The prepared-Q final granule is processed as one tile in the
++            # historical 256/512 path. A larger runtime granule is split into
++            # 256-row query tiles that share the same masked K/V tail, keeping
++            # the wide score tensor within the existing OCM budget.
++            final_query_start = (
++                segment_start + token_count - runtime_tail_size
++                if runtime_bounds and custom_runtime_tail
++                else segment_start + full_query_groups * QUERY_GROUP_TILE
++            )
+             final_query_length = segment_end - final_query_start
+-            if final_query_length:
+-                q_heads = ax.dsl.load(core_q[final_query_start:segment_end, :, :])
++            tail_query_tile = (
++                QUERY_STATE_TILE
++                if runtime_bounds and custom_runtime_tail and runtime_tail_size > QUERY_GROUP_TILE
++                else final_query_length
++            )
++            tail_query_start = final_query_start
++            while tail_query_start < segment_end:
++                tail_query_end = min(tail_query_start + tail_query_tile, segment_end)
++                q_heads = ax.dsl.load(core_q[tail_query_start:tail_query_end, :, :])
+                 attn_index = ax.dsl.zeros((1,), dtype=ax.int32)
+                 attention = _query_tile_attention(
+                     q_heads,
+@@ -1639,9 +1686,10 @@ def _minimax_h3_attention(
+                     tail_penalty=runtime_tail_penalty,
+                 )
+                 ax.dsl.store(
+-                    r=core_attention[final_query_start:segment_end, :, :],
++                    r=core_attention[tail_query_start:tail_query_end, :, :],
+                     x=attention,
+                 )
++                tail_query_start = tail_query_end
+         elif full_query_single:
+             index = _scalar_i32(0, f"query_index_s{segment_index}")
+             start = _scalar_i32(
+@@ -2027,13 +2075,11 @@ def _validate_runtime_cu_seqlens(cu_seqlens: torch.Tensor, token_count: int):
+         raise ValueError(
+             f"runtime cu_seqlens must be [0, valid_len, {token_count}], got {values}"
+         )
+-    runtime_tail_size = (
+-        QUERY_GROUP_TILE if token_count % QUERY_GROUP_TILE == 0 else QUERY_STATE_TILE
+-    )
+-    if values[1] <= token_count - runtime_tail_size or values[1] > token_count:
++    runtime_valid_window, _, _ = _runtime_tail_layout(token_count)
++    if values[1] <= token_count - runtime_valid_window or values[1] > token_count:
+         raise ValueError(
+             f"runtime valid length must be in "
+-            f"({token_count - runtime_tail_size}, {token_count}], "
++            f"({token_count - runtime_valid_window}, {token_count}], "
+             f"got {values[1]}"
+         )
+     result = cu_seqlens.contiguous()
+-- 
+2.34.1
+

@@ -1,0 +1,890 @@
+From 588eda33f3c713028f871fe2b0cb15950bfb114a Mon Sep 17 00:00:00 2001
+From: lijun <lijun02@axera-tech.com>
+Date: Thu, 19 Nov 2026 20:33:50 +0800
+Subject: [PATCH 03/15] feat(minimax-h3): add offline prepare and benchmark
+ workflow
+
+---
+ .../SKILL.md                                  |  64 ++++
+ .../agents/openai.yaml                        |   3 +
+ .../references/board-cache-and-benchmark.md   | 146 +++++++++
+ .../references/offline-preparation.md         | 169 ++++++++++
+ .../run-minimax-h3-board-tests/SKILL.md       |   8 +-
+ .../references/runtime-bounds-and-perf.md     |   8 +-
+ .../minimax_h3/test_minimax_h3_real_shapes.py | 297 ++++++++++++------
+ 7 files changed, 598 insertions(+), 97 deletions(-)
+ create mode 100644 .agents/skills/prepare-benchmark-minimax-h3-board/SKILL.md
+ create mode 100644 .agents/skills/prepare-benchmark-minimax-h3-board/agents/openai.yaml
+ create mode 100644 .agents/skills/prepare-benchmark-minimax-h3-board/references/board-cache-and-benchmark.md
+ create mode 100644 .agents/skills/prepare-benchmark-minimax-h3-board/references/offline-preparation.md
+
+diff --git a/.agents/skills/prepare-benchmark-minimax-h3-board/SKILL.md b/.agents/skills/prepare-benchmark-minimax-h3-board/SKILL.md
+new file mode 100644
+index 0000000000..2dd0bb1503
+--- /dev/null
++++ b/.agents/skills/prepare-benchmark-minimax-h3-board/SKILL.md
+@@ -0,0 +1,64 @@
++---
++name: prepare-benchmark-minimax-h3-board
++description: Prepare and benchmark MiniMax-H3 real-shape BRUN cases by running compile-only preparation on the target AX board host, then reusing the same Python and cache identity for correctness, real-stimulus export, and axcl_run_model latency replay; not for ordinary board smoke tests or unrelated kernels.
++---
++
++# Prepare and Benchmark MiniMax-H3 Board Cases
++
++Use this skill when a MiniMax-H3 BRUN case must be prepared while its NPU is unavailable, then
++validated and benchmarked after the NPU recovers. The default preparation host is the target
++board host itself: preparation uses that host's canonical checkout, Python interpreter,
++`PYTHONPATH`, and toolchain, but `MINIMAX_H3_PREPARE_ONLY=1` prevents AXCL session creation and
++device execution.
++
++Do not use this skill for generic board health procedure or arbitrary model benchmarking. Board
++selection, device recovery, the board-46 `torch_axera` override, and normal launch safety remain
++owned by `run-minimax-h3-board-tests`.
++
++## Required Invariants
++
++- Keep correctness and performance measurements separate. A replay with `PERF_NO_REF=1` proves
++  latency, not numerical correctness.
++- Keep each case's `ref/`, `compile/`, `dump/`, and logs separate.
++- Prepare on the target board host by default. This removes Python-version, PYTHONPATH, compiler,
++  and toolchain skew between preparation and later board execution.
++- Preparation needs SSH and the canonical board-local checkout, but it does not need a healthy NPU
++  because it must not initialize AXCL or execute a model.
++- Never write a board cache miss into a shared NFS compile directory. A mismatch can fail late in
++  `onnx.save()` with `PermissionError`.
++- Reuse the same board Python and cache directories for preparation, correctness, and performance.
++  A cache miss after board-host preparation indicates environment/import skew; diagnose the skew
++  before considering manual key remapping.
++- Use the real stimulus exported by the test for replay. Do not benchmark a bare model or
++  generated/default inputs.
++- Measure one case at a time when latency matters. The board may queue concurrent work, but
++  concurrent owners can invalidate comparisons.
++
++## Workflow
++
++1. Identify the exact pytest node and its input contract: attention backend, weight format,
++   runtime `cu_seqlens`, seed, reference name, and expected cache root.
++2. On the target board host, verify source mount and imports, then prepare CPU reference and
++   AXModel with `MINIMAX_H3_PREPARE_ONLY=1`. Follow
++   [references/offline-preparation.md](references/offline-preparation.md).
++3. Verify the offline bundle before using a board: the target node passes, the reference is
++   non-empty, exactly one non-empty case-local AXModel exists, and the log contains no AXCL
++   session or model-load evidence.
++4. When the NPU recovers, bring up the board through `run-minimax-h3-board-tests`, including
++   device health and smoke checks.
++5. Run the BRUN correctness case using the same board interpreter, reference, and model cache
++   from preparation. Follow
++   [references/board-cache-and-benchmark.md](references/board-cache-and-benchmark.md).
++6. Confirm the preparation model is reused directly; do not manually remap cache keys unless
++   import/Python/toolchain parity has been proven and the mismatch is understood.
++7. Run a performance-only BRUN invocation with `MINIMAX_H3_DUMP_STIMULUS` and
++   `PERF_NO_REF=1`, then replay the exact model with `-i`, `-o`, `-l`, and `-r 3`.
++8. Report model path and hash, cache-hit evidence, stimulus path, warmup/repeat, min/max/avg,
++   logs, and any unrelated NPU owners observed after the run.
++
++## References
++
++- [Offline preparation](references/offline-preparation.md): prepare-only mode, artifact layout,
++  board-host commands, and acceptance checks.
++- [Board cache and benchmark](references/board-cache-and-benchmark.md): cache-hit verification,
++  real-stimulus replay, and performance reporting.
+diff --git a/.agents/skills/prepare-benchmark-minimax-h3-board/agents/openai.yaml b/.agents/skills/prepare-benchmark-minimax-h3-board/agents/openai.yaml
+new file mode 100644
+index 0000000000..b854c0025d
+--- /dev/null
++++ b/.agents/skills/prepare-benchmark-minimax-h3-board/agents/openai.yaml
+@@ -0,0 +1,3 @@
++interface:
++  display_name: "Prepare and Benchmark MiniMax-H3"
++  short_description: "Prepare offline H3 artifacts and benchmark them on AX boards"
+diff --git a/.agents/skills/prepare-benchmark-minimax-h3-board/references/board-cache-and-benchmark.md b/.agents/skills/prepare-benchmark-minimax-h3-board/references/board-cache-and-benchmark.md
+new file mode 100644
+index 0000000000..4d9e5695da
+--- /dev/null
++++ b/.agents/skills/prepare-benchmark-minimax-h3-board/references/board-cache-and-benchmark.md
+@@ -0,0 +1,146 @@
++# Board Correctness and Real-Input Benchmark
++
++This stage starts after board-host preparation succeeds. Read and follow
++`run-minimax-h3-board-tests` and its `references/board-commands.md` for device health, smoke tests,
++board-specific environment, recovery, and launch rules.
++
++## Cache Reuse
++
++Board-host preparation and later execution must use the same:
++
++- canonical board checkout;
++- board Python interpreter;
++- effective `PYTHONPATH` order;
++- dependency and toolchain environment;
++- `MINIMAX_H3_REFERENCE_CACHE` and `MINIMAX_H3_BRUN_CACHE` case directories.
++
++Under those conditions the AXModel filename produced during preparation should be selected
++directly during the later BRUN run. Verify:
++
++- the test log prints the expected `BRUN model=<prepared-model-path>`;
++- graph lowering and compilation messages do not reappear;
++- the model path remains inside the writable board-local cache.
++
++Do not manually rename or map an AXModel to another board cache key as a routine step. A cache miss
++means preparation and execution did not use the same environment. Compare:
++
++```bash
++"$PYTHON" - <<'PY'
++import platform
++import axnn
++import sgl_kernel_axera
++from axnn.yamain.command.version import commit, version
++
++print("python:", platform.python_version())
++print("axnn:", axnn.__file__)
++print("sgl_kernel_axera:", sgl_kernel_axera.__file__)
++print("toolchain:", version(), commit())
++PY
++```
++
++Also compare the cache-key components for the kernel/helper set if needed. Correct the import path,
++checkout, or interpreter rather than bypassing the compatibility check. Never point a cache-miss
++run at the shared NFS compile directory; a late `onnx.save()` can fail with `PermissionError`.
++
++## Correctness Run
++
++After the NPU recovers and passes device health, use the preparation reference and model cache.
++Keep `PERF_NO_REF` unset:
++
++```bash
++set -o pipefail
++case_root=<case-root>
++export RUN_MODE=BRUN
++export RUN_MINIMAX_H3_REAL_SHAPE_BRUN=1
++unset MINIMAX_H3_PREPARE_ONLY PERF_NO_REF
++
++MINIMAX_H3_REFERENCE_CACHE="$case_root/ref" \
++MINIMAX_H3_BRUN_CACHE="$case_root/compile" \
++timeout 3600 pytest -vv -s -p no:cacheprovider \
++  '<test-node-id>' \
++  2>&1 | tee "$case_root/correctness.log"
++exit ${PIPESTATUS[0]}
++```
++
++Require `reference cache hit`, numeric tolerances to pass, and the exact prepared `BRUN model=` path.
++
++## Export Real Replay Stimulus
++
++Run the same BRUN node with performance-only settings:
++
++```bash
++set -o pipefail
++case_root=<case-root>
++export PERF_NO_REF=1
++export MINIMAX_H3_DUMP_STIMULUS=<fresh-board-local-stimulus-root>
++
++MINIMAX_H3_REFERENCE_CACHE="$case_root/ref" \
++MINIMAX_H3_BRUN_CACHE="$case_root/compile" \
++timeout 3600 pytest -vv -s -p no:cacheprovider \
++  '<test-node-id>' \
++  2>&1 | tee "$case_root/performance.log"
++exit ${PIPESTATUS[0]}
++```
++
++The test prints:
++
++```text
++<case-name>: dumped N runtime stimulus inputs to <dir> (list=<dir>/list.txt)
++<case-name>_brun: BRUN model=<exact-model-path>
++```
++
++Verify:
++
++```bash
++test -s "$STIMULUS/list.txt"
++test -s "$STIMULUS/input/0/sequence_bounds.bin"   # runtime-cu_seqlens case
++od -An -t d4 "$STIMULUS/input/0/sequence_bounds.bin"
++```
++
++For the canonical runtime case, bounds must be:
++
++```text
++[0, 38233, 38400]
++```
++
++`PERF_NO_REF=1` is performance-only and must not be reported as numerical validation.
++
++## Replay
++
++Use the exact model path printed by this run. Create a fresh output directory to avoid deleting
++existing artifacts:
++
++```bash
++mkdir -p "$STIMULUS/output/0"
++
++timeout 600 /usr/local/axhelix/bin/axcl_run_model \
++  -m "$MODEL" \
++  -i "$STIMULUS/input" \
++  -o "$STIMULUS/output" \
++  -l "$STIMULUS/list.txt" \
++  -r 3 \
++  2>&1 | tee "$LOG"
++```
++
++`axcl_run_model` defaults to `warmup=1`, `repeat=1`; passing `-r 3` keeps warmup `1` and performs
++three measured repeats. A bare model replay or a command missing any of `-i`, `-o`, or `-l` is
++invalid for this case.
++
++## Reporting
++
++Report:
++
++- exact pytest node and pass/fail;
++- preparation and board execution interpreter, checkout, and toolchain identity;
++- reference path;
++- prepared model path/hash and evidence that the same cache entry was reused;
++- stimulus path and input count;
++- runtime bounds when applicable;
++- warmup and repeat;
++- min/max/avg latency and spread;
++- test, stimulus, and replay log paths;
++- confirmation that this invocation's pytest/replay processes exited.
++
++If unrelated SGLang, VLLM, bringup, or other AXCL processes remain, do not kill them. Note that
++the measurement represents the board's current shared state and may be affected by another
++workload.
+diff --git a/.agents/skills/prepare-benchmark-minimax-h3-board/references/offline-preparation.md b/.agents/skills/prepare-benchmark-minimax-h3-board/references/offline-preparation.md
+new file mode 100644
+index 0000000000..87c3a6cdd0
+--- /dev/null
++++ b/.agents/skills/prepare-benchmark-minimax-h3-board/references/offline-preparation.md
+@@ -0,0 +1,169 @@
++# Offline CPU Reference and AXModel Preparation
++
++Run this procedure on the target board host while its NPU is unavailable or reserved. It generates
++the deterministic CPU reference and AXModel without initializing AXCL or executing device work.
++Using the board host is the default because the AXDSL cache key covers imported source ASTs,
++helper ASTs, external values, toolchain identity, Python-dependent metadata, and dependency
++versions. A local checkout with different Python or package-resolution order can produce a
++different key even when the source files look identical.
++
++## Current Test Support
++
++`test_minimax_h3_real_shapes.py` supports prepare-only mode through:
++
++```text
++MINIMAX_H3_PREPARE_ONLY=1
++```
++
++The current implementation is scoped to `test_real_shape_dit_block_brun`. It:
++
++1. constructs the same deterministic inputs as normal BRUN;
++2. loads or generates the CPU reference;
++3. configures the builder's case-specific dump and cache paths;
++4. intercepts the first `minimax_h3_dit_block_kernel` launch;
++5. calls `KernelBuilder.compile(*args, **kwargs)`;
++6. verifies the returned AXModel is non-empty and returns without AXCL execution.
++
++The interception and `ensure_brun_session` patch must be restored in `finally`. Keep this
++mechanism in the test-local launch helper rather than changing the kernel wrapper ABI. Extending
++the switch to another BRUN test also requires extending the autouse fixture bypass for that exact
++test function.
++
++## Artifact Layout
++
++Use a writable board-local root under the isolated HOME, not a shared NFS compile directory:
++
++```text
++$HOME/minimax_h3_offline_prepare_<timestamp>/
++├── <case>/
++│   ├── compile/
++│   ├── dump/
++│   ├── ref/
++│   └── prepare.log
++└── ...
++```
++
++## Board-Host Setup
++
++Read `run-minimax-h3-board-tests` and its `references/board-commands.md` for the current board
++environment. Preparation needs SSH, source-mount, and import checks; it does not need device health
++because no AXCL session is created.
++
++Board 46 example:
++
++```bash
++cd /home/ai01/lijun/npu-codebase
++source script/npu_dev
++
++export HOME=/home/ai01/lijun/npu-codebase/minimax-h3-board-real-home/minimax-h3-real-home
++export TORCH_AXERA_OVERRIDE="$HOME/torch_axera_board48"
++export PYTHONNOUSERSITE=1
++export PYTHONDONTWRITEBYTECODE=1
++
++REPO=$(pwd)
++export PYTHONPATH="$TORCH_AXERA_OVERRIDE:$REPO/axnn:$REPO/sgl-kernel-axera/python:$REPO/sdk:$REPO/infra:$REPO/integ:$REPO/deploy:$REPO/axengine/python:$REPO/tools:$REPO/torch_axera/third_party"
++
++PYTHON=/home/ai01/miniforge3/envs/ax8860_dev/bin/python
++```
++
++Verify imports before generating artifacts:
++
++```bash
++"$PYTHON" - <<'PY'
++from pathlib import Path
++import platform
++
++import axnn
++import sgl_kernel_axera
++from axnn.yamain.command.version import commit, version
++
++repo = Path.cwd().resolve()
++print("python:", platform.python_version())
++print("axnn:", axnn.__file__)
++print("sgl_kernel_axera:", sgl_kernel_axera.__file__)
++print("toolchain:", version(), commit())
++
++assert Path(axnn.__file__).resolve().is_relative_to(repo)
++assert Path(sgl_kernel_axera.__file__).resolve().is_relative_to(repo)
++PY
++```
++
++If `axnn` or `sgl_kernel_axera` resolves outside the canonical board checkout, stop. Do not compile
++with a shadowed package.
++
++Set the prepare-only environment:
++
++```bash
++export MINIMAX_H3_PREPARE_ONLY=1
++export RUN_MODE=BRUN
++export RUN_MINIMAX_H3_REAL_SHAPE_BRUN=1
++export MINIMAX_H3_REFERENCE_CACHE=<case-root>/ref
++export MINIMAX_H3_BRUN_CACHE=<case-root>/compile
++export TMPDIR=<case-root>/dump
++unset PERF_NO_REF
++```
++
++The test intentionally rejects `MINIMAX_H3_PREPARE_ONLY=1` with `PERF_NO_REF=1`.
++
++## Commands
++
++Static NVFP4:
++
++```bash
++set -o pipefail
++case_root=<case-root>
++timeout 7200 "$PYTHON" -m pytest -q -s -p no:cacheprovider \
++  'sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py::test_real_shape_dit_block_brun[dense-nvfp4]' \
++  2>&1 | tee "$case_root/prepare.log"
++exit ${PIPESTATUS[0]}
++```
++
++Runtime `cu_seqlens` NVFP4:
++
++```bash
++set -o pipefail
++case_root=<case-root>
++timeout 7200 "$PYTHON" -m pytest -q -s -p no:cacheprovider \
++  'sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py::test_real_shape_dit_block_brun[dense-nvfp4-runtime-cu-seqlens]' \
++  2>&1 | tee "$case_root/prepare.log"
++exit ${PIPESTATUS[0]}
++```
++
++Reuse an existing reference only when seed, inputs, and reference name match. Copying it into the
++case-local `ref/` directory is valid and better than rebuilding the same large tensor.
++
++Full-shape runtime references can take about an hour and tens of GiB of host RAM. A CPU-active
++process with no new stdout is not necessarily stuck.
++
++## Acceptance Checks
++
++```bash
++test -s <case-root>/ref/<reference-name>.<seed>.pt
++find <case-root>/compile -maxdepth 1 -type f \
++  -name '*.compiled.axmodel' -size +0 | wc -l
++rg -n 'reference cache (hit|written)|PREPARE_ONLY=1 compiled model|passed' \
++  <case-root>/prepare.log
++```
++
++Required:
++
++- the pytest node passes;
++- exactly one non-empty AXModel exists in the case cache;
++- the log names the reference source and exact AXModel path;
++- no AXCL session initialization, model loading, simulator execution, or `axcl_run_model` evidence
++  appears in the prepare log.
++
++For the canonical current cases, expected reference names include:
++
++```text
++real_shape_dit_block_dense_nvfp4.53003.pt
++real_shape_dit_block_dense_nvfp4_runtime_cu_seqlens.53003.pt
++```
++
++## Local Host Fallback
++
++Use local preparation only when the board host is unreachable. It requires a local environment with
++the exact Python version and dependency resolution used by the board, plus explicit canonical
++`PYTHONPATH` ordering so the shared checkout wins over stale editable installs. Treat a resulting
++cache-key mismatch as an alignment failure; manual model-key remapping bypasses the compatibility
++check and is not part of the default workflow.
+diff --git a/.agents/skills/run-minimax-h3-board-tests/SKILL.md b/.agents/skills/run-minimax-h3-board-tests/SKILL.md
+index 6c69dd8afe..0fec7b6cb0 100644
+--- a/.agents/skills/run-minimax-h3-board-tests/SKILL.md
++++ b/.agents/skills/run-minimax-h3-board-tests/SKILL.md
+@@ -47,10 +47,10 @@ Read the reference matching the current step:
+ ## Runtime-bounds and performance gates
+ 
+ For a real-shape runtime `cu_seqlens` case such as
+-`test_real_shape_dit_block_runtime_cu_seqlens_brun`, do not infer the AXModel from cache-file
+-mtime and do not benchmark a bare `axcl_run_model -m <model>` run. That replay does not provide
+-the test's real tensors (including the runtime `[0, valid_len, token_count]` bounds), so its
+-latency is not attributable to the tested case.
++`test_real_shape_dit_block_brun[dense-fp8-runtime-cu-seqlens]`, do not infer the AXModel from
++cache-file mtime and do not benchmark a bare `axcl_run_model -m <model>` run. That replay does
++not provide the test's real tensors (including the runtime `[0, valid_len, token_count]` bounds),
++so its latency is not attributable to the tested case.
+ 
+ Use the procedure in `references/runtime-bounds-and-perf.md`:
+ 
+diff --git a/.agents/skills/run-minimax-h3-board-tests/references/runtime-bounds-and-perf.md b/.agents/skills/run-minimax-h3-board-tests/references/runtime-bounds-and-perf.md
+index 60d091840a..536059656f 100644
+--- a/.agents/skills/run-minimax-h3-board-tests/references/runtime-bounds-and-perf.md
++++ b/.agents/skills/run-minimax-h3-board-tests/references/runtime-bounds-and-perf.md
+@@ -2,8 +2,8 @@
+ 
+ This reference owns the common mistakes made when measuring a MiniMax-H3 BRUN case with
+ `axcl_run_model`, especially real-shape runtime `cu_seqlens` cases. Follow it for
+-`test_minimax_h3_real_shapes.py::test_real_shape_dit_block_runtime_cu_seqlens_brun` and any
+-similar runtime-bounds test.
++`test_minimax_h3_real_shapes.py::test_real_shape_dit_block_brun[dense-fp8-runtime-cu-seqlens]`
++and any similar runtime-bounds test.
+ 
+ ## Correct runtime-bounds procedure
+ 
+@@ -17,8 +17,8 @@ export MINIMAX_H3_DUMP_STIMULUS=<isolated-home>/minimax_h3_runtime_stimulus
+ export PERF_NO_REF=1
+ 
+ timeout 3600 "$PYTHON" -m pytest -vv -s -p no:cacheprovider \
+-  "$TEST::test_real_shape_dit_block_runtime_cu_seqlens_brun" \
+-  2>&1 | tee "$HOME/minimax_h3_real_dit_block_runtime_cu_seqlens_brun.log"
++  "$TEST::test_real_shape_dit_block_brun[dense-fp8-runtime-cu-seqlens]" \
++  2>&1 | tee "$HOME/minimax_h3_real_dit_block_dense_fp8_runtime_cu_seqlens_brun.log"
+ ```
+ 
+ `PERF_NO_REF=1` skips expensive CPU reference generation when only the compiled model and
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py
+index de2e73073e..0d05f5a67f 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_real_shapes.py
+@@ -7,6 +7,7 @@ import pytest
+ import torch
+ 
+ import axnn.dsl as ax
++from axnn.dsl.builder_ import KernelBuilder
+ from sgl_kernel_axera.minimax_h3 import kernels as MODULE
+ from axnn.dsl.ctx import ctx as _dsl_ctx
+ from sgl_kernel_axera.minimax_h3.test_minimax_h3_attention import (
+@@ -47,15 +48,21 @@ REDUCED_TOKENS = 1024
+ REDUCED_TOKENS_512 = 512
+ REDUCED_RUNTIME_VALID_TOKENS_512 = 313
+ REDUCED_RUNTIME_VALID_TOKENS_1024 = 1000
++DIT_BLOCK_CASE_PARAMS = ("attention_impl", "weight_format", "runtime_cu_seqlens")
+ DIT_BLOCK_CASES = (
+-    pytest.param("dense", "bf16", id="dense"),
+-    pytest.param("dense", "nvfp4", id="dense-nvfp4"),
+-    pytest.param("dense", "mxfp8", id="dense-mxfp8"),
+-    pytest.param("dense", "fp8", id="dense-fp8"),
+-    pytest.param("sol_attn", "bf16", id="sol_attn"),
+-    pytest.param("sol_attn", "nvfp4", id="sol_attn-nvfp4"),
+-    pytest.param("sol_attn", "mxfp8", id="sol_attn-mxfp8"),
+-    pytest.param("sol_attn", "fp8", id="sol_attn-fp8"),
++    pytest.param("dense", "bf16", False, id="dense"),
++    pytest.param("dense", "nvfp4", False, id="dense-nvfp4"),
++    pytest.param("dense", "mxfp8", False, id="dense-mxfp8"),
++    pytest.param("dense", "fp8", False, id="dense-fp8"),
++    pytest.param("sol_attn", "bf16", False, id="sol_attn"),
++    pytest.param("sol_attn", "nvfp4", False, id="sol_attn-nvfp4"),
++    pytest.param("sol_attn", "mxfp8", False, id="sol_attn-mxfp8"),
++    pytest.param("sol_attn", "fp8", False, id="sol_attn-fp8"),
++    # Runtime cu_seqlens is implemented by the dense attention path only.
++    pytest.param("dense", "bf16", True, id="dense-runtime-cu-seqlens"),
++    pytest.param("dense", "nvfp4", True, id="dense-nvfp4-runtime-cu-seqlens"),
++    pytest.param("dense", "mxfp8", True, id="dense-mxfp8-runtime-cu-seqlens"),
++    pytest.param("dense", "fp8", True, id="dense-fp8-runtime-cu-seqlens"),
+ )
+ 
+ CRUN_GATE = "RUN_MINIMAX_H3_REAL_SHAPE_CRUN"
+@@ -63,6 +70,7 @@ BRUN_GATE = "RUN_MINIMAX_H3_REAL_SHAPE_BRUN"
+ BRUN_CACHE_ENV = "MINIMAX_H3_BRUN_CACHE"
+ REFERENCE_CACHE_ENV = "MINIMAX_H3_REFERENCE_CACHE"
+ PERF_NO_REF_ENV = "PERF_NO_REF"
++PREPARE_ONLY_ENV = "MINIMAX_H3_PREPARE_ONLY"
+ # When set, the BRUN/Sol test dumps the exact runtime input tensors of the
+ # launched kernel into `<dir>/stimulus/input/0/<name>.bin` with a `list.txt`, so
+ # `axcl_run_model -i <dir>/stimulus/input -l <dir>/stimulus/list.txt` replays the
+@@ -159,6 +167,10 @@ def _perf_no_ref_enabled():
+     return os.environ.get(PERF_NO_REF_ENV) == "1"
+ 
+ 
++def _prepare_only_enabled():
++    return os.environ.get(PREPARE_ONLY_ENV) == "1"
++
++
+ def _skip_unless_real_shape_enabled():
+     if _selected_run_mode() is None:
+         pytest.skip(f"set {CRUN_GATE}=1 or {BRUN_GATE}=1 to run real-shape monitors")
+@@ -284,10 +296,14 @@ def _launch_on_axera(runner, *args, **kwargs):
+ 
+ 
+ @pytest.fixture(autouse=True)
+-def _real_shape_runtime(monkeypatch):
++def _real_shape_runtime(monkeypatch, request):
+     """Give CRUN tests an identity path and BRUN tests per-test AXCL ownership."""
+     run_mode = _selected_run_mode()
+-    if run_mode is not ax.RunMode.BRUN:
++    prepare_only = (
++        _prepare_only_enabled()
++        and request.function.__name__ == "test_real_shape_dit_block_brun"
++    )
++    if run_mode is not ax.RunMode.BRUN or prepare_only:
+         yield
+         return
+ 
+@@ -520,6 +536,42 @@ def _print_brun_model_path(builder, name):
+     print(f"{name}: BRUN model={model_path}")
+ 
+ 
++class _PrepareOnlyComplete(Exception):
++    def __init__(self, model_path):
++        super().__init__(str(model_path))
++        self.model_path = Path(model_path)
++
++
++def _launch_dit_block(builder, *args, **kwargs):
++    """Run BRUN normally, or compile one AXModel without initializing AXCL."""
++    if not _prepare_only_enabled():
++        return MODULE.run_minimax_h3_dit_block(*args, **kwargs), None
++
++    original_call = KernelBuilder.__call__
++    original_ensure_brun_session = MODULE.ensure_brun_session
++
++    def compile_only_call(self, *launch_args, **launch_kwargs):
++        if self is not builder:
++            return original_call(self, *launch_args, **launch_kwargs)
++        model_path = Path(self.compile(*launch_args, **launch_kwargs))
++        if not model_path.is_file() or model_path.stat().st_size == 0:
++            raise RuntimeError(
++                f"prepare-only compilation produced no AXModel: {model_path}"
++            )
++        raise _PrepareOnlyComplete(model_path)
++
++    KernelBuilder.__call__ = compile_only_call
++    MODULE.ensure_brun_session = lambda: None
++    try:
++        MODULE.run_minimax_h3_dit_block(*args, **kwargs)
++    except _PrepareOnlyComplete as complete:
++        return None, complete.model_path
++    finally:
++        KernelBuilder.__call__ = original_call
++        MODULE.ensure_brun_session = original_ensure_brun_session
++    raise RuntimeError("prepare-only interception did not compile an AXModel")
++
++
+ def _assert_streamed_accuracy(name, got, expected, *, atol, rtol):
+     absolute_sum = 0.0
+     element_count = 0
+@@ -620,6 +672,73 @@ def test_reference_cache_roundtrip(tmp_path, monkeypatch):
+     assert list(tmp_path.glob(expected_path.name)) == [expected_path]
+ 
+ 
++def test_prepare_only_requires_reference_generation(monkeypatch):
++    monkeypatch.setenv(PREPARE_ONLY_ENV, "1")
++    monkeypatch.setenv(PERF_NO_REF_ENV, "1")
++
++    with pytest.raises(
++        RuntimeError,
++        match=f"{PREPARE_ONLY_ENV}=1 requires {PERF_NO_REF_ENV} to be unset",
++    ):
++        _run_real_shape_dit_block_brun("dense", "nvfp4")
++
++
++def test_prepare_only_compiles_without_brun_session(monkeypatch, tmp_path):
++    model_path = tmp_path / "fake.compiled.axmodel"
++
++    class FakeKernelBuilder:
++        def __init__(self):
++            self.executed = False
++
++        def compile(self, *args, **kwargs):
++            model_path.write_bytes(b"compiled")
++            return model_path
++
++        def __call__(self, *args, **kwargs):
++            self.executed = True
++            raise AssertionError("prepare-only mode must not execute the kernel")
++
++    original_call = FakeKernelBuilder.__call__
++    builder = FakeKernelBuilder()
++    monkeypatch.setitem(globals(), "KernelBuilder", FakeKernelBuilder)
++    monkeypatch.setenv(PREPARE_ONLY_ENV, "1")
++    monkeypatch.setattr(
++        MODULE,
++        "ensure_brun_session",
++        lambda: pytest.fail("prepare-only mode initialized the BRUN session"),
++    )
++    monkeypatch.setattr(
++        MODULE,
++        "run_minimax_h3_dit_block",
++        lambda *args, **kwargs: builder(),
++    )
++
++    output, prepared_model = _launch_dit_block(builder)
++
++    assert output is None
++    assert prepared_model == model_path
++    assert not builder.executed
++    assert FakeKernelBuilder.__call__ is original_call
++
++
++def test_launch_dit_block_preserves_normal_brun(monkeypatch):
++    expected = object()
++    calls = []
++
++    def run(*args, **kwargs):
++        calls.append((args, kwargs))
++        return expected
++
++    monkeypatch.delenv(PREPARE_ONLY_ENV, raising=False)
++    monkeypatch.setattr(MODULE, "run_minimax_h3_dit_block", run)
++
++    output, prepared_model = _launch_dit_block(object(), 1, named=2)
++
++    assert output is expected
++    assert prepared_model is None
++    assert calls == [((1,), {"named": 2})]
++
++
+ def test_t2va_default_five_second_real_shape_contract():
+     assert (HIDDEN, MODULE.HEAD_CNT, HEAD_DIM, FFN_WIDTH) == (5376, 56, 128, 14336)
+     assert (VIDEO_ROWS, AUDIO_ROWS) == (37296, 400)
+@@ -695,6 +814,12 @@ def _run_real_shape_dit_block_brun(
+     assert weight_format in {"bf16", "nvfp4", "mxfp8", "fp8"}
+     if runtime_cu_seqlens:
+         assert attention_impl == "dense"
++    prepare_only = _prepare_only_enabled()
++    perf_no_ref = _perf_no_ref_enabled()
++    if prepare_only and perf_no_ref:
++        raise RuntimeError(
++            f"{PREPARE_ONLY_ENV}=1 requires {PERF_NO_REF_ENV} to be unset"
++        )
+     _skip_unless_real_shape_run_mode(ax.RunMode.BRUN)
+     _seed_all()
+     token_count = RUNTIME_TOKENS if runtime_cu_seqlens else TOKENS
+@@ -776,16 +901,40 @@ def _run_real_shape_dit_block_brun(
+         )
+     else:
+         launch_cu_seqlens = SEQUENCE_BOUNDS
+-    perf_no_ref = _perf_no_ref_enabled()
++    mode_label = ax.RunMode.BRUN.value.lower()
++
++    def load_reference():
++        return _load_or_build_reference(
++            f"real_shape_dit_block_{case_name}"
++            f"{_sol_routing_reference_suffix(case_name)}",
++            lambda: _block_reference(
++                x,
++                combined_indices,
++                norm1_weight,
++                norm2_weight,
++                adaln_params,
++                qkv_reference,
++                q_norm_weight,
++                k_norm_weight,
++                out_reference,
++                fc1_reference,
++                fc2_reference,
++                (0, USED_ROWS, token_count),
++                rope_cache,
++                attention_impl,
++            ),
++        )
++
++    expected = load_reference() if prepare_only else None
+ 
+     ax.init(chip_num=1, core_num=4)
+     builder = MODULE.minimax_h3_dit_block_kernel
+-    mode_label = ax.RunMode.BRUN.value.lower()
+     _prepare_builder(
+         builder,
+         TMP_ROOT / f"minimax_h3_real_block_{mode_label}_{case_name}",
+     )
+-    output = MODULE.run_minimax_h3_dit_block(
++    output, prepared_model = _launch_dit_block(
++        builder,
+         x,
+         adaln_input,
+         combined_indices,
+@@ -811,6 +960,15 @@ def _run_real_shape_dit_block_brun(
+         core_num=4,
+         attention_impl=attention_impl,
+     )
++    if prepared_model is not None:
++        del fc1_reference, fc2_reference
++        print(
++            f"real_shape_dit_block_{case_name}_{mode_label}: "
++            f"{PREPARE_ONLY_ENV}=1 compiled model={prepared_model} "
++            f"bytes={prepared_model.stat().st_size}"
++        )
++        return
++
+     assert output.shape == x.shape
+     _dump_runtime_stimulus(case_name)
+     if perf_no_ref:
+@@ -819,28 +977,8 @@ def _run_real_shape_dit_block_brun(
+             f"{PERF_NO_REF_ENV}=1, skipping CPU reference generation "
+             "and accuracy comparison"
+         )
+-        expected = None
+-    else:
+-        expected = _load_or_build_reference(
+-            f"real_shape_dit_block_{case_name}"
+-            f"{_sol_routing_reference_suffix(case_name)}",
+-            lambda: _block_reference(
+-                x,
+-                combined_indices,
+-                norm1_weight,
+-                norm2_weight,
+-                adaln_params,
+-                qkv_reference,
+-                q_norm_weight,
+-                k_norm_weight,
+-                out_reference,
+-                fc1_reference,
+-                fc2_reference,
+-                (0, USED_ROWS, token_count),
+-                rope_cache,
+-                attention_impl,
+-            ),
+-        )
++    elif expected is None:
++        expected = load_reference()
+     del fc1_reference, fc2_reference
+     if not perf_no_ref:
+         # Runtime padding rows are deliberately undefined: the contract is that
+@@ -863,19 +1001,13 @@ def _run_real_shape_dit_block_brun(
+     _print_brun_model_path(builder, f"real_shape_dit_block_{case_name}_{mode_label}")
+ 
+ 
+-@pytest.mark.parametrize(("attention_impl", "weight_format"), DIT_BLOCK_CASES)
+-def test_real_shape_dit_block_brun(attention_impl, weight_format):
+-    _run_real_shape_dit_block_brun(attention_impl, weight_format)
+-
+-
+-def test_real_shape_dit_block_runtime_cu_seqlens_brun():
+-    """Validate the dense DiT block with a runtime 3-element cu_seqlens tensor.
+-
+-    The valid prefix is the exact non-512-aligned ``USED_ROWS`` and the physical
+-    tensor is padded to the 512-row sweep granule, so this exercises the runtime
+-    tail mask on the final K/V block.
+-    """
+-    _run_real_shape_dit_block_brun("dense", "fp8", runtime_cu_seqlens=True)
++@pytest.mark.parametrize(DIT_BLOCK_CASE_PARAMS, DIT_BLOCK_CASES)
++def test_real_shape_dit_block_brun(attention_impl, weight_format, runtime_cu_seqlens):
++    _run_real_shape_dit_block_brun(
++        attention_impl,
++        weight_format,
++        runtime_cu_seqlens=runtime_cu_seqlens,
++    )
+ 
+ 
+ def _run_reduced1024_dit_block(
+@@ -1076,32 +1208,23 @@ def _run_reduced1024_dit_block(
+     )
+ 
+ 
+-@pytest.mark.parametrize(("attention_impl", "weight_format"), DIT_BLOCK_CASES)
+-def test_reduced1024_dit_block_crun(attention_impl, weight_format):
+-    _run_reduced1024_dit_block(attention_impl, ax.RunMode.CRUN, weight_format)
+-
+-
+-@pytest.mark.parametrize(("attention_impl", "weight_format"), DIT_BLOCK_CASES)
+-def test_reduced1024_dit_block_brun(attention_impl, weight_format):
+-    _run_reduced1024_dit_block(attention_impl, ax.RunMode.BRUN, weight_format)
+-
+-
+-def test_reduced1024_dit_block_runtime_cu_seqlens_crun():
+-    """Validate reduced dense DiT CRUN with runtime 3-element bounds.
+-
+-    The valid 1,000-token prefix is non-512-aligned while the physical tensor
+-    remains 1,024 tokens, exercising the runtime tail mask without paying for
+-    the full real-shape input.
+-    """
++@pytest.mark.parametrize(DIT_BLOCK_CASE_PARAMS, DIT_BLOCK_CASES)
++def test_reduced1024_dit_block_crun(attention_impl, weight_format, runtime_cu_seqlens):
+     _run_reduced1024_dit_block(
+-        "dense", ax.RunMode.CRUN, "bf16", runtime_cu_seqlens=True
++        attention_impl,
++        ax.RunMode.CRUN,
++        weight_format,
++        runtime_cu_seqlens=runtime_cu_seqlens,
+     )
+ 
+ 
+-def test_reduced1024_dit_block_runtime_cu_seqlens_brun():
+-    """Validate reduced dense DiT BRUN with runtime 3-element bounds."""
++@pytest.mark.parametrize(DIT_BLOCK_CASE_PARAMS, DIT_BLOCK_CASES)
++def test_reduced1024_dit_block_brun(attention_impl, weight_format, runtime_cu_seqlens):
+     _run_reduced1024_dit_block(
+-        "dense", ax.RunMode.BRUN, "bf16", runtime_cu_seqlens=True
++        attention_impl,
++        ax.RunMode.BRUN,
++        weight_format,
++        runtime_cu_seqlens=runtime_cu_seqlens,
+     )
+ 
+ 
+@@ -1317,28 +1440,24 @@ def _run_reduced512_dit_block(
+     )
+ 
+ 
+-@pytest.mark.parametrize(("attention_impl", "weight_format"), DIT_BLOCK_CASES)
+-def test_reduced512_dit_block_crun(attention_impl, weight_format):
+-    _run_reduced512_dit_block(attention_impl, ax.RunMode.CRUN, weight_format)
+-
+-
+-@pytest.mark.parametrize(("attention_impl", "weight_format"), DIT_BLOCK_CASES)
+-def test_reduced512_dit_block_brun(attention_impl, weight_format):
+-    _run_reduced512_dit_block(attention_impl, ax.RunMode.BRUN, weight_format)
+-
+-
+-def test_reduced512_dit_block_runtime_cu_seqlens_crun():
+-    """Validate the reduced dense DiT CRUN with runtime 3-element bounds.
+-
+-    The 313-token valid prefix is deliberately non-512-aligned while the
+-    physical tensor is 512 tokens, so the final K/V block contains padding.
+-    """
+-    _run_reduced512_dit_block("dense", ax.RunMode.CRUN, "bf16", runtime_cu_seqlens=True)
++@pytest.mark.parametrize(DIT_BLOCK_CASE_PARAMS, DIT_BLOCK_CASES)
++def test_reduced512_dit_block_crun(attention_impl, weight_format, runtime_cu_seqlens):
++    _run_reduced512_dit_block(
++        attention_impl,
++        ax.RunMode.CRUN,
++        weight_format,
++        runtime_cu_seqlens=runtime_cu_seqlens,
++    )
+ 
+ 
+-def test_reduced512_dit_block_runtime_cu_seqlens_brun():
+-    """Validate the reduced dense DiT BRUN with runtime 3-element bounds."""
+-    _run_reduced512_dit_block("dense", ax.RunMode.BRUN, "bf16", runtime_cu_seqlens=True)
++@pytest.mark.parametrize(DIT_BLOCK_CASE_PARAMS, DIT_BLOCK_CASES)
++def test_reduced512_dit_block_brun(attention_impl, weight_format, runtime_cu_seqlens):
++    _run_reduced512_dit_block(
++        attention_impl,
++        ax.RunMode.BRUN,
++        weight_format,
++        runtime_cu_seqlens=runtime_cu_seqlens,
++    )
+ 
+ 
+ def test_real_shape_token_refiner_crun():
+-- 
+2.34.1
+

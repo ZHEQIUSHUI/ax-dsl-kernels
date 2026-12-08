@@ -1,0 +1,5 @@
+{
+ "dit/edit_block/edit_block_seq02560.axmodel": {
+  "reason": "Round-3 relative gate: global cos 0.9994650 vs old 0.9995095 (pass), total bad rows 35 vs old 31 + max(5, 2%) = 36 (pass), but bad tail rows 35 vs old 31 + 2 = 33 (fail); released artifact retained"
+ }
+}

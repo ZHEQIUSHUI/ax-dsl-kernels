@@ -1,0 +1,118 @@
+From f7a0ab4452951b754fc8a19dbcf56b90c6bdf95b Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Sat, 21 Nov 2026 05:39:47 +0800
+Subject: [PATCH 09/15] feat(h3img): keep text encoder resident for the image
+ service
+
+---
+ .../python/h3img_text/h3_text_llm_axera.py    | 35 +++++++++++++++++--
+ sglang_axera/python/h3img_text/weights.py     | 23 ++++++++++++
+ 2 files changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/sglang_axera/python/h3img_text/h3_text_llm_axera.py b/sglang_axera/python/h3img_text/h3_text_llm_axera.py
+index f69f81b7e4..fb2b76b789 100644
+--- a/sglang_axera/python/h3img_text/h3_text_llm_axera.py
++++ b/sglang_axera/python/h3img_text/h3_text_llm_axera.py
+@@ -45,6 +45,7 @@ _BF16 = torch.bfloat16
+ _PAGE = 256
+ _KV_HEADS = 8
+ _HEAD_DIM = 128
++_ROPE_ROWS = 256
+ 
+ # Qwen3-VL-32B text config (MiniMax-H3 text encoder): interleaved M-RoPE with
+ # T/H/W frequency sections 24/20/20 over head_dim 128, theta 5e6.
+@@ -208,6 +209,30 @@ class H3TextLLMAxera:
+             )
+         return self._embed_table
+ 
++    def preload_layers(self, progress=None) -> None:
++        """Stage every decoder layer on the device once.
++
++        A streaming checkpoint supplies ``layer_weights`` in order; this walk
++        consumes the whole stream at startup and leaves all layers in
++        ``AxDeviceWeightCache`` for the request loop.  Host blobs are dropped
++        as soon as the device copy exists.
++        """
++        if self._weight_cache.max_resident < self.num_layers:
++            raise ValueError(
++                f"resident_layers must be >= {self.num_layers} for preload, "
++                f"got {self._weight_cache.max_resident}"
++            )
++        for layer_index in range(self.num_layers):
++            key = f"qwen3vl.layer.{layer_index}"
++            if self._weight_cache.has(key):
++                continue
++            with self._weight_cache.resident_lazy(
++                key, lambda index=layer_index: self.checkpoint.layer_weights(index)
++            ):
++                pass
++            if progress is not None:
++                progress(layer_index)
++
+     def _run_layer(
+         self,
+         layer_index: int,
+@@ -218,8 +243,9 @@ class H3TextLLMAxera:
+         deepstack_addition: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         """One decoder layer over the whole padded sequence; returns the new hidden."""
+-        with self._weight_cache.resident(
+-            f"qwen3vl.layer.{layer_index}", self.checkpoint.layer_weights(layer_index)
++        with self._weight_cache.resident_lazy(
++            f"qwen3vl.layer.{layer_index}",
++            lambda index=layer_index: self.checkpoint.layer_weights(index),
+         ) as staged:
+             attention = dict(staged["attention"])
+             attention["cos"] = cos
+@@ -299,7 +325,10 @@ class H3TextLLMAxera:
+                 position_ids = sequence.view(1, 1, -1).expand(3, -1, -1)
+         position_ids = position_ids.to(torch.int32)
+         max_pos = int(position_ids.max())
+-        cos, sin = rotary_tables(max_pos)
++        # The AXModel's cos/sin ABI is shape-deterministic.  Keep one 256-row
++        # table for every prompt (the service caps text at 256 tokens) so a
++        # 51-token golden request and a 253-token request share one kernel.
++        cos, sin = rotary_tables(max(max_pos, _ROPE_ROWS - 1))
+         cos, sin = cos.to(self.device), sin.to(self.device)
+         positions = torch.zeros((3, ctx.rows), dtype=torch.int32)
+         positions[:, : ctx.seq_len] = position_ids[:, 0, : ctx.seq_len]
+diff --git a/sglang_axera/python/h3img_text/weights.py b/sglang_axera/python/h3img_text/weights.py
+index a1d5e06b0e..004727cd20 100644
+--- a/sglang_axera/python/h3img_text/weights.py
++++ b/sglang_axera/python/h3img_text/weights.py
+@@ -29,9 +29,32 @@ class AxDeviceWeightCache:
+     def reserved_bytes(self) -> int:
+         return self._reserved_bytes
+ 
++    @property
++    def max_resident(self) -> int:
++        return self._max_resident
++
++    def has(self, key: str) -> bool:
++        return key in self._entries
++
+     def resident_keys(self) -> list[str]:
+         return list(self._entries)
+ 
++    @contextmanager
++    def resident_lazy(self, key: str, loader):
++        """Like :meth:`resident`, but only calls ``loader`` on a cache miss."""
++        entry = self._entries.get(key)
++        if entry is not None:
++            self._entries.move_to_end(key)
++            yield entry
++            return
++        entry = self._to_device(loader())
++        self._entries[key] = entry
++        self._reserved_bytes += _tensor_bytes(entry)
++        while len(self._entries) > self._max_resident:
++            _, evicted = self._entries.popitem(last=False)
++            self._reserved_bytes -= _tensor_bytes(evicted)
++        yield entry
++
+     @contextmanager
+     def resident(
+         self,
+-- 
+2.34.1
+

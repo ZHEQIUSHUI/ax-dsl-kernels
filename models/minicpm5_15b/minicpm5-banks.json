@@ -1,0 +1,539 @@
+{
+ "format": 2,
+ "file": "minicpm5-banks.bin",
+ "bytes": 8961320832,
+ "align": 128,
+ "files": [
+  {
+   "file": "minicpm5-banks.bin",
+   "bytes": 8961320832
+  }
+ ],
+ "banks": {
+  "attn_cache": {
+   "off": 0,
+   "bytes": 124780544,
+   "dtype": "bf16",
+   "shape": [
+    28,
+    17,
+    2,
+    256,
+    2,
+    128
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "attn_norm": {
+   "off": 124780544,
+   "bytes": 114688,
+   "dtype": "bf16",
+   "shape": [
+    28,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "cos": {
+   "off": 124895232,
+   "bytes": 1114112,
+   "dtype": "f32",
+   "shape": [
+    4352,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "dense_down": {
+   "off": 126009344,
+   "bytes": 16777216,
+   "dtype": "fp8",
+   "shape": [
+    1,
+    2048,
+    8192
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "dense_down_scale": {
+   "off": 142786560,
+   "bytes": 524288,
+   "dtype": "e8m0",
+   "shape": [
+    1,
+    2048,
+    256
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "dense_down_scale2": {
+   "off": 143310848,
+   "bytes": 4,
+   "dtype": "f32",
+   "shape": [
+    1,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "dense_gate": {
+   "off": 143310976,
+   "bytes": 16777216,
+   "dtype": "fp8",
+   "shape": [
+    1,
+    8192,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "dense_gate_scale": {
+   "off": 160088192,
+   "bytes": 524288,
+   "dtype": "e8m0",
+   "shape": [
+    1,
+    8192,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "dense_gate_scale2": {
+   "off": 160612480,
+   "bytes": 4,
+   "dtype": "f32",
+   "shape": [
+    1,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "dense_up": {
+   "off": 160612608,
+   "bytes": 16777216,
+   "dtype": "fp8",
+   "shape": [
+    1,
+    8192,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "dense_up_scale": {
+   "off": 177389824,
+   "bytes": 524288,
+   "dtype": "e8m0",
+   "shape": [
+    1,
+    8192,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "dense_up_scale2": {
+   "off": 177914112,
+   "bytes": 4,
+   "dtype": "f32",
+   "shape": [
+    1,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "expert_down": {
+   "off": 177914240,
+   "bytes": 2264924160,
+   "dtype": "fp4",
+   "shape": [
+    27,
+    160,
+    2048,
+    256
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "expert_down_scale": {
+   "off": 2442838400,
+   "bytes": 283115520,
+   "dtype": "fp8",
+   "shape": [
+    27,
+    160,
+    2048,
+    32
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "expert_down_scale2": {
+   "off": 2725953920,
+   "bytes": 17280,
+   "dtype": "f32",
+   "shape": [
+    27,
+    160
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "expert_gate": {
+   "off": 2725971200,
+   "bytes": 4529848320,
+   "dtype": "fp4",
+   "shape": [
+    27,
+    160,
+    1024,
+    1024
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "expert_gate_scale": {
+   "off": 7255819520,
+   "bytes": 566231040,
+   "dtype": "fp8",
+   "shape": [
+    27,
+    160,
+    1024,
+    128
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "expert_gate_scale2": {
+   "off": 7822050560,
+   "bytes": 34560,
+   "dtype": "f32",
+   "shape": [
+    27,
+    160,
+    2
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "ffn_norm": {
+   "off": 7822085120,
+   "bytes": 114688,
+   "dtype": "bf16",
+   "shape": [
+    28,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "lm_head": {
+   "off": 7822199808,
+   "bytes": 267386880,
+   "dtype": "fp8",
+   "shape": [
+    1,
+    130560,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "lm_head_scale": {
+   "off": 8089586688,
+   "bytes": 8355840,
+   "dtype": "e8m0",
+   "shape": [
+    1,
+    130560,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "lm_head_scale2": {
+   "off": 8097942528,
+   "bytes": 4,
+   "dtype": "f32",
+   "shape": [
+    1,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "moe_correction_bias": {
+   "off": 8097942656,
+   "bytes": 17280,
+   "dtype": "f32",
+   "shape": [
+    27,
+    160
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "moe_route": {
+   "off": 8097959936,
+   "bytes": 17694720,
+   "dtype": "bf16",
+   "shape": [
+    27,
+    160,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "moe_route_scale": {
+   "off": 8115654656,
+   "bytes": 17280,
+   "dtype": "f32",
+   "shape": [
+    27,
+    160
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "moe_route_scale2": {
+   "off": 8115671936,
+   "bytes": 108,
+   "dtype": "f32",
+   "shape": [
+    27,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "output_norm": {
+   "off": 8115672064,
+   "bytes": 4096,
+   "dtype": "bf16",
+   "shape": [
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "shared_down": {
+   "off": 8115676160,
+   "bytes": 28311552,
+   "dtype": "fp8",
+   "shape": [
+    27,
+    2048,
+    512
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "shared_down_scale": {
+   "off": 8143987712,
+   "bytes": 884736,
+   "dtype": "e8m0",
+   "shape": [
+    27,
+    2048,
+    16
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "shared_down_scale2": {
+   "off": 8144872448,
+   "bytes": 108,
+   "dtype": "f32",
+   "shape": [
+    27,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "shared_gate": {
+   "off": 8144872576,
+   "bytes": 28311552,
+   "dtype": "fp8",
+   "shape": [
+    27,
+    512,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "shared_gate_scale": {
+   "off": 8173184128,
+   "bytes": 884736,
+   "dtype": "e8m0",
+   "shape": [
+    27,
+    512,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "shared_gate_scale2": {
+   "off": 8174068864,
+   "bytes": 108,
+   "dtype": "f32",
+   "shape": [
+    27,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "shared_up": {
+   "off": 8174068992,
+   "bytes": 28311552,
+   "dtype": "fp8",
+   "shape": [
+    27,
+    512,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "shared_up_scale": {
+   "off": 8202380544,
+   "bytes": 884736,
+   "dtype": "e8m0",
+   "shape": [
+    27,
+    512,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "shared_up_scale2": {
+   "off": 8203265280,
+   "bytes": 108,
+   "dtype": "f32",
+   "shape": [
+    27,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "sin": {
+   "off": 8203265408,
+   "bytes": 1114112,
+   "dtype": "f32",
+   "shape": [
+    4352,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_k": {
+   "off": 8204379520,
+   "bytes": 14680064,
+   "dtype": "fp8",
+   "shape": [
+    28,
+    256,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_k_scale": {
+   "off": 8219059584,
+   "bytes": 458752,
+   "dtype": "e8m0",
+   "shape": [
+    28,
+    256,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_k_scale2": {
+   "off": 8219518336,
+   "bytes": 112,
+   "dtype": "f32",
+   "shape": [
+    28,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_o": {
+   "off": 8219518464,
+   "bytes": 234881024,
+   "dtype": "fp8",
+   "shape": [
+    28,
+    2048,
+    4096
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_o_scale": {
+   "off": 8454399488,
+   "bytes": 7340032,
+   "dtype": "e8m0",
+   "shape": [
+    28,
+    2048,
+    128
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_o_scale2": {
+   "off": 8461739520,
+   "bytes": 112,
+   "dtype": "f32",
+   "shape": [
+    28,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_q": {
+   "off": 8461739648,
+   "bytes": 469762048,
+   "dtype": "fp8",
+   "shape": [
+    28,
+    8192,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_q_scale": {
+   "off": 8931501696,
+   "bytes": 14680064,
+   "dtype": "e8m0",
+   "shape": [
+    28,
+    8192,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_q_scale2": {
+   "off": 8946181760,
+   "bytes": 112,
+   "dtype": "f32",
+   "shape": [
+    28,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_v": {
+   "off": 8946181888,
+   "bytes": 14680064,
+   "dtype": "fp8",
+   "shape": [
+    28,
+    256,
+    2048
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_v_scale": {
+   "off": 8960861952,
+   "bytes": 458752,
+   "dtype": "e8m0",
+   "shape": [
+    28,
+    256,
+    64
+   ],
+   "file": "minicpm5-banks.bin"
+  },
+  "w_v_scale2": {
+   "off": 8961320704,
+   "bytes": 112,
+   "dtype": "f32",
+   "shape": [
+    28,
+    1
+   ],
+   "file": "minicpm5-banks.bin"
+  }
+ }
+}

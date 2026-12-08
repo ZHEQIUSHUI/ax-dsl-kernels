@@ -1,0 +1,1660 @@
+{
+ "models": [
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 512, granule 256",
+   "file": "dit/block/block_seq00512.axmodel",
+   "bytes": 2411727
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 768, granule 256",
+   "file": "dit/block/block_seq00768.axmodel",
+   "bytes": 2801319
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 1024, granule 256",
+   "file": "dit/block/block_seq01024.axmodel",
+   "bytes": 2411795
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 1280, granule 256",
+   "file": "dit/block/block_seq01280.axmodel",
+   "bytes": 2488375
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 1536, granule 256",
+   "file": "dit/block/block_seq01536.axmodel",
+   "bytes": 2411891
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 1792, granule 256",
+   "file": "dit/block/block_seq01792.axmodel",
+   "bytes": 2801227
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 2048, granule 256",
+   "file": "dit/block/block_seq02048.axmodel",
+   "bytes": 2411763
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 2304, granule 256",
+   "file": "dit/block/block_seq02304.axmodel",
+   "bytes": 2801195
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 2560, granule 256",
+   "file": "dit/block/block_seq02560.axmodel",
+   "bytes": 2411795
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 2816, granule 256",
+   "file": "dit/block/block_seq02816.axmodel",
+   "bytes": 2801195
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 3072, granule 256",
+   "file": "dit/block/block_seq03072.axmodel",
+   "bytes": 2411795
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 3328, granule 256",
+   "file": "dit/block/block_seq03328.axmodel",
+   "bytes": 2801195
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 3584, granule 256",
+   "file": "dit/block/block_seq03584.axmodel",
+   "bytes": 2411763
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 3840, granule 256",
+   "file": "dit/block/block_seq03840.axmodel",
+   "bytes": 2801387
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 4096, granule 256",
+   "file": "dit/block/block_seq04096.axmodel",
+   "bytes": 2411795
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 4352, granule 256",
+   "file": "dit/block/block_seq04352.axmodel",
+   "bytes": 2801163
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 4608, granule 256",
+   "file": "dit/block/block_seq04608.axmodel",
+   "bytes": 2411763
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 5632, granule 1024",
+   "file": "dit/block/block_seq05632.axmodel",
+   "bytes": 2552323
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 6656, granule 1024",
+   "file": "dit/block/block_seq06656.axmodel",
+   "bytes": 2552323
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 7680, granule 1024",
+   "file": "dit/block/block_seq07680.axmodel",
+   "bytes": 2552323
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 8704, granule 1024",
+   "file": "dit/block/block_seq08704.axmodel",
+   "bytes": 2552355
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 9728, granule 1024",
+   "file": "dit/block/block_seq09728.axmodel",
+   "bytes": 2552355
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 10752, granule 1024",
+   "file": "dit/block/block_seq10752.axmodel",
+   "bytes": 2552263
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 11776, granule 1024",
+   "file": "dit/block/block_seq11776.axmodel",
+   "bytes": 2552359
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 12800, granule 1024",
+   "file": "dit/block/block_seq12800.axmodel",
+   "bytes": 2552359
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 13824, granule 1024",
+   "file": "dit/block/block_seq13824.axmodel",
+   "bytes": 2552359
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 14848, granule 1024",
+   "file": "dit/block/block_seq14848.axmodel",
+   "bytes": 2552359
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 15872, granule 1024",
+   "file": "dit/block/block_seq15872.axmodel",
+   "bytes": 2552391
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 16640, granule 256",
+   "file": "dit/block/block_seq16640.axmodel",
+   "bytes": 2801449
+  },
+  {
+   "purpose": "dit-block",
+   "shape": "runtime sequence, padded 16896, granule 1024",
+   "file": "dit/block/block_seq16896.axmodel",
+   "bytes": 2552417
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 512, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq00512.axmodel",
+   "bytes": 2600659
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 768, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq00768.axmodel",
+   "bytes": 3055563
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 1024, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq01024.axmodel",
+   "bytes": 2600631
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 1280, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq01280.axmodel",
+   "bytes": 3055567
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 1536, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq01536.axmodel",
+   "bytes": 2600759
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 1792, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq01792.axmodel",
+   "bytes": 3055535
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 2048, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq02048.axmodel",
+   "bytes": 2600631
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 2304, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq02304.axmodel",
+   "bytes": 3055439
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 2560, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq02560.axmodel",
+   "bytes": 2600663
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 2816, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq02816.axmodel",
+   "bytes": 3055535
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 3072, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq03072.axmodel",
+   "bytes": 2600663
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 3328, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq03328.axmodel",
+   "bytes": 3055471
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 3584, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq03584.axmodel",
+   "bytes": 2600599
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 3840, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq03840.axmodel",
+   "bytes": 3055567
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 4096, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq04096.axmodel",
+   "bytes": 2600663
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 4352, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq04352.axmodel",
+   "bytes": 3055471
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 4608, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq04608.axmodel",
+   "bytes": 2600663
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 5632, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq05632.axmodel",
+   "bytes": 2756583
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 6656, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq06656.axmodel",
+   "bytes": 2756615
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 7680, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq07680.axmodel",
+   "bytes": 2756647
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 8704, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq08704.axmodel",
+   "bytes": 2756679
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 9728, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq09728.axmodel",
+   "bytes": 2756615
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 10752, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq10752.axmodel",
+   "bytes": 2756587
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 11776, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq11776.axmodel",
+   "bytes": 2756683
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 12800, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq12800.axmodel",
+   "bytes": 2756683
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 13824, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq13824.axmodel",
+   "bytes": 2756683
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 14848, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq14848.axmodel",
+   "bytes": 2756683
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 15872, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq15872.axmodel",
+   "bytes": 2756683
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 16640, granule 256, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq16640.axmodel",
+   "bytes": 3055693
+  },
+  {
+   "purpose": "dit-block-lora-r128",
+   "shape": "runtime sequence, padded 16896, granule 1024, LoRA rank 128",
+   "file": "dit/block_lora_r128/block_lora_r128_seq16896.axmodel",
+   "bytes": 2756741
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 512, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq00512.axmodel",
+   "bytes": 2559939
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 768, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq00768.axmodel",
+   "bytes": 2939643
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 1024, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq01024.axmodel",
+   "bytes": 2559975
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 1280, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq01280.axmodel",
+   "bytes": 2625439
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 1536, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq01536.axmodel",
+   "bytes": 2560231
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 1792, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq01792.axmodel",
+   "bytes": 2939519
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 2048, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq02048.axmodel",
+   "bytes": 2560007
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 2304, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq02304.axmodel",
+   "bytes": 2939519
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 2560, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq02560.axmodel",
+   "bytes": 2560039
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 2816, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq02816.axmodel",
+   "bytes": 2939455
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 3072, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq03072.axmodel",
+   "bytes": 2560039
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 3328, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq03328.axmodel",
+   "bytes": 2939487
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 3584, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq03584.axmodel",
+   "bytes": 2559943
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 3840, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq03840.axmodel",
+   "bytes": 2939583
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 4096, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq04096.axmodel",
+   "bytes": 2559943
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 4352, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq04352.axmodel",
+   "bytes": 2939487
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 4608, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq04608.axmodel",
+   "bytes": 2560007
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 5632, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq05632.axmodel",
+   "bytes": 2708055
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 6656, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq06656.axmodel",
+   "bytes": 2708055
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 7680, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq07680.axmodel",
+   "bytes": 2708087
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 8704, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq08704.axmodel",
+   "bytes": 2708023
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 9728, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq09728.axmodel",
+   "bytes": 2708055
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 10752, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq10752.axmodel",
+   "bytes": 2708027
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 11776, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq11776.axmodel",
+   "bytes": 2708123
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 12800, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq12800.axmodel",
+   "bytes": 2708123
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 13824, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq13824.axmodel",
+   "bytes": 2708123
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 14848, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq14848.axmodel",
+   "bytes": 2708155
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 15872, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq15872.axmodel",
+   "bytes": 2708155
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 16640, granule 256, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq16640.axmodel",
+   "bytes": 2939677
+  },
+  {
+   "purpose": "dit-block-lora",
+   "shape": "runtime sequence, padded 16896, granule 1024, LoRA rank 64",
+   "file": "dit/block_lora_r64/block_lora_r64_seq16896.axmodel",
+   "bytes": 2708149
+  },
+  {
+   "purpose": "dit-context-proj",
+   "shape": "256-row page",
+   "file": "dit/context_proj.axmodel",
+   "bytes": 179299
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 2560, granule 512",
+   "file": "dit/edit_block/edit_block_seq02560.axmodel",
+   "bytes": 2285727
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 3072, granule 512",
+   "file": "dit/edit_block/edit_block_seq03072.axmodel",
+   "bytes": 2417043
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 3584, granule 512",
+   "file": "dit/edit_block/edit_block_seq03584.axmodel",
+   "bytes": 2417043
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 4096, granule 512",
+   "file": "dit/edit_block/edit_block_seq04096.axmodel",
+   "bytes": 2417075
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 4608, granule 512",
+   "file": "dit/edit_block/edit_block_seq04608.axmodel",
+   "bytes": 2416979
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 5120, granule 512",
+   "file": "dit/edit_block/edit_block_seq05120.axmodel",
+   "bytes": 2417107
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 5632, granule 512",
+   "file": "dit/edit_block/edit_block_seq05632.axmodel",
+   "bytes": 2417107
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 6144, granule 512",
+   "file": "dit/edit_block/edit_block_seq06144.axmodel",
+   "bytes": 2417075
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 6656, granule 512",
+   "file": "dit/edit_block/edit_block_seq06656.axmodel",
+   "bytes": 2417075
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 7168, granule 512",
+   "file": "dit/edit_block/edit_block_seq07168.axmodel",
+   "bytes": 2417107
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 7680, granule 512",
+   "file": "dit/edit_block/edit_block_seq07680.axmodel",
+   "bytes": 2417107
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 8192, granule 512",
+   "file": "dit/edit_block/edit_block_seq08192.axmodel",
+   "bytes": 2417075
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 8704, granule 512",
+   "file": "dit/edit_block/edit_block_seq08704.axmodel",
+   "bytes": 2417107
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 9216, granule 512",
+   "file": "dit/edit_block/edit_block_seq09216.axmodel",
+   "bytes": 2417075
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 9728, granule 512",
+   "file": "dit/edit_block/edit_block_seq09728.axmodel",
+   "bytes": 2417139
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 10240, granule 512",
+   "file": "dit/edit_block/edit_block_seq10240.axmodel",
+   "bytes": 2417143
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 11264, granule 1024",
+   "file": "dit/edit_block/edit_block_seq11264.axmodel",
+   "bytes": 2560071
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 12288, granule 1024",
+   "file": "dit/edit_block/edit_block_seq12288.axmodel",
+   "bytes": 2560071
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 13312, granule 1024",
+   "file": "dit/edit_block/edit_block_seq13312.axmodel",
+   "bytes": 2560071
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 14336, granule 1024",
+   "file": "dit/edit_block/edit_block_seq14336.axmodel",
+   "bytes": 2560103
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 15360, granule 1024",
+   "file": "dit/edit_block/edit_block_seq15360.axmodel",
+   "bytes": 2560103
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 16384, granule 1024",
+   "file": "dit/edit_block/edit_block_seq16384.axmodel",
+   "bytes": 2560001
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 17408, granule 1024",
+   "file": "dit/edit_block/edit_block_seq17408.axmodel",
+   "bytes": 2560129
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 18432, granule 1024",
+   "file": "dit/edit_block/edit_block_seq18432.axmodel",
+   "bytes": 2560097
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 19456, granule 1024",
+   "file": "dit/edit_block/edit_block_seq19456.axmodel",
+   "bytes": 2560161
+  },
+  {
+   "purpose": "dit-block-edit",
+   "shape": "edit, runtime sequence, padded 20480, granule 1024",
+   "file": "dit/edit_block/edit_block_seq20480.axmodel",
+   "bytes": 2560129
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 2560, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq02560.axmodel",
+   "bytes": 2593399
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 3072, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq03072.axmodel",
+   "bytes": 2593399
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 3584, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq03584.axmodel",
+   "bytes": 2593335
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 4096, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq04096.axmodel",
+   "bytes": 2593399
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 4608, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq04608.axmodel",
+   "bytes": 2593367
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 5120, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq05120.axmodel",
+   "bytes": 2593399
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 5632, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq05632.axmodel",
+   "bytes": 2593431
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 6144, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq06144.axmodel",
+   "bytes": 2593399
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 6656, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq06656.axmodel",
+   "bytes": 2593431
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 7168, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq07168.axmodel",
+   "bytes": 2593399
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 7680, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq07680.axmodel",
+   "bytes": 2593431
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 8192, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq08192.axmodel",
+   "bytes": 2593367
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 8704, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq08704.axmodel",
+   "bytes": 2593463
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 9216, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq09216.axmodel",
+   "bytes": 2593463
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 9728, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq09728.axmodel",
+   "bytes": 2593399
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 10240, granule 512, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq10240.axmodel",
+   "bytes": 2593435
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 11264, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq11264.axmodel",
+   "bytes": 2724523
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 12288, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq12288.axmodel",
+   "bytes": 2724555
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 13312, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq13312.axmodel",
+   "bytes": 2724523
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 14336, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq14336.axmodel",
+   "bytes": 2724491
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 15360, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq15360.axmodel",
+   "bytes": 2724555
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 16384, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq16384.axmodel",
+   "bytes": 2724549
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 17408, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq17408.axmodel",
+   "bytes": 2724581
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 18432, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq18432.axmodel",
+   "bytes": 2724645
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 19456, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq19456.axmodel",
+   "bytes": 2724581
+  },
+  {
+   "purpose": "dit-block-edit-lora-r128",
+   "shape": "edit, runtime sequence, padded 20480, granule 1024, LoRA rank 128",
+   "file": "dit/edit_block_lora_r128/edit_block_lora_r128_seq20480.axmodel",
+   "bytes": 2724613
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 2560, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq02560.axmodel",
+   "bytes": 2551239
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 3072, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq03072.axmodel",
+   "bytes": 2551271
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 3584, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq03584.axmodel",
+   "bytes": 2551175
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 4096, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq04096.axmodel",
+   "bytes": 2551207
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 4608, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq04608.axmodel",
+   "bytes": 2551207
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 5120, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq05120.axmodel",
+   "bytes": 2551239
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 5632, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq05632.axmodel",
+   "bytes": 2551271
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 6144, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq06144.axmodel",
+   "bytes": 2551271
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 6656, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq06656.axmodel",
+   "bytes": 2551271
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 7168, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq07168.axmodel",
+   "bytes": 2551239
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 7680, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq07680.axmodel",
+   "bytes": 2551271
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 8192, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq08192.axmodel",
+   "bytes": 2551239
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 8704, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq08704.axmodel",
+   "bytes": 2551303
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 9216, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq09216.axmodel",
+   "bytes": 2551271
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 9728, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq09728.axmodel",
+   "bytes": 2551303
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 10240, granule 512, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq10240.axmodel",
+   "bytes": 2551307
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 11264, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq11264.axmodel",
+   "bytes": 2687483
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 12288, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq12288.axmodel",
+   "bytes": 2687483
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 13312, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq13312.axmodel",
+   "bytes": 2687515
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 14336, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq14336.axmodel",
+   "bytes": 2687483
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 15360, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq15360.axmodel",
+   "bytes": 2687547
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 16384, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq16384.axmodel",
+   "bytes": 2687477
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 17408, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq17408.axmodel",
+   "bytes": 2687573
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 18432, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq18432.axmodel",
+   "bytes": 2687541
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 19456, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq19456.axmodel",
+   "bytes": 2687541
+  },
+  {
+   "purpose": "dit-block-edit-lora",
+   "shape": "edit, runtime sequence, padded 20480, granule 1024, LoRA rank 64",
+   "file": "dit/edit_block_lora_r64/edit_block_lora_r64_seq20480.axmodel",
+   "bytes": 2687573
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 2560, granule 512",
+   "file": "dit/edit_final/edit_final_seq02560.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 3072, granule 512",
+   "file": "dit/edit_final/edit_final_seq03072.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 3584, granule 512",
+   "file": "dit/edit_final/edit_final_seq03584.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 4096, granule 512",
+   "file": "dit/edit_final/edit_final_seq04096.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 4608, granule 512",
+   "file": "dit/edit_final/edit_final_seq04608.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 5120, granule 512",
+   "file": "dit/edit_final/edit_final_seq05120.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 5632, granule 512",
+   "file": "dit/edit_final/edit_final_seq05632.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 6144, granule 512",
+   "file": "dit/edit_final/edit_final_seq06144.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 6656, granule 512",
+   "file": "dit/edit_final/edit_final_seq06656.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 7168, granule 512",
+   "file": "dit/edit_final/edit_final_seq07168.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 7680, granule 512",
+   "file": "dit/edit_final/edit_final_seq07680.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 8192, granule 512",
+   "file": "dit/edit_final/edit_final_seq08192.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 8704, granule 512",
+   "file": "dit/edit_final/edit_final_seq08704.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 9216, granule 512",
+   "file": "dit/edit_final/edit_final_seq09216.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 9728, granule 512",
+   "file": "dit/edit_final/edit_final_seq09728.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 10240, granule 512",
+   "file": "dit/edit_final/edit_final_seq10240.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 11264, granule 1024",
+   "file": "dit/edit_final/edit_final_seq11264.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 12288, granule 1024",
+   "file": "dit/edit_final/edit_final_seq12288.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 13312, granule 1024",
+   "file": "dit/edit_final/edit_final_seq13312.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 14336, granule 1024",
+   "file": "dit/edit_final/edit_final_seq14336.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 15360, granule 1024",
+   "file": "dit/edit_final/edit_final_seq15360.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 16384, granule 1024",
+   "file": "dit/edit_final/edit_final_seq16384.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 17408, granule 1024",
+   "file": "dit/edit_final/edit_final_seq17408.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 18432, granule 1024",
+   "file": "dit/edit_final/edit_final_seq18432.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 19456, granule 1024",
+   "file": "dit/edit_final/edit_final_seq19456.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final-edit",
+   "shape": "edit, runtime sequence, padded 20480, granule 1024",
+   "file": "dit/edit_final/edit_final_seq20480.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 512, granule 256",
+   "file": "dit/final/final_seq00512.axmodel",
+   "bytes": 120703
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 768, granule 256",
+   "file": "dit/final/final_seq00768.axmodel",
+   "bytes": 120703
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 1024, granule 256",
+   "file": "dit/final/final_seq01024.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 1280, granule 256",
+   "file": "dit/final/final_seq01280.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 1536, granule 256",
+   "file": "dit/final/final_seq01536.axmodel",
+   "bytes": 120780
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 1792, granule 256",
+   "file": "dit/final/final_seq01792.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 2048, granule 256",
+   "file": "dit/final/final_seq02048.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 2304, granule 256",
+   "file": "dit/final/final_seq02304.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 2560, granule 256",
+   "file": "dit/final/final_seq02560.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 2816, granule 256",
+   "file": "dit/final/final_seq02816.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 3072, granule 256",
+   "file": "dit/final/final_seq03072.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 3328, granule 256",
+   "file": "dit/final/final_seq03328.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 3584, granule 256",
+   "file": "dit/final/final_seq03584.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 3840, granule 256",
+   "file": "dit/final/final_seq03840.axmodel",
+   "bytes": 120768
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 4096, granule 256",
+   "file": "dit/final/final_seq04096.axmodel",
+   "bytes": 120704
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 4352, granule 256",
+   "file": "dit/final/final_seq04352.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 4608, granule 256",
+   "file": "dit/final/final_seq04608.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 5632, granule 1024",
+   "file": "dit/final/final_seq05632.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 6656, granule 1024",
+   "file": "dit/final/final_seq06656.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 7680, granule 1024",
+   "file": "dit/final/final_seq07680.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 8704, granule 1024",
+   "file": "dit/final/final_seq08704.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 9728, granule 1024",
+   "file": "dit/final/final_seq09728.axmodel",
+   "bytes": 120716
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 10752, granule 1024",
+   "file": "dit/final/final_seq10752.axmodel",
+   "bytes": 120653
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 11776, granule 1024",
+   "file": "dit/final/final_seq11776.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 12800, granule 1024",
+   "file": "dit/final/final_seq12800.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 13824, granule 1024",
+   "file": "dit/final/final_seq13824.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 14848, granule 1024",
+   "file": "dit/final/final_seq14848.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 15872, granule 1024",
+   "file": "dit/final/final_seq15872.axmodel",
+   "bytes": 120717
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 16640, granule 256",
+   "file": "dit/final/final_seq16640.axmodel",
+   "bytes": 120711
+  },
+  {
+   "purpose": "dit-final",
+   "shape": "runtime sequence, padded 16896, granule 1024",
+   "file": "dit/final/final_seq16896.axmodel",
+   "bytes": 120723
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "512-row refiner RMSNorm",
+   "file": "dit/refiner/refiner_norm_rows0512.axmodel",
+   "bytes": 35341
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "1024-row refiner RMSNorm",
+   "file": "dit/refiner/refiner_norm_rows1024.axmodel",
+   "bytes": 35362
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "1536-row refiner RMSNorm",
+   "file": "dit/refiner/refiner_norm_rows1536.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "2048-row refiner RMSNorm",
+   "file": "dit/refiner/refiner_norm_rows2048.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "2560-row refiner RMSNorm",
+   "file": "dit/refiner/refiner_norm_rows2560.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "3072-row refiner RMSNorm",
+   "file": "dit/refiner/refiner_norm_rows3072.axmodel",
+   "bytes": 35342
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "3584-row refiner RMSNorm",
+   "file": "dit/refiner/refiner_norm_rows3584.axmodel",
+   "bytes": 35342
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "4096-row refiner RMSNorm",
+   "file": "dit/refiner/refiner_norm_rows4096.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "dit-refiner-norm",
+   "shape": "4608-row refiner RMSNorm",
+   "file": "dit/refiner/refiner_norm_rows4608.axmodel",
+   "bytes": 35330
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "512-row refiner buffer",
+   "file": "dit/refiner/refiner_rows0512.axmodel",
+   "bytes": 1923155
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "1024-row refiner buffer",
+   "file": "dit/refiner/refiner_rows1024.axmodel",
+   "bytes": 1923339
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "1536-row refiner buffer",
+   "file": "dit/refiner/refiner_rows1536.axmodel",
+   "bytes": 1924043
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "2048-row refiner buffer",
+   "file": "dit/refiner/refiner_rows2048.axmodel",
+   "bytes": 1923883
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "2560-row refiner buffer",
+   "file": "dit/refiner/refiner_rows2560.axmodel",
+   "bytes": 1923915
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "3072-row refiner buffer",
+   "file": "dit/refiner/refiner_rows3072.axmodel",
+   "bytes": 1923319
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "3584-row refiner buffer",
+   "file": "dit/refiner/refiner_rows3584.axmodel",
+   "bytes": 1923255
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "4096-row refiner buffer",
+   "file": "dit/refiner/refiner_rows4096.axmodel",
+   "bytes": 1923979
+  },
+  {
+   "purpose": "dit-refiner",
+   "shape": "4608-row refiner buffer",
+   "file": "dit/refiner/refiner_rows4608.axmodel",
+   "bytes": 1923819
+  },
+  {
+   "purpose": "text-attention-paged",
+   "shape": "256-token page, 32-page KV",
+   "file": "text_encoder/attention.axmodel",
+   "bytes": 2087637
+  },
+  {
+   "purpose": "text-attention-paged-deepstack",
+   "shape": "256-token page, 32-page KV, deepstack addition",
+   "file": "text_encoder/attention_deepstack.axmodel",
+   "bytes": 2079325
+  },
+  {
+   "purpose": "text-mlp-paged",
+   "shape": "256-token page",
+   "file": "text_encoder/mlp.axmodel",
+   "bytes": 807682
+  },
+  {
+   "purpose": "text-vocab-embedding-paged",
+   "shape": "256-token page",
+   "file": "text_encoder/vocab_embedding.axmodel",
+   "bytes": 36242
+  },
+  {
+   "purpose": "image-vae-attn-out",
+   "shape": "1 x 261 tokens",
+   "file": "vae/decode_attn_out_x1.axmodel",
+   "bytes": 335317
+  },
+  {
+   "purpose": "image-vae-attn-out",
+   "shape": "5 x 261 tokens",
+   "file": "vae/decode_attn_out_x5.axmodel",
+   "bytes": 1404341
+  },
+  {
+   "purpose": "image-vae-attn-proj",
+   "shape": "1 x 261 tokens",
+   "file": "vae/decode_attn_proj_x1.axmodel",
+   "bytes": 172103
+  },
+  {
+   "purpose": "image-vae-attn-proj",
+   "shape": "5 x 261 tokens",
+   "file": "vae/decode_attn_proj_x5.axmodel",
+   "bytes": 707895
+  },
+  {
+   "purpose": "image-vae-block-ffn",
+   "shape": "1 x 261 tokens",
+   "file": "vae/decode_block_ffn_x1.axmodel",
+   "bytes": 102729
+  },
+  {
+   "purpose": "image-vae-block-ffn",
+   "shape": "5 x 261 tokens",
+   "file": "vae/decode_block_ffn_x5.axmodel",
+   "bytes": 324641
+  },
+  {
+   "purpose": "image-vae-embed",
+   "shape": "1 x 256 latent tokens",
+   "file": "vae/decode_embed_x1.axmodel",
+   "bytes": 18539
+  },
+  {
+   "purpose": "image-vae-embed",
+   "shape": "5 x 256 latent tokens",
+   "file": "vae/decode_embed_x5.axmodel",
+   "bytes": 32459
+  },
+  {
+   "purpose": "image-vae-final",
+   "shape": "1 x 261 tokens",
+   "file": "vae/decode_final_x1.axmodel",
+   "bytes": 26026
+  },
+  {
+   "purpose": "image-vae-final",
+   "shape": "5 x 261 tokens",
+   "file": "vae/decode_final_x5.axmodel",
+   "bytes": 72554
+  },
+  {
+   "purpose": "image-vae-encode",
+   "shape": "256px tile: encoder + quant_conv",
+   "file": "vae/encode_tile256.axmodel",
+   "bytes": 244036154
+  },
+  {
+   "purpose": "vision-vit-attn",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit/attn_cap05120.axmodel",
+   "bytes": 158078
+  },
+  {
+   "purpose": "vision-vit-attn",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit/attn_cap08192.axmodel",
+   "bytes": 158078
+  },
+  {
+   "purpose": "vision-vit-attn",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit/attn_cap12800.axmodel",
+   "bytes": 158079
+  },
+  {
+   "purpose": "vision-vit-embed",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit/embed_cap05120.axmodel",
+   "bytes": 76373
+  },
+  {
+   "purpose": "vision-vit-embed",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit/embed_cap08192.axmodel",
+   "bytes": 76373
+  },
+  {
+   "purpose": "vision-vit-embed",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit/embed_cap12800.axmodel",
+   "bytes": 76374
+  },
+  {
+   "purpose": "vision-vit-merge",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit/merge_cap05120.axmodel",
+   "bytes": 342119
+  },
+  {
+   "purpose": "vision-vit-merge",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit/merge_cap08192.axmodel",
+   "bytes": 342119
+  },
+  {
+   "purpose": "vision-vit-merge",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit/merge_cap12800.axmodel",
+   "bytes": 342119
+  },
+  {
+   "purpose": "vision-vit-merge-ds",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit/merge_ds_cap05120.axmodel",
+   "bytes": 343015
+  },
+  {
+   "purpose": "vision-vit-merge-ds",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit/merge_ds_cap08192.axmodel",
+   "bytes": 343015
+  },
+  {
+   "purpose": "vision-vit-merge-ds",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit/merge_ds_cap12800.axmodel",
+   "bytes": 343015
+  },
+  {
+   "purpose": "vision-vit-post",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit/post_cap05120.axmodel",
+   "bytes": 276507
+  },
+  {
+   "purpose": "vision-vit-post",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit/post_cap08192.axmodel",
+   "bytes": 276507
+  },
+  {
+   "purpose": "vision-vit-post",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit/post_cap12800.axmodel",
+   "bytes": 276508
+  },
+  {
+   "purpose": "vision-vit-pre",
+   "shape": "runtime grid, cap 5120",
+   "file": "vit/pre_cap05120.axmodel",
+   "bytes": 149833
+  },
+  {
+   "purpose": "vision-vit-pre",
+   "shape": "runtime grid, cap 8192",
+   "file": "vit/pre_cap08192.axmodel",
+   "bytes": 136873
+  },
+  {
+   "purpose": "vision-vit-pre",
+   "shape": "runtime grid, cap 12800",
+   "file": "vit/pre_cap12800.axmodel",
+   "bytes": 136876
+  }
+ ]
+}

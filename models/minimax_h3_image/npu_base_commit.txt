@@ -1,0 +1,1 @@
+147bcdd7cd264bb41f2f92a0d7b6915d8dd62ebe npu-codebase origin/feat/board_minimaxh3-kernel-debug

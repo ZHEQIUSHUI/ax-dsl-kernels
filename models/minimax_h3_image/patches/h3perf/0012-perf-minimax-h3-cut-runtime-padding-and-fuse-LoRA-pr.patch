@@ -1,0 +1,700 @@
+From 32613a53871a050eb4222ae3cac5221d11a00356 Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Sat, 21 Nov 2026 19:36:48 +0800
+Subject: [PATCH 12/15] perf(minimax-h3): cut runtime padding and fuse LoRA
+ projections
+
+---
+ .../minimax_h3/dense_attn_kernel.py           | 201 +++++++++++++-----
+ .../sgl_kernel_axera/minimax_h3/kernels.py    |  58 +++--
+ .../sgl_kernel_axera/minimax_h3/projection.py |  33 +++
+ .../minimax_h3/test_minimax_h3_attention.py   |  51 ++++-
+ 4 files changed, 270 insertions(+), 73 deletions(-)
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+index ebf09eaaf7..aae0c6b10c 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+@@ -132,7 +132,7 @@ def _greater_equal_mask(x, y):
+     return ax.dsl.minimum(ax.dsl.maximum(x - y + one, zero), one, output_dtype=ax.uint8)
+ 
+ 
+-def _tail_column_penalty(offset, valid_len):
++def _tail_column_penalty(offset, valid_len, width: int | None = None):
+     """Build the additive tail penalty for one K/V block group.
+ 
+     ``offset`` is the group's absolute starting column and ``valid_len`` the
+@@ -141,8 +141,10 @@ def _tail_column_penalty(offset, valid_len):
+     on padding columns and ``0`` on valid ones. BF16 matches the score dtype so
+     the caller can add it directly after broadcasting over head/query-row axes.
+     """
++    if width is None:
++        width = KV_TILE * KV_MERGE_BLOCKS
+     base = ax.dsl.from_numpy(
+-        np.arange(KV_TILE * KV_MERGE_BLOCKS, dtype=np.int32),
++        np.arange(width, dtype=np.int32),
+         prefix="attn_tail_columns",
+     )
+     columns = ax.dsl.add(
+@@ -556,9 +558,13 @@ def _attention_tile(
+     v_workspace,
+     *,
+     segment_start: int,
+-    segment_length: int,
++    segment_length: int | None,
+     scale: float,
+     range_control=None,
++    valid_len=None,
++    runtime_tail_offset=None,
++    runtime_tail_size: int | None = None,
++    tail_penalty=None,
+ ):
+     """Run non-causal attention for one query tile and one packed document.
+ 
+@@ -573,9 +579,20 @@ def _attention_tile(
+     normalizer = ax.dsl.zeros((local_heads, query_length), dtype=ax.fp32)
+     accumulator = ax.dsl.zeros((local_heads, query_length, head_dim), dtype=ax.bf16)
+ 
+-    full_pairs, remaining_tokens = divmod(segment_length, KV_TILE * KV_MERGE_BLOCKS)
+-    if full_pairs:
++    if segment_length is None:
++        # Tier-specialized runtime packing: the unmasked K/V prefix is a fixed
++        # range and only the final granule uses the runtime mask.
++        full_pairs = 0
++        remaining_tokens = 0
++        record_range = True
++    else:
++        full_pairs, remaining_tokens = divmod(
++            segment_length, KV_TILE * KV_MERGE_BLOCKS
++        )
++        record_range = full_pairs > 0
++    if record_range:
+         if range_control is None:
++            assert segment_length is not None
+             index = _scalar_i32(0, "attn_k_index")
+             start = _scalar_i32(0, "attn_range_start")
+             stop = _scalar_i32(full_pairs, "attn_range_stop")
+@@ -651,7 +668,34 @@ def _attention_tile(
+         )
+         max_state, normalizer, accumulator = results[3:6]
+ 
+-    if remaining_tokens:
++    if segment_length is None:
++        assert runtime_tail_offset is not None and valid_len is not None
++        if runtime_tail_size is None:
++            runtime_tail_size = KV_TILE * KV_MERGE_BLOCKS
++        if tail_penalty is None:
++            tail_penalty = _tail_column_penalty(
++                runtime_tail_offset, valid_len, runtime_tail_size
++            )
++        block_indices = _token_indices(
++            runtime_tail_offset, runtime_tail_size, "attn_k_runtime_tail"
++        )
++        for head_start in range(0, local_heads, DENSE_HEAD_GROUP_TILE):
++            head_end = min(head_start + DENSE_HEAD_GROUP_TILE, local_heads)
++            heads = slice(head_start, head_end)
++            k_group = ax.dsl.index_select(k_workspace[heads], block_indices, dim=1)
++            v_group = ax.dsl.index_select(v_workspace[heads], block_indices, dim=1)
++            updated_max, _, _ = _online_attention_merge_head_group_wide(
++                q_heads[heads],
++                k_group,
++                v_group,
++                max_state[heads],
++                normalizer[heads],
++                accumulator[heads],
++                scale,
++                tail_penalty=tail_penalty,
++            )
++            ax.dsl.move(r=max_state[heads], x=updated_max)
++    elif remaining_tokens:
+         partial_start = segment_start + full_pairs * KV_TILE * KV_MERGE_BLOCKS
+         block_indices = _token_indices(
+             _scalar_u32(partial_start, "attn_k_partial_offset"),
+@@ -696,6 +740,8 @@ def _attention_group_tile(
+     range_control,
+     valid_len=None,
+     runtime_tail_offset=None,
++    runtime_tail_size: int | None = None,
++    tail_penalty=None,
+ ):
+     """Run two 256-row query states over one shared K/V sweep.
+ 
+@@ -804,13 +850,19 @@ def _attention_group_tile(
+         accumulators = tuple(results[8:10])
+ 
+         if runtime_tail_offset is not None:
+-            # Runtime packing confines padding to the final 512-row granule.
++            # Runtime packing confines padding to the final query/KV granule.
+             # Merge that block unconditionally so no runtime condition or
+             # dynamic stop is needed; the mask makes padding columns contribute
+             # zero probability and is neutral when valid_len == token_count.
++            if runtime_tail_size is None:
++                runtime_tail_size = KV_TILE * KV_MERGE_BLOCKS
++            if tail_penalty is None:
++                tail_penalty = _tail_column_penalty(
++                    runtime_tail_offset, valid_len, runtime_tail_size
++                )
+             tail_indices = _token_indices(
+                 runtime_tail_offset,
+-                KV_TILE * KV_MERGE_BLOCKS,
++                runtime_tail_size,
+                 "grouped_attn_k_tail",
+             )
+             first, second = _online_attention_merge_pair_update(
+@@ -822,7 +874,7 @@ def _attention_group_tile(
+                 *normalizers,
+                 *accumulators,
+                 1.0,
+-                tail_penalty=_tail_column_penalty(runtime_tail_offset, valid_len),
++                tail_penalty=tail_penalty,
+             )
+             max_states = (first[0], second[0])
+             normalizers = (first[1], second[1])
+@@ -912,9 +964,9 @@ def _project_and_store_kv_tile(
+             (token_count, wave_heads * head_dim),
+             _projection_scale_rows(qkv_weight, qkv_scale, wave_k_rows),
+             qkv_scale2,
++            add_input=lora_rank,
++            add_weight=None if lora_rank is None else lora_b[wave_k_rows, :],
+         )
+-        if lora_rank is not None:
+-            _lora_add_from_rank(lora_rank, lora_b[wave_k_rows, :], k_fc)
+         k_heads = rmsnorm(
+             k_fc.reshape(token_count, wave_heads, head_dim), k_norm, eps=RMS_EPS
+         )
+@@ -951,11 +1003,9 @@ def _project_and_store_kv_tile(
+             (token_count, wave_heads * head_dim),
+             _projection_scale_rows(qkv_weight, qkv_scale, wave_v_rows),
+             qkv_scale2,
++            add_input=lora_rank,
++            add_weight=None if lora_rank is None else lora_b[wave_v_rows, :],
+         ).reshape(token_count, wave_heads, head_dim)
+-        if lora_rank is not None:
+-            v_flat = v_fc.reshape(token_count, wave_heads * head_dim)
+-            _lora_add_from_rank(lora_rank, lora_b[wave_v_rows, :], v_flat)
+-            v_fc = v_flat.reshape(token_count, wave_heads, head_dim)
+         for offset in range(wave_heads):
+             head = head_start + offset
+             v_head = v_fc[:, offset : offset + 1, :]
+@@ -1019,9 +1069,9 @@ def _project_q_tile(
+             (query_length, wave_heads * head_dim),
+             _projection_scale_rows(qkv_weight, qkv_scale, wave_q_rows),
+             qkv_scale2,
++            add_input=lora_rank,
++            add_weight=None if lora_rank is None else lora_b[wave_q_rows, :],
+         )
+-        if lora_rank is not None:
+-            _lora_add_from_rank(lora_rank, lora_b[wave_q_rows, :], q_fc)
+         q_wave = rmsnorm(
+             q_fc.reshape(query_length, wave_heads, head_dim),
+             q_norm,
+@@ -1046,6 +1096,10 @@ def _query_tile_attention(
+     segment_start,
+     segment_length,
+     attention_range_control=None,
++    valid_len=None,
++    runtime_tail_offset=None,
++    runtime_tail_size=None,
++    tail_penalty=None,
+ ):
+     """Compute one core's attention-head shard for a prepared query tile."""
+     attn = _attention_tile(
+@@ -1056,6 +1110,10 @@ def _query_tile_attention(
+         segment_length=segment_length,
+         scale=1.0,
+         range_control=attention_range_control,
++        valid_len=valid_len,
++        runtime_tail_offset=runtime_tail_offset,
++        runtime_tail_size=runtime_tail_size,
++        tail_penalty=tail_penalty,
+     )
+     return attn
+ 
+@@ -1364,34 +1422,46 @@ def _minimax_h3_attention(
+     # Phase 2: project Q, attend within each packed document, and reduce the
+     # row-parallel output projection through a tensor-scoped SHOCM edge.
+     if runtime_bounds:
+-        # Runtime mode handles one packed document plus a tail pad. Both the
+-        # query-group tile and the K/V merge unit are 512 rows. The ranges are
+-        # determined by the physical token count; only the final block's mask
+-        # depends on ``valid_len``.
++        # Runtime mode handles one packed document plus a tail pad. The physical
++        # token count is a compile-time tier width; only the final granule's
++        # mask depends on ``valid_len``.
+         assert core_q is not None, "runtime cu_seqlens requires prepared Q workspace"
+-        # Only the valid prefix may be unaligned; the physical token tensor still
+-        # splits into whole query groups so no static query remainder is needed.
+-        assert token_count % QUERY_GROUP_TILE == 0
+-        # The query-group and K/V merge sweeps must share one 512-row granule so
+-        # a single runtime stop drives both.
+         assert QUERY_GROUP_TILE == KV_TILE * KV_MERGE_BLOCKS
++        assert token_count % QUERY_STATE_TILE == 0
++        # Tiers whose width is not a multiple of the 512-row query group end in
++        # one 256-row query/K/V granule. Keeping that tail separate lets 1280
++        # and 4352 use runtime bounds without rounding up to 1536/4608.
++        runtime_tail_size = (
++            QUERY_GROUP_TILE
++            if token_count % QUERY_GROUP_TILE == 0
++            else QUERY_STATE_TILE
++        )
++        assert token_count >= runtime_tail_size
+         # The runtime tensor is ``[0, valid_len, token_count]``. Public callers
+-        # guarantee padding is confined to the final 512-row granule, so query
+-        # groups and the unmasked K/V prefix are static. The final block is
+-        # always merged with a valid_len-derived mask.
++        # guarantee padding is confined to the final granule, so query groups
++        # and the unmasked K/V prefix are fixed by the compiled tier. Only the
++        # final K/V granule is merged with a valid_len-derived mask.
+         runtime_valid_len = ax.dsl.load(sequence_bounds[1:2])
+-        valid_group_stop = _scalar_i32(token_count, "query_group_runtime_stop")
++        valid_group_stop = _scalar_i32(
++            token_count - token_count % QUERY_GROUP_TILE,
++            "query_group_runtime_stop",
++        )
+         runtime_tail_offset = _scalar_u32(
+-            token_count - QUERY_GROUP_TILE, "attn_runtime_tail_offset"
++            token_count - runtime_tail_size, "attn_runtime_tail_offset"
+         )
+         runtime_kv_stop = _scalar_i32(
+-            token_count - QUERY_GROUP_TILE, "attn_runtime_stop"
++            token_count - runtime_tail_size, "attn_runtime_stop"
++        )
++        runtime_tail_penalty = _tail_column_penalty(
++            runtime_tail_offset, runtime_valid_len, runtime_tail_size
+         )
+     else:
++        runtime_tail_size = None
+         runtime_valid_len = None
+         valid_group_stop = None
+         runtime_kv_stop = None
+         runtime_tail_offset = None
++        runtime_tail_penalty = None
+ 
+     for segment_index, (segment_start, segment_end) in enumerate(
+         zip(host_sequence_bounds[:-1], host_sequence_bounds[1:])
+@@ -1402,9 +1472,9 @@ def _minimax_h3_attention(
+         full_query_groups = full_query_tiles // 2 if core_q is not None else 0
+         full_query_single = full_query_tiles - 2 * full_query_groups
+         # Runtime mode keeps the full physical ``token_count`` as segment length.
+-        # Its 512 alignment leaves no single-tile or query remainder, so the
+-        # static group range covers every query group.
+-        assert not runtime_bounds or (full_query_single == 0 and query_tail == 0)
++        # A 256-aligned tier can leave one unpaired query state, which the final
++        # prepared-Q tail below handles over the same masked K/V granule.
++        assert not runtime_bounds or query_tail == 0
+         attention_segment_length = None if runtime_bounds else segment_length
+         segment_offset = _scalar_i32(
+             segment_start, f"query_segment_offset_s{segment_index}"
+@@ -1496,6 +1566,8 @@ def _minimax_h3_attention(
+                     segment_length=attention_segment_length,
+                     valid_len=runtime_valid_len,
+                     runtime_tail_offset=runtime_tail_offset,
++                    runtime_tail_size=runtime_tail_size,
++                    tail_penalty=runtime_tail_penalty,
+                     range_control=(
+                         attn_index,
+                         attn_start,
+@@ -1541,12 +1613,30 @@ def _minimax_h3_attention(
+             final_query_length = segment_end - final_query_start
+             if final_query_length:
+                 q_heads = ax.dsl.load(core_q[final_query_start:segment_end, :, :])
++                attn_index = ax.dsl.zeros((1,), dtype=ax.int32)
+                 attention = _query_tile_attention(
+                     q_heads,
+                     core_k,
+                     core_v,
+                     segment_start=segment_start,
+                     segment_length=segment_length,
++                    attention_range_control=(
++                        (
++                            attn_index,
++                            attn_start,
++                            attn_stop,
++                            attn_step,
++                            attn_block_shape,
++                            attn_segment_offset,
++                            attn_block_stride,
++                        )
++                        if runtime_bounds
++                        else None
++                    ),
++                    valid_len=runtime_valid_len,
++                    runtime_tail_offset=runtime_tail_offset,
++                    runtime_tail_size=runtime_tail_size,
++                    tail_penalty=runtime_tail_penalty,
+                 )
+                 ax.dsl.store(
+                     r=core_attention[final_query_start:segment_end, :, :],
+@@ -1796,6 +1886,14 @@ def _minimax_h3_attention(
+                     (token_length, output_channels_per_core),
+                     source_scale,
+                     staged_out_scale2,
++                    add_input=(
++                        lora_out_rank if source_core == core_num - 1 else None
++                    ),
++                    add_weight=(
++                        None
++                        if lora_out_rank is None or source_core != core_num - 1
++                        else lora_b_out[output_rows, :]
++                    ),
+                 )
+             else:
+                 _project(
+@@ -1806,12 +1904,15 @@ def _minimax_h3_attention(
+                     staged_out_scale2,
+                     result=projected,
+                     output_add_assign=True,
++                    add_input=(
++                        lora_out_rank if source_core == core_num - 1 else None
++                    ),
++                    add_weight=(
++                        None
++                        if lora_out_rank is None or source_core != core_num - 1
++                        else lora_b_out[output_rows, :]
++                    ),
+                 )
+-        _lora_add_from_rank(
+-            lora_out_rank,
+-            None if lora_b_out is None else lora_b_out[output_rows, :],
+-            projected,
+-        )
+         return projected
+ 
+     if full_output_tiles:
+@@ -1903,9 +2004,9 @@ _RUNTIME_BOUNDS_CACHE = threading.local()
+ 
+ def _validate_runtime_cu_seqlens(cu_seqlens: torch.Tensor, token_count: int):
+     """Validate the runtime ``[0, valid_len, token_count]`` packing contract."""
+-    if token_count % QUERY_GROUP_TILE:
++    if token_count % QUERY_STATE_TILE:
+         raise ValueError(
+-            f"token_count must be {QUERY_GROUP_TILE}-aligned for runtime "
++            f"token_count must be {QUERY_STATE_TILE}-aligned for runtime "
+             f"cu_seqlens, got {token_count}"
+         )
+     if cu_seqlens.dtype != torch.int32:
+@@ -1926,10 +2027,13 @@ def _validate_runtime_cu_seqlens(cu_seqlens: torch.Tensor, token_count: int):
+         raise ValueError(
+             f"runtime cu_seqlens must be [0, valid_len, {token_count}], got {values}"
+         )
+-    if values[1] <= token_count - QUERY_GROUP_TILE or values[1] > token_count:
++    runtime_tail_size = (
++        QUERY_GROUP_TILE if token_count % QUERY_GROUP_TILE == 0 else QUERY_STATE_TILE
++    )
++    if values[1] <= token_count - runtime_tail_size or values[1] > token_count:
+         raise ValueError(
+             f"runtime valid length must be in "
+-            f"({token_count - QUERY_GROUP_TILE}, {token_count}], "
++            f"({token_count - runtime_tail_size}, {token_count}], "
+             f"got {values[1]}"
+         )
+     result = cu_seqlens.contiguous()
+@@ -1965,8 +2069,9 @@ def run_minimax_h3_attention(
+       packed documents. Every adjacent boundary pair is one documented segment.
+     - Device tensor of shape ``[3]``, e.g. ``tensor([0, valid_len, token_count])``:
+       one packed document whose trailing rows are padding. ``valid_len`` must be
+-      in ``(token_count - 512, token_count]``; padding is confined to the final
+-      512-row granule and the kernel masks the rows at or beyond ``valid_len``.
++      in ``(token_count - granule, token_count]``; padding is confined to the
++      final 256/512-row granule and the kernel masks rows at or beyond
++      ``valid_len``.
+       The kernel reads ``valid_len`` at run time, so a single compiled graph
+       serves any valid prefix in that final-granule contract without retracing.
+     """
+@@ -1987,8 +2092,8 @@ def run_minimax_h3_attention(
+         # Runtime path: ``cu_seqlens`` is ``[0, valid_len, token_count]`` on
+         # device. It describes one packed document with a padding tail; the
+         # kernel reads the middle element at run time and masks the final
+-        # granule. ``valid_len`` need not be 512-aligned, but it must lie in the
+-        # final 512-row granule.
++        # granule. ``valid_len`` need not be granule-aligned, but it must lie in
++        # the final 256- or 512-row granule.
+         if cu_seqlens_host is not None:
+             raise ValueError(
+                 "cu_seqlens_host cannot be combined with a runtime cu_seqlens tensor"
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+index c11d47f9ee..8ade647ce9 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/kernels.py
+@@ -56,7 +56,6 @@ from .dense_attn_kernel import (
+     _combined_indices_tile,
+     _load_scalar_rows,
+     _load_token_rows,
+-    _lora_add_from_rank,
+     _lora_rank_activation,
+     _minimax_h3_attention,
+     _modulate_norm_tile,
+@@ -344,7 +343,7 @@ def _project_dit_mlp(
+         # Stage it once instead of reloading it for each gate/up OC tile.
+         scale2 = staged_fc1_scale2
+ 
+-        def project_oc_tile(weight, runtime_scale, output_start, name):
++        def project_oc_tile(weight, runtime_scale, output_start, name, lora_rows=None):
+             output_channels, input_channels = weight.shape
+             packed_fp4 = _is_nvfp4_weight(weight)
+             storage_factor = _nvfp4_storage_factor(weight) if packed_fp4 else 1
+@@ -389,6 +388,22 @@ def _project_dit_mlp(
+                     w_scale2=scale2 if scale2 is not None else 1.0,
+                     r=result,
+                 )
++            if lora_fc1_rank is not None:
++                assert lora_rows is not None
++                lora_tile = ax.dsl.create_tensor(
++                    (output_channels, lora_fc1_rank.shape[-1]),
++                    dtype=lora_b_fc1.dtype,
++                    name=f"{name}_lora_weight_oc{output_start}",
++                )
++                ax.dsl.load(lora_b_fc1[lora_rows, :], r=lora_tile)
++                ax.dsl.matmul(
++                    lora_fc1_rank,
++                    lora_tile,
++                    transposed=True,
++                    output_dtype=x_tile.dtype,
++                    output_add_assign=True,
++                    r=result,
++                )
+             return result
+ 
+         def scale_wave(scale, output_start: int, output_end: int):
+@@ -409,6 +424,7 @@ def _project_dit_mlp(
+                 else scale_wave(gate_scale, output_start, output_end),
+                 output_start,
+                 "block_fc1_gate",
++                slice(ffn_start + output_start, ffn_start + output_end),
+             )
+             up = project_oc_tile(
+                 up_weight[output_start:output_end, :],
+@@ -417,21 +433,11 @@ def _project_dit_mlp(
+                 else scale_wave(up_scale, output_start, output_end),
+                 output_start,
+                 "block_fc1_up",
+-            )
+-            if lora_fc1_rank is not None:
+-                gate_full_rows = slice(
+-                    ffn_start + output_start, ffn_start + output_end
+-                )
+-                up_full_rows = slice(
++                slice(
+                     ffn_size + ffn_start + output_start,
+                     ffn_size + ffn_start + output_end,
+-                )
+-                _lora_add_from_rank(
+-                    lora_fc1_rank, lora_b_fc1[gate_full_rows, :], gate
+-                )
+-                _lora_add_from_rank(
+-                    lora_fc1_rank, lora_b_fc1[up_full_rows, :], up
+-                )
++                ),
++            )
+             activation = ax.dsl.mul(
+                 ax.dsl.silu(gate, output_dtype=x_tile.dtype),
+                 up,
+@@ -521,6 +527,14 @@ def _project_dit_mlp(
+                     (length, hidden_per_core),
+                     source_scale,
+                     staged_fc2_scale2,
++                    add_input=(
++                        lora_fc2_rank if source_core == core_num - 1 else None
++                    ),
++                    add_weight=(
++                        None
++                        if lora_fc2_rank is None or source_core != core_num - 1
++                        else lora_b_fc2[hidden_slice, :]
++                    ),
+                 )
+             else:
+                 _project(
+@@ -537,14 +551,16 @@ def _project_dit_mlp(
+                     staged_fc2_scale2,
+                     result=projected,
+                     output_add_assign=True,
++                    add_input=(
++                        lora_fc2_rank if source_core == core_num - 1 else None
++                    ),
++                    add_weight=(
++                        None
++                        if lora_fc2_rank is None or source_core != core_num - 1
++                        else lora_b_fc2[hidden_slice, :]
++                    ),
+                 )
+ 
+-        _lora_add_from_rank(
+-            lora_fc2_rank,
+-            None if lora_b_fc2 is None else lora_b_fc2[hidden_slice, :],
+-            projected,
+-        )
+-
+         residual_source = residual_workspace[:, hidden_slice]
+         residual = _load_token_rows(residual_source, indices, start, length)
+         parameter_indices = _combined_indices_tile(
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py
+index 5a1aaa4774..e32e2818e1 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/projection.py
+@@ -155,6 +155,8 @@ def project_runtime_weight(
+     result=None,
+     output_add_assign=False,
+     weight_tile=None,
++    add_input=None,
++    add_weight=None,
+ ):
+     """Project one bounded activation tile against a runtime weight.
+ 
+@@ -162,6 +164,11 @@ def project_runtime_weight(
+     BF16, MXFP8 with E8M0 block scales, FP8 with BF16 128-channel block scales,
+     and packed NVFP4 with its secondary tensor scale. ``weight_tile`` remains
+     available for callers that rotate an explicit single-OC K-head weight buffer.
++
++    ``add_input``/``add_weight`` optionally append a low-rank projection into
++    the same output tile. LoRA callers use this to keep ``B @ (A @ x)`` in the
++    main projection's OC wave instead of materializing the result and launching
++    a second full projection pass.
+     """
+     if result is None:
+         result = ax.dsl.create_tensor(output_shape, dtype=x.dtype)
+@@ -175,6 +182,12 @@ def project_runtime_weight(
+         assert (
+             output_channels <= weight_oc_tile
+         ), "a caller-provided weight tile supports a single OC tile only"
++    assert (add_input is None) == (add_weight is None)
++    if add_weight is not None:
++        assert add_input.ndim == 2 and add_weight.ndim == 2
++        assert add_weight.shape[0] == output_channels
++        assert add_input.shape[-1] == add_weight.shape[1]
++        assert add_input.dtype == x.dtype and add_weight.dtype == x.dtype
+ 
+     scale_block_size = None
+     scale_output_block_size = 1
+@@ -200,6 +213,24 @@ def project_runtime_weight(
+     if weight_scale2 is not None and weight_scale2.memory_type == ax.MemoryType.DDR:
+         weight_scale2 = ax.dsl.load(weight_scale2)
+ 
++    def add_low_rank(output_start: int, output_end: int):
++        if add_weight is None:
++            return
++        rank_tile = ax.dsl.create_tensor(
++            (output_end - output_start, add_weight.shape[1]),
++            dtype=add_weight.dtype,
++            name=f"projection_add_weight_oc{output_start}",
++        )
++        ax.dsl.load(add_weight[output_start:output_end, :], r=rank_tile)
++        ax.dsl.matmul(
++            add_input,
++            rank_tile,
++            transposed=True,
++            output_dtype=x.dtype,
++            output_add_assign=True,
++            r=result[..., output_start:output_end],
++        )
++
+     for output_start in range(0, output_channels, weight_oc_tile):
+         output_end = min(output_start + weight_oc_tile, output_channels)
+         use_ic_wave = selected_ic_tile > 0
+@@ -251,6 +282,7 @@ def project_runtime_weight(
+                     w_scale2=weight_scale2 if weight_scale2 is not None else 1.0,
+                     r=result[..., output_start:output_end],
+                 )
++            add_low_rank(output_start, output_end)
+             continue
+ 
+         tile = weight_tile
+@@ -295,6 +327,7 @@ def project_runtime_weight(
+             w_scale2=weight_scale2 if weight_scale2 is not None else 1.0,
+             r=result[..., output_start:output_end],
+         )
++        add_low_rank(output_start, output_end)
+     return result
+ 
+ 
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py
+index 706e5fc3f8..be6904ad7a 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py
+@@ -2614,14 +2614,14 @@ def test_dense_attn_runtime_cu_seqlens_rejects_invalid_contract(
+ 
+ 
+ def test_dense_attn_runtime_cu_seqlens_rejects_unaligned_token_count():
+-    """Require the physical tensor to split into complete 512-row groups."""
++    """Require the physical tensor to split into complete 256-row granules."""
+     tokens = 1000
+     x = torch.randn(tokens, 32, dtype=torch.bfloat16)
+     qkv_weight = torch.empty(3 * head_cnt * head_dim, 32, dtype=torch.bfloat16)
+     out_weight = torch.empty(32, head_cnt * head_dim, dtype=torch.bfloat16)
+ 
+     ax.init(chip_num=1, core_num=4)
+-    with pytest.raises(ValueError, match="token_count must be 512-aligned"):
++    with pytest.raises(ValueError, match="token_count must be 256-aligned"):
+         DENSE_MODULE.run_minimax_h3_attention(
+             x,
+             qkv_weight,
+@@ -2634,7 +2634,7 @@ def test_dense_attn_runtime_cu_seqlens_rejects_unaligned_token_count():
+ 
+ 
+ def test_dense_attn_runtime_cu_seqlens_rejects_padding_before_final_granule():
+-    """Runtime padding must fit inside the final 512-token granule."""
++    """Runtime padding must fit inside the final 256/512-token granule."""
+     tokens = 1024
+     x = torch.randn(tokens, 32, dtype=torch.bfloat16)
+     qkv_weight = torch.empty(3 * head_cnt * head_dim, 32, dtype=torch.bfloat16)
+@@ -2696,6 +2696,49 @@ def test_dense_attn_runtime_cu_seqlens_accepts_final_granule_boundaries():
+         )
+ 
+ 
++def test_dense_attn_runtime_cu_seqlens_accepts_256_row_query_tail():
++    """A 256-aligned tier may end in one query state after full 512-row groups."""
++    _seed_all()
++    hidden = 32
++    tokens = 768
++    valid = 700
++    qkv_weight = (
++        torch.randn(3 * head_cnt * head_dim, hidden, dtype=torch.bfloat16) * 0.03
++    )
++    out_weight = torch.randn(hidden, head_cnt * head_dim, dtype=torch.bfloat16) * 0.03
++    q_norm = torch.randn(head_dim, dtype=torch.bfloat16) * 0.2
++    k_norm = torch.randn(head_dim, dtype=torch.bfloat16) * 0.2
++    positions = torch.arange(tokens, dtype=torch.int32)
++    angles = torch.randn(tokens, 48, dtype=torch.bfloat16) * 0.02
++    rope_cache = (torch.cat((angles.cos(), angles.sin()), dim=-1), positions)
++
++    ax.init(chip_num=1, core_num=4)
++    DENSE_MODULE.minimax_h3_attention_kernel.run_mode = RunMode.PYRUN
++    x = torch.randn(tokens, hidden, dtype=torch.bfloat16) * 0.2
++    got = DENSE_MODULE.run_minimax_h3_attention(
++        x,
++        qkv_weight,
++        q_norm,
++        k_norm,
++        out_weight,
++        cu_seqlens=torch.tensor([0, valid, tokens], dtype=torch.int32),
++        rope_cache=rope_cache,
++        core_num=4,
++    )
++    expected = _reference(
++        x[:valid],
++        qkv_weight,
++        q_norm,
++        k_norm,
++        out_weight,
++        (0, valid),
++        (rope_cache[0][:valid], positions[:valid]),
++    )
++    torch.testing.assert_close(
++        got[:valid].float(), expected.float(), atol=0.04, rtol=0.12
++    )
++
++
+ def _walk_dsl_ops(block_ops, block_tensors):
+     """Yield ``(block_tensors, op)``, descending into control-flow bodies."""
+     for op in block_ops:
+@@ -2793,7 +2836,7 @@ def _dit_runtime_contract_arguments(tokens, hidden=64):
+ def test_dit_block_runtime_cu_seqlens_rejects_unaligned_token_count():
+     """Reject DiT runtime packing before allocating workspaces or tracing."""
+     args = _dit_runtime_contract_arguments(1000)
+-    with pytest.raises(ValueError, match="token_count must be 512-aligned"):
++    with pytest.raises(ValueError, match="token_count must be 256-aligned"):
+         MODULE.run_minimax_h3_dit_block(
+             **args,
+             cu_seqlens=torch.tensor([0, 512, 1000], dtype=torch.int32),
+-- 
+2.34.1
+

@@ -1,0 +1,64 @@
+From 03272eefef4d64bec9b32ae2f38a58322b2451f5 Mon Sep 17 00:00:00 2001
+From: ZHEQIUSHUI <qiushui.zhe@gmail.com>
+Date: Mon, 23 Nov 2026 09:24:21 +0800
+Subject: [PATCH 4/4] docs(minimax-h3): document R128 edit + LoRA block ABI
+
+---
+ .../minimax_h3/EDIT_LORA_ABI.md               | 45 +++++++++++++++++++
+ 1 file changed, 45 insertions(+)
+ create mode 100644 sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/EDIT_LORA_ABI.md
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/EDIT_LORA_ABI.md b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/EDIT_LORA_ABI.md
+new file mode 100644
+index 0000000000..1e48f57aa6
+--- /dev/null
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/EDIT_LORA_ABI.md
+@@ -0,0 +1,45 @@
++# Edit + LoRA DiT block ABI
++
++The image DiT block is sequence-only: the packed row order (for example
++`[text | reference latents | target latents]`) never changes the projection,
++attention or FFN math.  Consequently the M=2 edit kernel and the M=1 t2i
++kernel are compiled from the same entry point, `run_minimax_h3_dit_block` /
++`minimax_h3_dit_block_kernel`.  The edit-LoRA models therefore reuse the fused
++LoRA implementation without a second algorithm.
++
++## Purpose names
++
++- `dit-block-edit-lora`: rank at most 64 (`h3perf` branch).
++- `dit-block-edit-lora-r128`: rank at most 128 (`h3perf-r128` branch).
++
++`dit-final-edit` has no LoRA branch.
++
++## ABI
++
++The input list is the 34-input edit block ABI from
++`h3edit/KERNEL_ABI.md` section 6, followed by the eight t2i LoRA inputs in the
++same order and with the same shapes/dtypes as `dit-block-lora`:
++
++| # | name | shape | dtype |
++|---:|---|---|---|
++| 35 | `lora_a_qkv` | `[R,5376]` | `bf16` |
++| 36 | `lora_b_qkv` | `[21504,R]` | `bf16` |
++| 37 | `lora_a_out` | `[R,7168]` | `bf16` |
++| 38 | `lora_b_out` | `[5376,R]` | `bf16` |
++| 39 | `lora_a_fc1` | `[R,5376]` | `bf16` |
++| 40 | `lora_b_fc1` | `[28672,R]` | `bf16` |
++| 41 | `lora_a_fc2` | `[R,14336]` | `bf16` |
++| 42 | `lora_b_fc2` | `[5376,R]` | `bf16` |
++
++Outputs remain `output`, `attention_output`, `residual_workspace`,
++`ffn_workspace` (all `bf16 [padded,5376]`, except `ffn_workspace` which is
++`bf16 [padded,14336]`).
++
++The LoRA correction `B @ (A @ x)` is applied per row to q/k/v, out, fc1 and
++fc2.  It is therefore active for text, reference-image and target-image rows
++without any row-type mask.  With all A/B values zero the kernel reduces to the
++non-LoRA edit block up to floating-point ordering.
++
++Runtime sequence tiers use the same `sequence_bounds = [0, used, padded]`
++int32 contract.  A 1024-row runtime tail is executed through 512-row query
++groups; it must not be compiled with the pre-round-6 tail path.
+-- 
+2.34.1
+

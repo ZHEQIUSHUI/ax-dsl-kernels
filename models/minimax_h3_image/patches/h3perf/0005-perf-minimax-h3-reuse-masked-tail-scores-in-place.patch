@@ -1,0 +1,122 @@
+From 99c939aa7496d613d551b00d8e4ffce4f7b70b8b Mon Sep 17 00:00:00 2001
+From: lijun <lijun02@axera-tech.com>
+Date: Fri, 20 Nov 2026 20:04:57 +0800
+Subject: [PATCH 05/15] perf(minimax-h3): reuse masked tail scores in place
+
+Keep the production two-head tile for the masked runtime tail and overwrite its score buffer when applying the column penalty. This removes a second 512 KiB BF16 score allocation that forced allocation-reuse serialization between TENG softmax work and the next QK convolution.
+
+Reduced-1024 dense-NVFP4 runtime CRUN improves from 10,639,757 to 10,426,816 cycles (-2.00%). Board-48 runtime bounds replay improves from 1,990.184 ms to 1,967.773 ms (-1.13%) under the same firmware and input setup. The full reduced runtime correctness test passes with cosine similarity 0.99999922.
+---
+ .../minimax_h3/dense_attn_kernel.py           | 19 +++++-------
+ .../minimax_h3/test_minimax_h3_attention.py   | 30 ++++++++++---------
+ 2 files changed, 24 insertions(+), 25 deletions(-)
+
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+index 23426b6888..b7f6611245 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/dense_attn_kernel.py
+@@ -421,10 +421,14 @@ def _online_attention_merge_head_group_wide(
+     if tail_penalty is not None:
+         # Mask padding columns before the max/exp so they add exactly zero
+         # probability; -3e38 dominates any real score without producing inf.
+-        scores = ax.dsl.add(
++        # Overwrite the score tile in place. A separate masked-score buffer adds
++        # another 512 KB allocation for the two-head tail and can force the
++        # allocator to serialize the next Q@K^T with the preceding TENG work.
++        ax.dsl.add(
+             scores,
+             tail_penalty.reshape(1, 1, tail_penalty.shape[0]),
+             output_dtype=ax.bf16,
++            r=scores,
+         )
+     block_max = ax.dsl.max(scores, dim=-1)
+     updated_max = ax.dsl.maximum(max_state, block_max)
+@@ -479,13 +483,8 @@ def _online_attention_merge_pair_update(
+     once and reuse it for both states instead of re-issuing the same
+     ``index_select`` per state.
+     """
+-    # The masked runtime tail is the only wide path that carries a runtime
+-    # column penalty. One head at a time halves its score tile and avoids the
+-    # allocation-reuse WAR edge that serializes the next Q@K^T with this
+-    # rescale. Unmasked full blocks keep the production two-head fast path.
+-    head_tile = 1 if tail_penalty is not None else DENSE_HEAD_GROUP_TILE
+-    for head_start in range(0, q0.shape[0], head_tile):
+-        head_end = min(head_start + head_tile, q0.shape[0])
++    for head_start in range(0, q0.shape[0], DENSE_HEAD_GROUP_TILE):
++        head_end = min(head_start + DENSE_HEAD_GROUP_TILE, q0.shape[0])
+         heads = slice(head_start, head_end)
+         k_group = ax.dsl.index_select(k_workspace[heads], block_indices, dim=1)
+         v_group = ax.dsl.index_select(v_workspace[heads], block_indices, dim=1)
+@@ -779,9 +778,7 @@ def _attention_group_tile(
+                 *normalizers,
+                 *accumulators,
+                 1.0,
+-                tail_penalty=_tail_column_penalty(
+-                    runtime_tail_offset, valid_len
+-                ),
++                tail_penalty=_tail_column_penalty(runtime_tail_offset, valid_len),
+             )
+             max_states = (first[0], second[0])
+             normalizers = (first[1], second[1])
+diff --git a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py
+index 449636de24..706e5fc3f8 100644
+--- a/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py
++++ b/sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/test_minimax_h3_attention.py
+@@ -2705,13 +2705,12 @@ def _walk_dsl_ops(block_ops, block_tensors):
+             yield from _walk_dsl_ops(body.ops, body.tensors)
+ 
+ 
+-def test_dense_attn_runtime_cu_seqlens_graph_has_no_branch_and_one_head_tail():
+-    """Lock the runtime-tail graph shape: no AxIf and a one-head masked tail.
++def test_dense_attn_runtime_cu_seqlens_graph_has_no_branch_and_inplace_tail_mask():
++    """Lock the runtime-tail graph shape: no AxIf and an in-place masked tail.
+ 
+-    The masked tail deliberately uses one head per merge group to shrink its
+-    score tile. Recoding the graph must keep that split; otherwise the tail
+-    score allocation can overlap the rescale state again and re-serialize
+-    TENG with the next CONV.
++    The masked tail keeps the production two-head group. Applying the column
++    penalty in place avoids a second 512 KB score buffer that can overlap the
++    rescale state and re-serialize TENG with the next CONV.
+     """
+     _seed_all()
+     hidden = 32
+@@ -2742,24 +2741,27 @@ def test_dense_attn_runtime_cu_seqlens_graph_has_no_branch_and_one_head_tail():
+     core_ctx = _dsl_ctx.sub_ctxs[0][0]
+     op_types = []
+     score_tile_heads = set()
++    inplace_tail_masks = 0
+     for tensors, op in _walk_dsl_ops(core_ctx.ops, core_ctx.tensors):
+         op_types.append(op.type)
+-        if op.type != "AxMatMul":
+-            continue
+-        for name in op.outputs_spec.values():
++        output_names = list(op.outputs_spec.values())
++        for name in output_names:
+             tensor = tensors.get(name)
+             if tensor is None or tuple(tensor.shape[1:]) != (
+                 DENSE_MODULE.QUERY_STATE_TILE,
+                 DENSE_MODULE.KV_TILE * DENSE_MODULE.KV_MERGE_BLOCKS,
+             ):
+                 continue
+-            score_tile_heads.add(tuple(tensor.shape)[0])
++            if op.type == "AxMatMul":
++                score_tile_heads.add(tuple(tensor.shape)[0])
++            elif op.type == "AxAdd" and name in set(op.inputs_spec.values()):
++                inplace_tail_masks += 1
+ 
+     assert op_types.count("AxIf") == 0
+-    # Fast unmasked blocks keep the two-head production tile.
+-    assert DENSE_MODULE.DENSE_HEAD_GROUP_TILE in score_tile_heads
+-    # The masked tail must stay on the one-head tile.
+-    assert 1 in score_tile_heads
++    # Both the fast path and masked tail keep the two-head production tile.
++    assert score_tile_heads == {DENSE_MODULE.DENSE_HEAD_GROUP_TILE}
++    # The masked tail overwrites its score tile instead of allocating another.
++    assert inplace_tail_masks > 0
+ 
+ 
+ def _dit_runtime_contract_arguments(tokens, hidden=64):
+-- 
+2.34.1
+
