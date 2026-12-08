@@ -252,7 +252,10 @@ def _select_state_into(banks, bank, index, out):
     banks.pop(bank.name, None)
     per_layer = bank.shape_size // bank.shape[0]
     flat = bank.reshape(bank.shape[0], per_layer)
-    ax.dsl.index_select(flat, index, dim=0, r=out.reshape(1, per_layer))
+    if ax.program_id(0) == 0:
+        ax.dsl.index_select(flat, index, dim=0, r=out.reshape(1, per_layer))
+    axd.pub(out)
+    axd.sub(out)
     return out
 
 
@@ -262,47 +265,19 @@ def _scatter_state_back(banks, bank, index, src):
     flat = bank.reshape(bank.shape[0], per_layer)
     # The scatter engine only raises its selection indices/updates from OCM;
     # DDR operands hit ``npu_dmaocm_cfg_t has no field sel_ddr``.
-    if isinstance(index, int):
-        idx = ax.dsl.full((1,), ax.int32, index)
-    else:
-        idx = ax.dsl.load(index) if index.memory_type == ax.MemoryType.DDR else index
+    idx = ax.dsl.load(index) if index.memory_type == ax.MemoryType.DDR else index
     upd = ax.dsl.load(src) if src.memory_type == ax.MemoryType.DDR else src
     ax.dsl.select_scatter(upd.reshape(1, per_layer), idx, dim=0, r=flat)
 
 
-def _scatter_state_shard(bank, index, src, core, cores):
-    """Write one core's contiguous quarter of a staged state row into ``bank``.
-
-    ``src`` is the DDR staging row filled by GDN (``gdn_state_sel``).  The bank
-    is viewed as ``[layers * cores, per_layer / cores]`` so each core writes a
-    single named-bank row with ``select_scatter``, the same engine the release
-    uses for its core-0 writeback.  Shards are disjoint and the trailing
-    concrete ``pub/sub(state_bank)`` publishes the completed row.
-    """
-    per_layer = bank.shape_size // bank.shape[0]
-    assert per_layer % cores == 0, (per_layer, cores)
-    shard = per_layer // cores
-    flat = bank.reshape(bank.shape[0] * cores, shard)
-    if isinstance(index, int):
-        idx = ax.dsl.full((1,), ax.int32, index * cores + core)
-    else:
-        idx = _affine(index, cores, core)
-    upd = ax.dsl.load(src.reshape(cores, shard)[core:core + 1])
-    ax.dsl.select_scatter(upd, idx, dim=0, r=flat)
-
-
-def _gdn_weights_at_flat(weights, banks, gdn_index, three_d=False,
-                         row_plane=False):
-    """Runtime-select GDN state rows after collapsing only the leading layer axis.
+def _gdn_weights_at_flat(weights, banks, gdn_index):
+    """Runtime-select GDN state rows after flattening only the bank's trailing axes.
 
     The generic ``_view`` path cannot describe a 5-D state bank because its
-    row arithmetic includes the trailing spatial axes.  A ``[layers, rows,
-    last]`` view is the same physical layout and makes the runtime
-    bank-coordinate gather well formed, so GDN reads and writes the production
-    row directly (no DDR scratch and no core-0 scatter).  ``three_d`` keeps the
-    final axis at 128/8192 instead of flattening the row completely; the
-    resulting bank view exposes the same shape as the un-looped per-layer path
-    and lets bank_access issue ordinary row tiles.
+    row arithmetic includes the trailing spatial axes.  A 2-D view
+    ``[layers, elements_per_layer]`` is the same physical layout and makes the
+    runtime bank-coordinate gather well formed, so GDN reads and writes the
+    production row directly (no DDR scratch and no core-0 scatter).
     """
     raw = _weights_at(
         weights,
@@ -317,45 +292,12 @@ def _gdn_weights_at_flat(weights, banks, gdn_index, three_d=False,
     )
     state_bank = weights["gdn_state"]
     conv_bank = weights["gdn_conv"]
-    if row_plane:
-        # Keep one complete head plane per bank row: [layers, heads, plane].
-        # The runtime gather then selects 30 layer rows for a slice of 8
-        # contiguous head rows instead of splitting a too-wide row into the
-        # two-column groups the AX8860 gather builder cannot reshape.
-        state_heads = (state_bank.shape_size // state_bank.shape[0]
-                       // (state_bank.shape[-2] * state_bank.shape[-1]))
-        conv_rows = (conv_bank.shape_size // conv_bank.shape[0]
-                     // conv_bank.shape[-1])
-        state_flat = state_bank.reshape(
-            state_bank.shape[0], state_heads,
-            state_bank.shape[-2] * state_bank.shape[-1])
-        conv_flat = conv_bank.reshape(
-            conv_bank.shape[0], conv_rows, conv_bank.shape[-1])
-        raw["gdn_state"] = _view(
-            banks, state_flat, gdn_index).reshape(*state_bank.shape[1:])
-        raw["gdn_conv"] = _view(
-            banks, conv_flat, gdn_index).reshape(*conv_bank.shape[1:])
-    elif three_d:
-        state_rows = (state_bank.shape_size // state_bank.shape[0]
-                      // state_bank.shape[-1])
-        conv_rows = (conv_bank.shape_size // conv_bank.shape[0]
-                     // conv_bank.shape[-1])
-        state_flat = state_bank.reshape(
-            state_bank.shape[0], state_rows, state_bank.shape[-1])
-        conv_flat = conv_bank.reshape(
-            conv_bank.shape[0], conv_rows, conv_bank.shape[-1])
-    else:
-        state_flat = state_bank.reshape(
-            state_bank.shape[0],
-            state_bank.shape_size // state_bank.shape[0])
-        conv_flat = conv_bank.reshape(
-            conv_bank.shape[0],
-            conv_bank.shape_size // conv_bank.shape[0])
-    if not row_plane:
-        raw["gdn_state"] = _view(
-            banks, state_flat, gdn_index).reshape(*state_bank.shape[1:])
-        raw["gdn_conv"] = _view(
-            banks, conv_flat, gdn_index).reshape(*conv_bank.shape[1:])
+    state_flat = state_bank.reshape(state_bank.shape[0],
+                                    state_bank.shape_size // state_bank.shape[0])
+    conv_flat = conv_bank.reshape(conv_bank.shape[0],
+                                  conv_bank.shape_size // conv_bank.shape[0])
+    raw["gdn_state"] = _view(banks, state_flat, gdn_index).reshape(*state_bank.shape[1:])
+    raw["gdn_conv"] = _view(banks, conv_flat, gdn_index).reshape(*conv_bank.shape[1:])
     result = {
         "w_q": raw["gdn_w_q"],
         "w_k": raw["gdn_w_k"],
@@ -439,92 +381,6 @@ def _gdn_weights_at_r12(weights, banks, gdn_index, state_sel=None, conv_sel=None
     return result
 
 
-_BISECT_STATE_MODES = {
-    # Read and write paths are selected independently so one board run can
-    # attribute the non-repeatable decode state to the read or the write side.
-    "static_release_scratch": {
-        # r46 G control: keep the release's exact scratch read + core-0
-        # select_scatter writeback, but make every block a static layer.  The
-        # bisect helper wraps the static layer index in a [1] tensor so the
-        # release index_select path is used instead of the direct slice.
-        "state_read": "scratch", "conv_read": "scratch",
-        "state_write": "release", "conv_write": "release",
-    },
-    "direct_read_release_write": {
-        "state_read": "direct", "conv_read": "direct",
-        "state_write": "release", "conv_write": "release",
-    },
-    "scratch_read_slots_write": {
-        "state_read": "scratch", "conv_read": "scratch",
-        "state_write": "slots", "conv_write": "slots",
-    },
-    "direct_prebarrier": {
-        "state_read": "direct", "conv_read": "direct",
-        "state_write": "direct", "conv_write": "direct",
-        "prebarrier": True,
-    },
-    "conv_direct": {
-        "state_read": "scratch", "conv_read": "direct",
-        "state_write": "release", "conv_write": "direct",
-    },
-    "state_direct": {
-        "state_read": "direct", "conv_read": "scratch",
-        "state_write": "direct", "conv_write": "release",
-    },
-    "static_shard_write": {
-        # r46 K control: G's static expansion but the release core-0 whole-row
-        # select_scatter is replaced by one named-bank shard write per core.
-        # Together with G / I / H this gives the {static,runtime} x
-        # {core0-write,shard-write} 2x2 that separates static expansion from
-        # the writeback RMW.
-        "state_read": "scratch", "conv_read": "scratch",
-        "state_write": "shard", "conv_write": "release",
-    },
-}
-
-
-def _gdn_weights_at_bisect(
-    weights, banks, gdn_index, *, state_bank, conv_bank,
-    state_read_buf, conv_read_buf, state_write_buf, conv_write_buf,
-    state_read, conv_read,
-):
-    """Assemble GDN weights with independent recurrent-state read/write paths."""
-    if not isinstance(gdn_index, int):
-        raise AssertionError("bisect state modes currently require a static layer")
-    select_index = (
-        gdn_index if not isinstance(gdn_index, int)
-        else ax.dsl.full((1,), ax.int32, gdn_index)
-    )
-    gdn_w = _gdn_weights_at(weights, banks, gdn_index)
-    if state_read == "scratch":
-        gdn_w["state"] = _select_state_into(
-            banks, state_bank, select_index, state_read_buf,
-        )
-    elif state_read != "direct":
-        raise AssertionError(f"unknown state read path {state_read}")
-    if conv_read == "scratch":
-        conv = _select_state_into(
-            banks, conv_bank, select_index, conv_read_buf,
-        )
-        gdn_w["q_state"] = conv[:, :, 0:ACTIVE.gdn_q_width]
-        gdn_w["k_state"] = conv[
-            :, :, ACTIVE.gdn_q_width:2 * ACTIVE.gdn_q_width]
-        gdn_w["v_state"] = conv[
-            :, :, 2 * ACTIVE.gdn_q_width:ACTIVE.gdn_width]
-    elif conv_read != "direct":
-        raise AssertionError(f"unknown conv read path {conv_read}")
-    if state_write_buf is not None:
-        gdn_w["state_out"] = state_write_buf
-    if conv_write_buf is not None:
-        gdn_w["q_state_out"] = conv_write_buf[
-            :, :, 0:ACTIVE.gdn_q_width]
-        gdn_w["k_state_out"] = conv_write_buf[
-            :, :, ACTIVE.gdn_q_width:2 * ACTIVE.gdn_q_width]
-        gdn_w["v_state_out"] = conv_write_buf[
-            :, :, 2 * ACTIVE.gdn_q_width:ACTIVE.gdn_width]
-    return gdn_w
-
-
 def _qsa_weights_at_r12(weights, banks, qsa_index):
     """``layered_decode._qsa_weights_at`` with runtime KV-cache selection."""
     result = _qsa_weights_at(weights, banks, qsa_index)
@@ -553,12 +409,7 @@ def _block_phase(
     # (3 GDN + 1 QSA); GDN/QSA banks therefore use different strides.
     if os.environ.get("R12_TEMPLATE_LAYERS", "0") == "1":
         layer = phase
-        if os.environ.get("R12_TEMPLATE_RUNTIME_INDEX", "0") == "1":
-            # A/B hook: keep the one-layer sparse bank but force GDN through
-            # the runtime bank-coordinate path used by the real loop.
-            gdn_index = ax.dsl.zeros((1,), ax.int32)
-        else:
-            gdn_index = phase
+        gdn_index = phase
         qsa_index = 0
     else:
         layer = _affine(block, 4, phase)
@@ -609,122 +460,14 @@ def _block_phase(
         state_mode = ctx.get("state_mode", "scratch")
         state_bank = ctx.get("gdn_state_bank", weights["gdn_state"])
         conv_bank = ctx.get("gdn_conv_bank", weights["gdn_conv"])
-        bisect_cfg = _BISECT_STATE_MODES.get(state_mode)
-        if bisect_cfg is not None:
-            if not isinstance(gdn_index, int) and not bisect_cfg.get("runtime"):
-                raise AssertionError("bisect state modes require a static layer")
-            state_sel = ctx.get("gdn_state_sel")
-            conv_sel = ctx.get("gdn_conv_sel")
-            if state_sel is None or conv_sel is None:
-                raise AssertionError(
-                    "bisect state modes need gdn_state_sel/gdn_conv_sel")
-            state_read = bisect_cfg["state_read"]
-            conv_read = bisect_cfg["conv_read"]
-            state_write = bisect_cfg["state_write"]
-            conv_write = bisect_cfg["conv_write"]
-            state_read_buf = state_sel if state_read == "scratch" else None
-            conv_read_buf = conv_sel if conv_read == "scratch" else None
-            state_write_buf = (
-                state_sel if state_write in ("release", "shard") else None)
-            conv_write_buf = conv_sel if conv_write == "release" else None
-            if state_write == "slots":
-                state_write_buf = axd.shmem_create_tensor(
-                    state_sel.shape, state_sel.dtype,
-                    name=f"q4a35_r12_state_stage_{suffix}",
-                )
-            if conv_write == "slots":
-                conv_write_buf = axd.shmem_create_tensor(
-                    conv_sel.shape, conv_sel.dtype,
-                    name=f"q4a35_r12_conv_stage_{suffix}",
-                )
-            gdn_w = _gdn_weights_at_bisect(
-                weights, banks, gdn_index,
-                state_bank=state_bank, conv_bank=conv_bank,
-                state_read_buf=state_read_buf,
-                conv_read_buf=conv_read_buf,
-                state_write_buf=state_write_buf,
-                conv_write_buf=conv_write_buf,
-                state_read=state_read, conv_read=conv_read,
-            )
-            if bisect_cfg.get("prebarrier"):
-                # Make the previous producer's named-bank row visible to this
-                # core before the static direct slice is read.
-                axd.pub(state_bank)
-                axd.pub(conv_bank)
-                axd.sub(state_bank)
-                axd.sub(conv_bank)
-        elif state_mode == "direct":
+        if state_mode == "direct":
             # A/B path: keep the recurrent state in its production 5-D bank
             # and let the existing runtime bank-coordinate gather address the
             # row directly, as the per-layer dec_gdn kernel does.  No explicit
             # DDR scratch and no scatter-back.
             gdn_w = _gdn_weights_at(weights, banks, gdn_index)
-        elif state_mode == "directview":
-            # Same direct read/write of the production state row as
-            # ``direct``, but keep the registered bank view so ``gdn_state``/
-            # ``gdn_conv`` are addressed through their real tensor name.  The
-            # concrete pub/sub below then orders the actual store target; the
-            # ``direct`` static slice is a derived tensor whose writes are not
-            # covered by ``pub(state_bank)`` on AX8860.
-            gdn_w = _gdn_weights_at(
-                weights, banks, gdn_index, state_view=True)
-        elif state_mode in ("staged", "staged_slots"):
-            # Read the production row directly; stage the updated row in the
-            # existing decode scratch inputs and write it back with one
-            # named-bank scatter per contiguous core shard.  The release's
-            # core-0 scatter path is deterministic on AX8860; direct static
-            # stores of the same row are not.
-            state_sel = ctx.get("gdn_state_sel")
-            conv_sel = ctx.get("gdn_conv_sel")
-            if state_sel is None or conv_sel is None:
-                raise AssertionError("staged state needs gdn_state_sel/gdn_conv_sel")
-            if state_mode == "staged_slots":
-                # Reusing the two host staging rows across all GDN layers lets
-                # a later layer overwrite a row while another core is still
-                # scattering the previous one.  CRUN is globally ordered and
-                # cannot expose that WAR hazard.  Give every static layer its
-                # own internal DDR row; layer count is known on this path.
-                state_sel = axd.shmem_create_tensor(
-                    state_sel.shape, state_sel.dtype,
-                    name=f"q4a35_r12_state_stage_{suffix}",
-                )
-                conv_sel = axd.shmem_create_tensor(
-                    conv_sel.shape, conv_sel.dtype,
-                    name=f"q4a35_r12_conv_stage_{suffix}",
-                )
-            gdn_w = _gdn_weights_at(weights, banks, gdn_index)
-            gdn_w["state_out"] = state_sel
-            gdn_w["q_state_out"] = conv_sel[:, :, 0:ACTIVE.gdn_q_width]
-            gdn_w["k_state_out"] = conv_sel[
-                :, :, ACTIVE.gdn_q_width:2 * ACTIVE.gdn_q_width]
-            gdn_w["v_state_out"] = conv_sel[
-                :, :, 2 * ACTIVE.gdn_q_width:ACTIVE.gdn_width]
         elif state_mode == "flat":
             gdn_w = _gdn_weights_at_flat(weights, banks, gdn_index)
-        elif state_mode == "flat3d":
-            gdn_w = _gdn_weights_at_flat(
-                weights, banks, gdn_index, three_d=True)
-        elif state_mode == "shardview":
-            # Runtime layer coordinate plus one contiguous bank row per head
-            # plane: each GDN core loads/stores only its own 8-head slice.
-            gdn_w = _gdn_weights_at_flat(
-                weights, banks, gdn_index, row_plane=True)
-        elif state_mode == "runtime_shard_write":
-            # r46 H fallback for the runtime loop.  A direct dynamic-index
-            # gather of the 5-D/8-head state bank does not lower on AX8860
-            # (see REPORT.r46.md), so keep the release's DDR scratch read
-            # (gdn_state_sel/gdn_conv_sel) but replace the core-0 whole-row
-            # select_scatter with a per-core named-bank shard write.
-            state_sel = ctx.get("gdn_state_sel")
-            conv_sel = ctx.get("gdn_conv_sel")
-            if state_sel is None or conv_sel is None:
-                raise AssertionError(
-                    "runtime_shard_write needs scratch state inputs")
-            gdn_w = _gdn_weights_at_r12(
-                weights, banks, gdn_index, state_sel=state_sel,
-                conv_sel=conv_sel, state_bank=state_bank,
-                conv_bank=conv_bank,
-            )
         else:
             state_sel = ctx.get("gdn_state_sel")
             conv_sel = ctx.get("gdn_conv_sel")
@@ -737,41 +480,7 @@ def _block_phase(
             prior_state_scale=state_active, fresh_prefill=False,
             name_suffix=f"_r12_{suffix}",
         )
-        if bisect_cfg is not None:
-            if state_write != "direct":
-                axd.pub(state_write_buf)
-                axd.sub(state_write_buf)
-            if conv_write != "direct":
-                axd.pub(conv_write_buf)
-                axd.sub(conv_write_buf)
-            core = ax.program_id(0)
-            if state_write == "release" and core == 0:
-                _scatter_state_back(
-                    banks, state_bank,
-                    ax.dsl.full((1,), ax.int32, gdn_index), state_write_buf)
-            elif state_write in ("slots", "shard"):
-                _scatter_state_shard(
-                    state_bank, gdn_index, state_write_buf, core, 4)
-            if conv_write in ("release", "slots") and core == 0:
-                _scatter_state_back(
-                    banks, conv_bank,
-                    ax.dsl.full((1,), ax.int32, gdn_index), conv_write_buf)
-        elif state_mode == "runtime_shard_write":
-            state_sel = ctx.get("gdn_state_sel")
-            conv_sel = ctx.get("gdn_conv_sel")
-            # Every GDN core's quarter of the updated row is complete before
-            # any core scatters it back; each core targets a disjoint row of
-            # the named gdn_state bank, so there is no shared-row RMW.
-            axd.pub(state_sel)
-            axd.pub(conv_sel)
-            axd.sub(state_sel)
-            axd.sub(conv_sel)
-            core = ax.program_id(0)
-            _scatter_state_shard(state_bank, gdn_index, state_sel, core, 4)
-            if core == 0:
-                # The 48 KiB conv row stays single-writer (separate J probe).
-                _scatter_state_back(banks, conv_bank, gdn_index, conv_sel)
-        elif state_mode == "scratch" and not isinstance(gdn_index, int):
+        if state_mode == "scratch" and not isinstance(gdn_index, int):
             # GDN partitions the row across all four cores.  ``sync_all`` is
             # only a marker on AX8860; without a real publication the core-0
             # scatter can read another core's stale DDR tile.  This is the
@@ -784,25 +493,6 @@ def _block_phase(
             if core0 == 0:
                 _scatter_state_back(banks, state_bank, gdn_index, state_sel)
                 _scatter_state_back(banks, conv_bank, gdn_index, conv_sel)
-        elif state_mode in ("staged", "staged_slots") and not isinstance(gdn_index, int):
-            raise AssertionError("staged state currently requires a static layer")
-        elif state_mode in ("staged", "staged_slots"):
-            if state_mode == "staged":
-                state_sel = ctx.get("gdn_state_sel")
-                conv_sel = ctx.get("gdn_conv_sel")
-            # Every GDN shard of the updated row is complete before any core
-            # scatters it back; the write target is the named gdn_state bank.
-            axd.pub(state_sel)
-            axd.pub(conv_sel)
-            axd.sub(state_sel)
-            axd.sub(conv_sel)
-            core = ax.program_id(0)
-            _scatter_state_shard(state_bank, gdn_index, state_sel, core, 4)
-            if core == 0:
-                # The 48 KiB conv row is cheap and stays single-writer.
-                _scatter_state_back(
-                    banks, conv_bank,
-                    ax.dsl.full((1,), ax.int32, gdn_index), conv_sel)
         # Make the completed recurrent rows visible to the next token (the
         # in-kernel chain package runs two tokens from one launch) and to any
         # later in-graph reader.  Direct/static blocks also write the bank row
@@ -970,15 +660,11 @@ def r12_loop40_value(
 ):
     """One token through ten four-layer blocks in one kernel launch."""
     state_mode = os.environ.get("R12_STATE_MODE", "scratch")
-    # The packaged kernel always uses ten blocks.  The test override builds a
-    # smaller real-input subgraph so the recurrent-state path can be compared
-    # without the full-loop CRUN exceeding the 30 GB RSS cap.
-    blocks = int(os.environ.get("R12_TEST_BLOCKS", "10"))
     current = _loop40_body(
         res_in, state_active, positions, prefix, kv_length, query_count,
         cache_location, pages, q_cos, q_sin, index_cos, index_sin,
         cos_block_base, ple_embd, ple_tmp, gdn_state_sel, gdn_conv_sel,
-        weights, tag="", blocks=blocks, state_mode=state_mode,
+        weights, tag="", blocks=10, state_mode=state_mode,
     )
     ax.dsl.store(current, r=res_out)
     return res_out
