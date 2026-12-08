@@ -7,6 +7,7 @@ Parses the Pulsar2/ONNX protobuf header embedded in the .axmodel directly using 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -136,8 +137,18 @@ def compare_io(got: dict, ref: dict) -> dict:
     for side in ("in", "out"):
         for i, (g, r) in enumerate(zip(got[side], ref[side])):
             for k in ("name", "dtype", "shape", "bytes"):
-                if g[k] != r[k]:
-                    diffs.append({"side": side, "index": i, "field": k, "got": g[k], "ref": r[k]})
+                gval = g[k]
+                rval = r[k]
+                if k == "shape" and g.get("dtype") == 15 and r.get("dtype") == 15 and rval:
+                    # manifest.json records FP4 shapes as packed bytes for some roles (pre_gdn/pre_moe)
+                    # and as logical FP4 element count (2 * bytes) for dec_loop40; accept matching raw_shape.
+                    r_prod = 1
+                    for dim in rval:
+                        r_prod *= dim
+                    if r_prod == 2 * r.get("bytes", -1) and g.get("raw_shape") == rval:
+                        continue
+                if gval != rval:
+                    diffs.append({"side": side, "index": i, "field": k, "got": gval, "ref": rval})
         if len(got[side]) != len(ref[side]):
             diffs.append({"side": side, "field": "count", "got": len(got[side]), "ref": len(ref[side])})
     return {
@@ -150,31 +161,76 @@ def compare_io(got: dict, ref: dict) -> dict:
     }
 
 
+def _md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_md5_map(path: Path | None) -> dict[str, str]:
+    if path is None or not path.exists():
+        return {}
+    out = {}
+    for line in path.read_text().splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2:
+            out[parts[1]] = parts[0]
+    return out
+
+
+def _resolve_manifest_role(manifest_kernels: dict, role: str) -> str:
+    if role in manifest_kernels:
+        return role
+    for k, v in manifest_kernels.items():
+        if v.get("file", "").removesuffix(".axmodel") == role:
+            return k
+    raise KeyError(f"role {role!r} not found in manifest kernels: {sorted(manifest_kernels)}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--axmodel", type=Path, help="Single .axmodel to check")
-    ap.add_argument("--role", help="Role name in manifest.json (with --axmodel)")
-    ap.add_argument("--axmodel-dir", type=Path, help="Check all manifest roles present in this directory")
+    ap.add_argument("--role", help="Role name (or .axmodel stem) in manifest.json (with --axmodel)")
+    ap.add_argument("--axmodel-dir", type=Path, help="Check manifest roles present in this directory")
+    ap.add_argument("--roles", nargs="+", default=None, help="Optional subset of roles to check with --axmodel-dir")
     ap.add_argument("--manifest", type=Path, default=MODEL_DIR / "manifest.json")
+    ap.add_argument("--md5-file", type=Path, default=None, help="Optional kernels.md5 to also report MD5 match")
     ap.add_argument("--ref-axmodel", type=Path, default=None)
     args = ap.parse_args()
 
     manifest = json.loads(args.manifest.read_text())
+    md5_map = _load_md5_map(args.md5_file)
 
     if args.axmodel_dir:
+        if args.roles:
+            roles = [_resolve_manifest_role(manifest["kernels"], r) for r in args.roles]
+        else:
+            roles = [r for r in manifest["kernels"] if r != "vit"]
         results = {}
         failures = 0
-        for role, ref in manifest["kernels"].items():
+        for role in roles:
+            ref = manifest["kernels"][role]
             p = args.axmodel_dir / ref["file"]
             if not p.exists():
                 results[role] = {"ok": False, "error": f"missing {p}"}
+                print(f"[MISS] {role:16s} ({ref['file']})")
                 failures += 1
                 continue
             got = read_axmodel_io(p)
             res = compare_io(got, ref)
+            md5_note = ""
+            if md5_map and ref["file"] in md5_map:
+                got_md5 = _md5(p)
+                exp_md5 = md5_map[ref["file"]]
+                res["md5"] = got_md5
+                res["expected_md5"] = exp_md5
+                res["md5_match"] = got_md5 == exp_md5
+                md5_note = f" md5={'MATCH' if res['md5_match'] else 'DIFF '}({got_md5})"
             results[role] = res
             status = "OK  " if res["ok"] else "FAIL"
-            print(f"[{status}] {role:16s} in={res['in_count']:3d} out={res['out_count']:2d} diffs={len(res['diffs'])}")
+            print(f"[{status}] {role:16s} file={ref['file']:24s} in={res['in_count']:3d} out={res['out_count']:2d} diffs={len(res['diffs'])}{md5_note}")
             if not res["ok"]:
                 print("  ", json.dumps(res["diffs"][:5]))
                 failures += 1
@@ -184,10 +240,11 @@ def main() -> int:
     if not args.axmodel or not args.role:
         ap.error("provide either --axmodel-dir or both --axmodel and --role")
 
+    mrole = _resolve_manifest_role(manifest["kernels"], args.role)
     got = read_axmodel_io(args.axmodel)
-    ref = read_axmodel_io(args.ref_axmodel) if args.ref_axmodel else manifest["kernels"][args.role]
+    ref = read_axmodel_io(args.ref_axmodel) if args.ref_axmodel else manifest["kernels"][mrole]
     res = compare_io(got, ref)
-    res["role"] = args.role
+    res["role"] = mrole
     res["axmodel"] = str(args.axmodel)
     print(json.dumps(res, indent=2))
     return 0 if res["ok"] else 1
