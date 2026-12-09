@@ -1,0 +1,4 @@
+23e971116dcc01aa6b0e8fca06983df0  manifest.json
+cf8516cde952601279b4c4c6d03f3f8b  moss_td_audio_enc_bf16_npu4.axmodel
+624c75e5cfa2b5082b99fca0276d179e  moss_td_decode_g28_mx8_lm8_c16384_npu4.axmodel
+002e0aa0f51c18fab674834ea7b532dd  moss_td_prefill256_mx8_c16384_npu4.axmodel
