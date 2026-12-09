@@ -34,7 +34,6 @@ from sgl_kernel_axera.attention.attn_utils.common import rmsnorm
 from sgl_kernel_axera.models.bank_access import load_tile
 from sgl_kernel_axera.models.qwen38_fn.ops import (
     bank_linear,
-    dense_scale_group,
     hc_read,
     sigmoid_exp,
 )
@@ -128,14 +127,15 @@ def _qsa_layer_decode(mixed, branch, weights, banks, rows, ctx):
     256-slot tile and query batch 8; decode has one query, so batch 8 violates
     ``tokens % query_batch == 0``.  Keep decode independent of those constants.
     """
+    qsa_buf_mem = ax.MemoryType.OCM if rows > 1 else ax.MemoryType.SHARED_OCM
     q_all = ax.dsl.create_tensor(
-        (rows, QSA_HEADS, QSA_DIM), ax.bf16, ax.MemoryType.SHARED_OCM,
+        (rows, QSA_HEADS, QSA_DIM), ax.bf16, qsa_buf_mem,
     )
     selected = ax.dsl.create_tensor(
         (rows, SELECTED_SLOTS), ax.int32, ax.MemoryType.SHARED_OCM,
     )
     attention = ax.dsl.create_tensor(
-        (rows, QSA_HEADS, QSA_DIM), ax.bf16, ax.MemoryType.SHARED_OCM,
+        (rows, QSA_HEADS, QSA_DIM), ax.bf16, qsa_buf_mem,
     )
     qsa_layer_value(
         mixed, ctx["positions"], ctx["pages"], ctx["kv_length"],
@@ -159,8 +159,9 @@ def _qsa_layer_decode(mixed, branch, weights, banks, rows, ctx):
             "w_index_qk_scale", "w_index_q_scale2", "w_index_k_scale2",
         ) if key in weights},
     )
-    axd.pub(branch)
-    axd.sub(branch)
+    if branch.memory_type == ax.MemoryType.DDR:
+        axd.pub(branch)
+        axd.sub(branch)
 
 
 def _assert_decode_io(res_in, res_out, res_mid):
@@ -221,15 +222,6 @@ def _hc_read_core0(residual, weights, banks, rows, tag, io_mixed=None, io_inj=No
 # tensor, so no new SHARED_OCM allocation is introduced (the R8-D sharded build
 # corrupted GDN state precisely by adding shared tensors).
 _DEC_HC_MODE = os.environ.get("Q38_DEC_HC", "core0")
-# The down projection is only 64 output rows per core in decode.  A wider IC
-# wave reduces the number of MatMul/wave boundaries without changing bytes or
-# accumulation semantics.  Keep the production default at the generic 1024.
-_DEC_HC_IC_TILE = int(os.environ.get("Q38_HC_DEC_IC_TILE", "1024"))
-# Decode down-projection alternative: split the 8192-wide K axis across the
-# four cores instead of splitting the 256 output rows.  Each core then issues
-# one 256x2048 FP8 wave (same bytes, four times wider N) and the cores reduce
-# four tiny FP32 partials.  The default keeps the production row shard.
-_DEC_HC_KSPLIT = os.environ.get("Q38_HC_DEC_KSPLIT", "0") == "1"
 
 
 def _hc_read_colshard(
@@ -265,61 +257,25 @@ def _hc_read_colshard(
     )
     flat = normalized.reshape(rows, branches * hidden)
 
+    # Down projection: this core owns ``proj_pc`` output rows.  Each row is the
+    # same FP32 dot product the single-reader path computes, just fewer rows.
+    projected_shard = bank_linear(
+        flat, w_down[proj_rows, :], f"q38fn_dec_hc_downshard_{tag}",
+        banks=banks, oc_tile=proj_pc,
+        weight_scale=None if w_down_scale is None else w_down_scale[proj_rows, :],
+        weight_scale2=w_down_scale2,
+    )
     on_ddr = scratch.memory_type == ax.MemoryType.DDR
-    if _DEC_HC_KSPLIT and rows == 1:
-        # K shard: core ``c`` owns hidden columns [c*span:(c+1)*span] of every
-        # branch.  The four FP32 partials reduce to the full 256-row result.
-        span = flat.shape[-1] // 4
-        kslice = slice(core * span, (core + 1) * span)
-        group = (
-            dense_scale_group(w_down_scale) if w_down_scale is not None else 0
-        )
-        scale_slice = slice(core * span // group, (core + 1) * span // group)
-        partial = bank_linear(
-            flat[:, kslice], w_down[:, kslice], f"q38fn_dec_hc_downksplit_{tag}",
-            banks=banks, ic_tile=span, oc_tile=w_down.shape[0],
-            weight_scale=(
-                None if w_down_scale is None else w_down_scale[:, scale_slice]
-            ),
-            weight_scale2=w_down_scale2, output_dtype=ax.fp32,
-        )
-        parts = ax.dsl.create_tensor(
-            (4, w_down.shape[0]), ax.fp32, ax.MemoryType.SHARED_OCM,
-            name=f"q38fn_dec_hc_downparts_{tag}",
-        )
-        ax.dsl.move(partial, r=parts[core : core + 1])
-        axd.pub(parts)
-        axd.sub(parts)
-        projected = ax.dsl.sum(parts, dim=0, keepdim=True, output_dtype=ax.fp32)
-        # Reuse the caller's scratch tile so the shared-OCM operand still has
-        # a producer; every core reduces the same four partials.
-        ax.dsl.move(
-            ax.dsl.cast(projected, dtype=ax.bf16),
-            r=scratch[:, : w_down.shape[0]],
-        )
-        axd.pub(scratch)
-        axd.sub(scratch)
-        projected = scratch[:, : w_down.shape[0]]
+    if on_ddr:
+        ax.dsl.store(projected_shard, r=scratch[:, proj_rows])
     else:
-        # Down projection: this core owns ``proj_pc`` output rows.  Each row is
-        # the same FP32 dot product the single-reader path computes, just fewer
-        # rows.
-        projected_shard = bank_linear(
-            flat, w_down[proj_rows, :], f"q38fn_dec_hc_downshard_{tag}",
-            banks=banks, ic_tile=_DEC_HC_IC_TILE, oc_tile=proj_pc,
-            weight_scale=None if w_down_scale is None else w_down_scale[proj_rows, :],
-            weight_scale2=w_down_scale2,
-        )
-        if on_ddr:
-            ax.dsl.store(projected_shard, r=scratch[:, proj_rows])
-        else:
-            ax.dsl.move(projected_shard, r=scratch[:, proj_rows])
-        axd.pub(scratch)
-        axd.sub(scratch)
-        projected = (
-            ax.dsl.load(scratch[:, : w_down.shape[0]])
-            if on_ddr else scratch[:, : w_down.shape[0]]
-        )
+        ax.dsl.move(projected_shard, r=scratch[:, proj_rows])
+    axd.pub(scratch)
+    axd.sub(scratch)
+    projected = (
+        ax.dsl.load(scratch[:, : w_down.shape[0]])
+        if on_ddr else scratch[:, : w_down.shape[0]]
+    )
     low_rank = ax.dsl.silu(
         ax.dsl.div(
             projected, ax.dsl.full((1,), ax.fp32, branches),
@@ -356,22 +312,41 @@ def _hc_read_colshard(
     ax.dsl.move(mixed_shard, r=mixed[:, cols])
 
     if injection is not None and w_inject is not None:
-        write_logits = bank_linear(
-            flat, w_inject[core : core + 1, :],
-            f"q38fn_dec_hc_injshard_{tag}", banks=banks, oc_tile=1,
-        )
-        inj = ax.dsl.mul(
-            sigmoid_exp(
-                ax.dsl.div(
-                    write_logits, ax.dsl.full((1,), ax.fp32, branches),
+        if rows > 1 and os.environ.get("R50_HC_INJ_CORE0", "0") == "1":
+            if core == 0:
+                write_logits = bank_linear(
+                    flat, w_inject,
+                    f"q38fn_dec_hc_inj_{tag}", banks=banks, oc_tile=branches,
+                )
+                inj = ax.dsl.mul(
+                    sigmoid_exp(
+                        ax.dsl.div(
+                            write_logits, ax.dsl.full((1,), ax.fp32, branches),
+                            output_dtype=ax.bf16,
+                        ),
+                        ax.bf16,
+                    ),
+                    ax.dsl.full((1,), ax.fp32, 2),
                     output_dtype=ax.bf16,
+                )
+                ax.dsl.move(inj, r=injection)
+        else:
+            write_logits = bank_linear(
+                flat, w_inject[core : core + 1, :],
+                f"q38fn_dec_hc_injshard_{tag}", banks=banks, oc_tile=1,
+            )
+            inj = ax.dsl.mul(
+                sigmoid_exp(
+                    ax.dsl.div(
+                        write_logits, ax.dsl.full((1,), ax.fp32, branches),
+                        output_dtype=ax.bf16,
+                    ),
+                    ax.bf16,
                 ),
-                ax.bf16,
-            ),
-            ax.dsl.full((1,), ax.fp32, 2),
-            output_dtype=ax.bf16,
-        )
-        ax.dsl.move(inj, r=injection[:, core : core + 1])
+                ax.dsl.full((1,), ax.fp32, 2),
+                output_dtype=ax.bf16,
+            )
+            ax.dsl.move(inj, r=injection[:, core : core + 1])
 
     axd.pub(mixed)
     axd.sub(mixed)

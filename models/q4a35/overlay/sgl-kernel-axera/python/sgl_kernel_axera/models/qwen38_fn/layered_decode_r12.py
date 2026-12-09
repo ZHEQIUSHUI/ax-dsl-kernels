@@ -270,14 +270,17 @@ def _scatter_state_back(banks, bank, index, src):
     ax.dsl.select_scatter(upd.reshape(1, per_layer), idx, dim=0, r=flat)
 
 
-def _gdn_weights_at_flat(weights, banks, gdn_index):
-    """Runtime-select GDN state rows after flattening only the bank's trailing axes.
+def _gdn_weights_at_flat(weights, banks, gdn_index, three_d=False):
+    """Runtime-select GDN state rows after collapsing only the leading layer axis.
 
     The generic ``_view`` path cannot describe a 5-D state bank because its
-    row arithmetic includes the trailing spatial axes.  A 2-D view
-    ``[layers, elements_per_layer]`` is the same physical layout and makes the
-    runtime bank-coordinate gather well formed, so GDN reads and writes the
-    production row directly (no DDR scratch and no core-0 scatter).
+    row arithmetic includes the trailing spatial axes.  A ``[layers, rows,
+    last]`` view is the same physical layout and makes the runtime
+    bank-coordinate gather well formed, so GDN reads and writes the production
+    row directly (no DDR scratch and no core-0 scatter).  ``three_d`` keeps the
+    final axis at 128/8192 instead of flattening the row completely; the
+    resulting bank view exposes the same shape as the un-looped per-layer path
+    and lets bank_access issue ordinary row tiles.
     """
     raw = _weights_at(
         weights,
@@ -292,10 +295,22 @@ def _gdn_weights_at_flat(weights, banks, gdn_index):
     )
     state_bank = weights["gdn_state"]
     conv_bank = weights["gdn_conv"]
-    state_flat = state_bank.reshape(state_bank.shape[0],
-                                    state_bank.shape_size // state_bank.shape[0])
-    conv_flat = conv_bank.reshape(conv_bank.shape[0],
-                                  conv_bank.shape_size // conv_bank.shape[0])
+    if three_d:
+        state_rows = (state_bank.shape_size // state_bank.shape[0]
+                      // state_bank.shape[-1])
+        conv_rows = (conv_bank.shape_size // conv_bank.shape[0]
+                     // conv_bank.shape[-1])
+        state_flat = state_bank.reshape(
+            state_bank.shape[0], state_rows, state_bank.shape[-1])
+        conv_flat = conv_bank.reshape(
+            conv_bank.shape[0], conv_rows, conv_bank.shape[-1])
+    else:
+        state_flat = state_bank.reshape(
+            state_bank.shape[0],
+            state_bank.shape_size // state_bank.shape[0])
+        conv_flat = conv_bank.reshape(
+            conv_bank.shape[0],
+            conv_bank.shape_size // conv_bank.shape[0])
     raw["gdn_state"] = _view(banks, state_flat, gdn_index).reshape(*state_bank.shape[1:])
     raw["gdn_conv"] = _view(banks, conv_flat, gdn_index).reshape(*conv_bank.shape[1:])
     result = {
@@ -409,7 +424,12 @@ def _block_phase(
     # (3 GDN + 1 QSA); GDN/QSA banks therefore use different strides.
     if os.environ.get("R12_TEMPLATE_LAYERS", "0") == "1":
         layer = phase
-        gdn_index = phase
+        if os.environ.get("R12_TEMPLATE_RUNTIME_INDEX", "0") == "1":
+            # A/B hook: keep the one-layer sparse bank but force GDN through
+            # the runtime bank-coordinate path used by the real loop.
+            gdn_index = ax.dsl.zeros((1,), ax.int32)
+        else:
+            gdn_index = phase
         qsa_index = 0
     else:
         layer = _affine(block, 4, phase)
@@ -468,6 +488,9 @@ def _block_phase(
             gdn_w = _gdn_weights_at(weights, banks, gdn_index)
         elif state_mode == "flat":
             gdn_w = _gdn_weights_at_flat(weights, banks, gdn_index)
+        elif state_mode == "flat3d":
+            gdn_w = _gdn_weights_at_flat(
+                weights, banks, gdn_index, three_d=True)
         else:
             state_sel = ctx.get("gdn_state_sel")
             conv_sel = ctx.get("gdn_conv_sel")
@@ -660,11 +683,15 @@ def r12_loop40_value(
 ):
     """One token through ten four-layer blocks in one kernel launch."""
     state_mode = os.environ.get("R12_STATE_MODE", "scratch")
+    # The packaged kernel always uses ten blocks.  The test override builds a
+    # smaller real-input subgraph so the recurrent-state path can be compared
+    # without the full-loop CRUN exceeding the 30 GB RSS cap.
+    blocks = int(os.environ.get("R12_TEST_BLOCKS", "10"))
     current = _loop40_body(
         res_in, state_active, positions, prefix, kv_length, query_count,
         cache_location, pages, q_cos, q_sin, index_cos, index_sin,
         cos_block_base, ple_embd, ple_tmp, gdn_state_sel, gdn_conv_sel,
-        weights, tag="", blocks=10, state_mode=state_mode,
+        weights, tag="", blocks=blocks, state_mode=state_mode,
     )
     ax.dsl.store(current, r=res_out)
     return res_out

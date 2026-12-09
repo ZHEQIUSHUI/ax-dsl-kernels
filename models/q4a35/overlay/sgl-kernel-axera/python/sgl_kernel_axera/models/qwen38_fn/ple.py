@@ -140,8 +140,7 @@ def ple_value(hidden, ple_embd, w_key, w_value, norm_key, norm_query, norm_conv,
               w_conv, conv_state_in, conv_state_out, history=0, token_valid=None,
               eps=1e-6, output_dtype=None, state_store_core=None,
               w_key_scale=None, w_key_scale2=None,
-              w_value_scale=None, w_value_scale2=None, state_rows_out=None,
-              state_valid_offset=None):
+              w_value_scale=None, w_value_scale2=None, state_rows_out=None):
     """PLE contribution for a tile containing ``history`` rows before its output.
 
     ``conv_state_in`` supplies the ``CONV_STATE - history`` cells not present in
@@ -218,30 +217,15 @@ def ple_value(hidden, ple_embd, w_key, w_value, norm_key, norm_query, norm_conv,
                 r=state_rows_out[:, row : row + 1, :],
             )
     if conv_state_out is not None:
-        if state_valid_offset is not None:
-            # Tail page: the last real row is runtime-defined, so the nine
-            # causal-conv history cells must be selected dynamically.  The
-            # source window is [offset, offset + CONV_STATE) of conv_input.
-            zero = ax.dsl.zeros((1,), ax.int32)
-            nine = ax.dsl.full((1,), ax.int32, CONV_STATE)
-            offset = (
-                ax.dsl.load(state_valid_offset)
-                if state_valid_offset.memory_type == ax.MemoryType.DDR
-                else state_valid_offset
-            ).reshape(1)
-            ax.dsl.dynamic_st(
-                conv_input, offset, zero, nine, dim=(1,), r=conv_state_out,
-            )
+        state_slice = conv_input[:, conv_input.shape[1] - CONV_STATE : conv_input.shape[1], :]
+        if state_store_core is None:
+            ax.dsl.store(x=state_slice, r=conv_state_out)
         else:
-            state_slice = conv_input[:, conv_input.shape[1] - CONV_STATE : conv_input.shape[1], :]
-            if state_store_core is None:
+            # A one-row four-core launch otherwise partitions the DDR state
+            # store across cores while each core owns only a private OCM copy.
+            # Let core 0 write the complete nine-row history.
+            if ax.program_id(0) == state_store_core:
                 ax.dsl.store(x=state_slice, r=conv_state_out)
-            else:
-                # A one-row four-core launch otherwise partitions the DDR state
-                # store across cores while each core owns only a private OCM copy.
-                # Let core 0 write the complete nine-row history.
-                if ax.program_id(0) == state_store_core:
-                    ax.dsl.store(x=state_slice, r=conv_state_out)
     return result
 
 
@@ -554,12 +538,15 @@ def ple_value_branched_rows(hidden, ple_embd, w_key, w_value, norm_key,
     result = ax.dsl.add(source_branch, contribution, output_dtype=out.dtype)
     ax.dsl.store(result.reshape(rows, 1, hidden_size), r=out[:, core:core + 1, :])
 
-    for row in range(rows):
-        ax.dsl.store(
-            conv_input[:, row + 1: row + 1 + CONV_STATE, :].reshape(
-                batch, 1, CONV_STATE, hidden_size),
-            r=state_rows_out[:, row:row + 1, :, h0:h1],
-        )
+    ple_hist_slices = [
+        conv_input[:, row + 1: row + 1 + CONV_STATE, :].reshape(
+            batch, 1, CONV_STATE, hidden_size)
+        for row in range(rows)
+    ]
+    ax.dsl.store(
+        ple_hist_slices[0] if rows == 1 else ax.dsl.concat(*ple_hist_slices, dim=1),
+        r=state_rows_out[:, :, :, h0:h1],
+    )
     state_slice = conv_input[:, conv_input.shape[1] - CONV_STATE:, :]
     ax.dsl.store(state_slice, r=conv_state_out[:, :, h0:h1])
     return out

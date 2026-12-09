@@ -7,6 +7,7 @@ NVFP4 and MXFP4; B denotes the scale block size (16/32). Router/norm tensors rem
 
 from math import gcd
 
+import os as _os
 import numpy as np
 import torch
 import axnn.dsl as ax
@@ -15,34 +16,6 @@ from ax_kernels.utils import linear
 from sgl_kernel_axera.config import CORE_NUM, GRID, RUN_MODE
 from sgl_kernel_axera.models.bank_access import gather_rows, load_tile, scatter_rows, store_tile
 from sgl_kernel_axera.attention.attn_utils import rmsnorm
-
-# Optional prefill accuracy path: accumulate the routed down projections and
-# route weights in FP32 (matching the decode kernel) instead of BF16.
-_MOE_FP32_ACC = __import__("os").environ.get("Q38_MOE_FP32_ACC", "0") == "1"
-_MOE_FP32_GATEUP = __import__("os").environ.get("Q38_MOE_FP32_GATEUP", "0") == "1"
-_MOE_ROUTER_FP32_PROB = __import__("os").environ.get("Q38_MOE_ROUTER_FP32_PROB", "0") == "1"
-_MOE_PREFETCH_FIRST = __import__("os").environ.get("Q38_MOE_PREFETCH_FIRST", "0") == "1"
-# Fixed-order IC accumulation: one 128-channel MatMul job per CONV, then
-# explicit TENG adds.  FP32 NMC add-assign is order-dependent (atomic adds),
-# which changes router ties and a few output rows at R=2048.
-_MOE_DET_GATEUP = __import__("os").environ.get("Q38_MOE_DET_GATEUP", "0") == "1"
-_MOE_DET_ROUTER = __import__("os").environ.get("Q38_MOE_DET_ROUTER", "0") == "1"
-# A native AX8860 MatMul IC partition is 512 channels.  Splitting at 512 and
-# reducing the four partials with TENG keeps the arithmetic order fixed while
-# still mapping one source MatMul to one physical CONV job per EU.
-_MOE_DET_IC = int(__import__("os").environ.get("Q38_MOE_DET_IC", "128"))
-_MOE_DET_SHARED = __import__("os").environ.get("Q38_MOE_DET_SHARED", "0") == "1"
-# The routed and shared Down projections still lower to several native IC
-# MatMul jobs accumulating through NMC.  Fix their order the same way as
-# Gate/Up when the board needs the last atomic reduction removed.
-_MOE_DET_DOWN = __import__("os").environ.get("Q38_MOE_DET_DOWN", "0") == "1"
-_MOE_DET_SHARED_DOWN = __import__("os").environ.get("Q38_MOE_DET_SHARED_DOWN", "0") == "1"
-_MOE_PREFETCH_INPUT = __import__("os").environ.get("Q38_MOE_PREFETCH_INPUT", "0") == "1"
-# Board-only stage probes.  These deliberately leave later outputs unwritten
-# so the normal harness can time preparation and preparation+experts without
-# relying on the simulator's phase model.
-_MOE_STAGE_SKIP_EXPERTS = __import__("os").environ.get("Q38_MOE_STAGE_SKIP_EXPERTS", "0") == "1"
-_MOE_STAGE_SKIP_HC = __import__("os").environ.get("Q38_MOE_STAGE_SKIP_HC", "0") == "1"
 
 
 def _runtime_shared_mlp(
@@ -204,6 +177,50 @@ def _load_expert_weight_tiles(
         w_scale_down.shape[-1], down_scale, banks,
     )
     return gate, gate_scale, down, down_scale
+
+
+def _load_expert_gate_tiles(
+    expert,
+    w_gate,
+    w_scale_gate,
+    channel_slice,
+    intermediate,
+    *,
+    r,
+    banks=None,
+):
+    """Load one expert's Gate/Up weight and scale shards into fixed buffers."""
+    gate, gate_scale = r
+    experts = w_gate.shape[0]
+    channels = channel_slice.stop - channel_slice.start
+    hidden = w_gate.shape[-1]
+    gate_up_rows = 2 * intermediate
+    gate_up = w_gate.reshape(experts, gate_up_rows, hidden)
+    gate_scale_up = w_scale_gate.reshape(experts, gate_up_rows, w_scale_gate.shape[-1])
+    gate_scale_cols = w_scale_gate.shape[-1]
+    _gather_expert_span(gate_up, expert, channel_slice.start, channels, hidden, gate[0:channels].reshape(channels, hidden), banks)
+    _gather_expert_span(gate_up, expert, intermediate + channel_slice.start, channels, hidden, gate[channels:].reshape(channels, hidden), banks)
+    _gather_expert_span(gate_scale_up, expert, channel_slice.start, channels, gate_scale_cols, gate_scale[0:channels].reshape(channels, gate_scale_cols), banks)
+    _gather_expert_span(gate_scale_up, expert, intermediate + channel_slice.start, channels, gate_scale_cols, gate_scale[channels:].reshape(channels, gate_scale_cols), banks)
+
+
+def _load_expert_down_tiles(
+    expert,
+    w_down,
+    w_scale_down,
+    output_slice,
+    *,
+    r,
+    banks=None,
+):
+    """Load one expert's Down weight and scale shards into fixed buffers."""
+    down, down_scale = r
+    experts, hidden, intermediate = w_down.shape
+    width = output_slice.stop - output_slice.start
+    down_2d = w_down.reshape(experts, hidden, intermediate)
+    down_scale_2d = w_scale_down.reshape(experts, hidden, w_scale_down.shape[-1])
+    _gather_expert_span(down_2d, expert, output_slice.start, width, intermediate, down, banks)
+    _gather_expert_span(down_scale_2d, expert, output_slice.start, width, w_scale_down.shape[-1], down_scale, banks)
 
 
 def _decode_prefetched_expert_groups(
@@ -636,6 +653,627 @@ def _decode_routed_experts(
         total = ax.dsl.cast(total, dtype=output.dtype, r=destination)
     if output.memory_type == ax.MemoryType.DDR:
         store_tile(total, r=output[:, output_channels], banks=banks)
+    axd.pub(output)
+    axd.sub(output)
+
+
+
+def _verify_prefetched_expert_groups(
+    x,
+    token_map,
+    weight_map,
+    accumulated,
+    w_gate,
+    w_scale_gate,
+    w_scale2_gate,
+    w_down,
+    w_scale_down,
+    w_scale2_down,
+    output,
+    core,
+    cores,
+    banks=None,
+):
+    """Small-batch grouped MoE for verify (tokens <= 8).
+
+    Processes the union of active experts across all verify rows in groups of
+    ``expert_tile`` (default 2) using fresh per-iteration weight tensors inside
+    ``ax.dsl.range`` (zero loop-carried buffer aliasing, zero DDR swap).
+    """
+    import os as _os
+    tokens = x.shape[0]
+    _, hidden, intermediate = w_down.shape
+    width = hidden // cores
+    channels = intermediate // cores
+    hs = slice(core * width, (core + 1) * width)
+    cs = slice(core * channels, (core + 1) * channels)
+    expert_tile = int(_os.environ.get("R50_VERIFY_EXPERT_TILE", "2"))
+    assert expert_tile in (1, 2, 4), expert_tile
+
+    zero = ax.dsl.zeros((1,), ax.int32)
+    one = ax.dsl.full((1,), ax.int32, 1)
+    unit_scale = ax.dsl.full((1,), ax.fp32, 1)
+    offsets = ax.dsl.from_numpy(np.arange(expert_tile, dtype=np.int32))
+    step = ax.dsl.full((1,), ax.int32, expert_tile)
+
+    counts = ax.dsl.sum(token_map, dim=1, output_dtype=ax.int32)
+    counts_padded = ax.dsl.concat(counts, zero, dim=0)
+    active_ids, active_count = ax.dsl.nonzero(counts_padded)
+    groups = ax.dsl.maximum(
+        ax.dsl.cast(
+            ax.dsl.ceil(ax.dsl.div(active_count, step, output_dtype=ax.fp32)),
+            dtype=ax.int32,
+        ),
+        one,
+    )
+    if _os.environ.get("R50_MOE_PINGPONG", "0") == "1":
+        two = ax.dsl.full((1,), ax.int32, 2)
+        pp_disjoint = _os.environ.get("R50_MOE_DISJOINT_ACT", "0") == "1"
+        if pp_disjoint:
+            max_slots = tokens * 8 + expert_tile
+            pp_activated = ax.dsl.create_tensor((max_slots * tokens, intermediate), x.dtype, ax.MemoryType.SHARED_OCM)
+            owned_act = pp_activated[:, cs]
+            ax.dsl.expand(ax.dsl.zeros((1,), dtype=x.dtype), shape=owned_act.shape, r=owned_act)
+            max_slot_t = ax.dsl.full((1,), ax.int32, max_slots - 1)
+            tokens_t = ax.dsl.full((1,), ax.int32, tokens)
+            tok_offsets = ax.dsl.from_numpy(np.arange(tokens, dtype=np.int32))
+            act0 = None
+            act1 = None
+        else:
+            act0 = ax.dsl.create_tensor((expert_tile, tokens, intermediate), x.dtype, ax.MemoryType.SHARED_OCM)
+            act1 = ax.dsl.create_tensor((expert_tile, tokens, intermediate), x.dtype, ax.MemoryType.SHARED_OCM)
+
+        def _bufs():
+            return (
+                ax.dsl.create_tensor((expert_tile * 2 * channels, hidden), w_gate.dtype),
+                ax.dsl.create_tensor((expert_tile * 2 * channels, w_scale_gate.shape[-1]), w_scale_gate.dtype),
+                ax.dsl.create_tensor((expert_tile, width, intermediate), w_down.dtype),
+                ax.dsl.create_tensor((expert_tile, width, w_scale_down.shape[-1]), w_scale_down.dtype),
+            )
+
+        def _prepare(group, gate, scale, down, down_scale):
+            positions = group * step + offsets
+            slot_valid = ax.dsl.minimum(
+                ax.dsl.maximum(ax.dsl.sub(active_count, positions, output_dtype=ax.int32), zero),
+                one,
+            )
+            safe_pos = positions * slot_valid
+            ids = gather_rows(active_ids, safe_pos, dim=0, banks=banks)
+            for slot in range(expert_tile):
+                expert = ids[slot : slot + 1]
+                owned = slice(slot * 2 * channels, (slot + 1) * 2 * channels)
+                _load_expert_weight_tiles(
+                    expert,
+                    w_gate,
+                    w_scale_gate,
+                    w_down,
+                    w_scale_down,
+                    cs,
+                    hs,
+                    r=(
+                        gate[owned],
+                        scale[owned],
+                        down[slot : slot + 1].reshape(width, intermediate),
+                        down_scale[slot : slot + 1].reshape(width, -1),
+                    ),
+                    banks=banks,
+                )
+
+        def _compute(total, group, gate, scale, down, down_scale, act_buf):
+            positions = group * step + offsets
+            slot_valid = ax.dsl.minimum(
+                ax.dsl.maximum(ax.dsl.sub(active_count, positions, output_dtype=ax.int32), zero),
+                one,
+            )
+            safe_pos = positions * slot_valid
+            ids = gather_rows(active_ids, safe_pos, dim=0, banks=banks)
+            scale2 = gather_rows(w_scale2_gate, ids, dim=0, banks=banks)
+            down_scale2 = _gather_topk_scale2(w_scale2_down, ids, banks=banks)
+            probs = gather_rows(weight_map, ids, dim=0, banks=banks)
+            if weight_map.shape[1] != tokens:
+                probs = probs[:, :tokens]
+            slot_valid_f = ax.dsl.cast(slot_valid, dtype=ax.fp32).reshape(expert_tile, 1)
+            probs = ax.dsl.mul(probs, slot_valid_f, output_dtype=ax.fp32)
+
+            projected = ax.dsl.create_tensor((tokens, expert_tile * 2 * channels), ax.fp32)
+            ax.dsl.expand(ax.dsl.zeros((1,), ax.fp32), shape=projected.shape, r=projected)
+            ax.dsl.matmul(
+                x,
+                gate,
+                w_scale=scale,
+                w_scale2=unit_scale,
+                transposed=True,
+                output_dtype=ax.fp32,
+                output_add_assign=True,
+                r=projected,
+            )
+            projected = projected.reshape(tokens, expert_tile, 2, channels)
+            projected = ax.dsl.mul(projected, scale2.reshape(1, expert_tile, 2, 1), output_dtype=x.dtype)
+            gate_value = projected[:, :, :1, :].reshape(tokens, expert_tile, channels)
+            up_value = projected[:, :, 1:, :].reshape(tokens, expert_tile, channels)
+            swiglu = ax.dsl.mul(ax.dsl.silu(gate_value), up_value, output_dtype=x.dtype)
+            swiglu_t = ax.dsl.transpose(swiglu, perm=(1, 0, 2))
+            if pp_disjoint:
+                safe_slots = ax.dsl.minimum(positions, max_slot_t)
+                act_rows = ax.dsl.concat(
+                    *[
+                        ax.dsl.add(
+                            safe_slots[slot : slot + 1] * tokens_t,
+                            tok_offsets,
+                            output_dtype=ax.int32,
+                        )
+                        for slot in range(expert_tile)
+                    ],
+                    dim=0,
+                )
+                scatter_rows(
+                    swiglu_t.reshape(expert_tile * tokens, channels),
+                    act_rows,
+                    dim=0,
+                    r=pp_activated[:, cs],
+                    banks=banks,
+                )
+                axd.pub(pp_activated)
+                axd.sub(pp_activated)
+                act_in = gather_rows(pp_activated, act_rows, dim=0, banks=banks).reshape(expert_tile, tokens, intermediate)
+            else:
+                ax.dsl.move(swiglu_t, r=act_buf[:, :, cs])
+                axd.pub(act_buf)
+                axd.sub(act_buf)
+                act_in = act_buf
+
+            if _os.environ.get("R50_MOE_2D_DOWN", "0") == "1":
+                for slot in range(expert_tile):
+                    slot_act = act_in[slot : slot + 1].reshape(tokens, intermediate)
+                    slot_w = down[slot : slot + 1].reshape(width, intermediate)
+                    slot_sc = down_scale[slot : slot + 1].reshape(width, -1)
+                    slot_sc2 = down_scale2[slot : slot + 1].reshape(1)
+                    slot_prob = probs[slot : slot + 1].reshape(tokens, 1)
+                    slot_out = ax.dsl.matmul(
+                        slot_act,
+                        slot_w,
+                        w_scale=slot_sc,
+                        w_scale2=slot_sc2,
+                        transposed=True,
+                        output_dtype=x.dtype,
+                    )
+                    slot_w_out = ax.dsl.mul(slot_out, slot_prob, output_dtype=ax.fp32)
+                    total = ax.dsl.add(total, slot_w_out, output_dtype=ax.fp32)
+                return total
+            down_total = ax.dsl.create_tensor((expert_tile, tokens, width), ax.fp32)
+            ax.dsl.expand(ax.dsl.zeros((1,), ax.fp32), shape=down_total.shape, r=down_total)
+            ax.dsl.matmul(
+                act_in,
+                down,
+                w_scale=down_scale,
+                transposed=True,
+                output_dtype=ax.fp32,
+                r=down_total,
+                output_add_assign=True,
+            )
+            result = ax.dsl.mul(down_total, down_scale2.reshape(expert_tile, 1, 1), output_dtype=x.dtype)
+            weighted = ax.dsl.mul(result, probs.reshape(expert_tile, tokens, 1), output_dtype=ax.fp32)
+            contribution = ax.dsl.sum(weighted, dim=0, output_dtype=ax.fp32)
+            return ax.dsl.add(total, contribution, output_dtype=ax.fp32)
+
+        def _pair_body(pair, total, *owned):
+            first, second = owned[:4], owned[4:]
+            group = pair * two + one
+            next_group = group + one
+            _prepare(next_group, *first)
+            total = _compute(total, group, *second, act1)
+            _prepare(group + two, *second)
+            total = _compute(total, next_group, *first, act0)
+            return (total, *owned)
+
+        first = _bufs()
+        second = _bufs()
+        _prepare(zero, *first)
+        _prepare(one, *second)
+        total = ax.dsl.cast(accumulated[:tokens], dtype=ax.fp32)
+        total = _compute(total, zero, *first, act0)
+
+        groups_m2 = ax.dsl.maximum(ax.dsl.sub(groups, two, output_dtype=ax.int32), zero)
+        pairs = ax.dsl.cast(
+            ax.dsl.floor(ax.dsl.div(groups_m2, two, output_dtype=ax.fp32)),
+            dtype=ax.int32,
+        )
+        carried = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32),
+            zero,
+            pairs,
+            one,
+            _pair_body,
+            total,
+            *first,
+            *second,
+            unroll_factor=1,
+        )
+        total, first, second = carried[0], carried[1:5], carried[5:]
+        last_even = pairs * two + one
+        has_last = ax.dsl.maximum(
+            ax.dsl.sub(groups, pairs * two + two, output_dtype=ax.int32),
+            zero,
+        )
+        total = _compute(total, last_even, *second, act1)
+
+        def _tail_body(_idx, tail_total):
+            last_odd = last_even + one
+            final_bufs = _bufs()
+            _prepare(last_odd, *final_bufs)
+            return (_compute(tail_total, last_odd, *final_bufs, act0),)
+
+        (total,) = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32),
+            zero,
+            has_last,
+            one,
+            _tail_body,
+            total,
+            unroll_factor=1,
+        )
+        out_bf16 = ax.dsl.cast(total, dtype=output.dtype)
+        if output.memory_type == ax.MemoryType.DDR:
+            store_tile(out_bf16, r=output[:, hs], banks=banks)
+        else:
+            ax.dsl.move(out_bf16, r=output[:, hs])
+        axd.pub(output)
+        axd.sub(output)
+        return output
+
+    disjoint_act = _os.environ.get("R50_MOE_DISJOINT_ACT", "0") == "1"
+    epoch_barrier = _os.environ.get("R50_MOE_EPOCH_BARRIER", "0") == "1"
+    if disjoint_act:
+        max_slots = tokens * 8 + expert_tile
+        activated = ax.dsl.create_tensor((max_slots * tokens, intermediate), x.dtype, ax.MemoryType.SHARED_OCM)
+        owned_act = activated[:, cs]
+        ax.dsl.expand(ax.dsl.zeros((1,), dtype=x.dtype), shape=owned_act.shape, r=owned_act)
+        max_slot_t = ax.dsl.full((1,), ax.int32, max_slots - 1)
+        tokens_t = ax.dsl.full((1,), ax.int32, tokens)
+        tok_offsets = ax.dsl.from_numpy(np.arange(tokens, dtype=np.int32))
+        epoch = None
+    else:
+        activated = ax.dsl.create_tensor((expert_tile, tokens, intermediate), x.dtype, ax.MemoryType.SHARED_OCM)
+        epoch = ax.dsl.create_tensor((cores, 128), ax.bf16, ax.MemoryType.SHARED_OCM)
+
+    def run_group(group, total, *extra):
+        positions = group * step + offsets
+        slot_valid = ax.dsl.minimum(
+            ax.dsl.maximum(ax.dsl.sub(active_count, positions, output_dtype=ax.int32), zero),
+            one,
+        )
+        safe_pos = positions * slot_valid
+        ids = gather_rows(active_ids, safe_pos, dim=0, banks=banks)
+
+        gate = ax.dsl.create_tensor((expert_tile * 2 * channels, hidden), w_gate.dtype)
+        scale = ax.dsl.create_tensor((expert_tile * 2 * channels, w_scale_gate.shape[-1]), w_scale_gate.dtype)
+        down = ax.dsl.create_tensor((expert_tile, width, intermediate), w_down.dtype)
+        down_scale = ax.dsl.create_tensor((expert_tile, width, w_scale_down.shape[-1]), w_scale_down.dtype)
+        if _os.environ.get("R50_MOE_GATE_FIRST", "0") == "1":
+            for slot in range(expert_tile):
+                expert = ids[slot : slot + 1]
+                owned = slice(slot * 2 * channels, (slot + 1) * 2 * channels)
+                _load_expert_gate_tiles(
+                    expert, w_gate, w_scale_gate, cs, intermediate,
+                    r=(gate[owned], scale[owned]), banks=banks,
+                )
+            for slot in range(expert_tile):
+                expert = ids[slot : slot + 1]
+                _load_expert_down_tiles(
+                    expert, w_down, w_scale_down, hs,
+                    r=(
+                        down[slot : slot + 1].reshape(width, intermediate),
+                        down_scale[slot : slot + 1].reshape(width, -1),
+                    ),
+                    banks=banks,
+                )
+        else:
+            for slot in range(expert_tile):
+                expert = ids[slot : slot + 1]
+                owned = slice(slot * 2 * channels, (slot + 1) * 2 * channels)
+                _load_expert_weight_tiles(
+                    expert,
+                    w_gate,
+                    w_scale_gate,
+                    w_down,
+                    w_scale_down,
+                    cs,
+                    hs,
+                    r=(
+                        gate[owned],
+                        scale[owned],
+                        down[slot : slot + 1].reshape(width, intermediate),
+                        down_scale[slot : slot + 1].reshape(width, -1),
+                    ),
+                    banks=banks,
+                )
+
+        scale2 = gather_rows(w_scale2_gate, ids, dim=0, banks=banks)
+        down_scale2 = _gather_topk_scale2(w_scale2_down, ids, banks=banks)
+        probs = gather_rows(weight_map, ids, dim=0, banks=banks)
+        if weight_map.shape[1] != tokens:
+            probs = probs[:, :tokens]
+        slot_valid_f = ax.dsl.cast(slot_valid, dtype=ax.fp32).reshape(expert_tile, 1)
+        probs = ax.dsl.mul(probs, slot_valid_f, output_dtype=ax.fp32)
+
+        if _os.environ.get("R50_MOE_NO_ADD_ASSIGN", "0") == "1":
+            projected = ax.dsl.matmul(
+                x,
+                gate,
+                w_scale=scale,
+                w_scale2=unit_scale,
+                transposed=True,
+                output_dtype=ax.fp32,
+            )
+        else:
+            projected = ax.dsl.create_tensor((tokens, expert_tile * 2 * channels), ax.fp32)
+            ax.dsl.expand(ax.dsl.zeros((1,), ax.fp32), shape=projected.shape, r=projected)
+            ax.dsl.matmul(
+                x,
+                gate,
+                w_scale=scale,
+                w_scale2=unit_scale,
+                transposed=True,
+                output_dtype=ax.fp32,
+                output_add_assign=True,
+                r=projected,
+            )
+        projected = projected.reshape(tokens, expert_tile, 2, channels)
+        projected = ax.dsl.mul(projected, scale2.reshape(1, expert_tile, 2, 1), output_dtype=x.dtype)
+        gate_value = projected[:, :, :1, :].reshape(tokens, expert_tile, channels)
+        up_value = projected[:, :, 1:, :].reshape(tokens, expert_tile, channels)
+        swiglu = ax.dsl.mul(ax.dsl.silu(gate_value), up_value, output_dtype=x.dtype)
+        swiglu_t = ax.dsl.transpose(swiglu, perm=(1, 0, 2))
+        if disjoint_act:
+            safe_slots = ax.dsl.minimum(positions, max_slot_t)
+            act_rows = ax.dsl.concat(
+                *[
+                    ax.dsl.add(
+                        safe_slots[slot : slot + 1] * tokens_t,
+                        tok_offsets,
+                        output_dtype=ax.int32,
+                    )
+                    for slot in range(expert_tile)
+                ],
+                dim=0,
+            )
+            scatter_rows(
+                swiglu_t.reshape(expert_tile * tokens, channels),
+                act_rows,
+                dim=0,
+                r=activated[:, cs],
+                banks=banks,
+            )
+            axd.pub(activated)
+            axd.sub(activated)
+            act_in = gather_rows(activated, act_rows, dim=0, banks=banks).reshape(expert_tile, tokens, intermediate)
+        else:
+            if epoch_barrier:
+                swiglu_t = ax.dsl.add(swiglu_t, extra[0], output_dtype=x.dtype)
+            ax.dsl.move(swiglu_t, r=activated[:, :, cs])
+            axd.pub(activated)
+            axd.sub(activated)
+            act_in = activated
+
+        if _os.environ.get("R50_MOE_2D_DOWN", "0") == "1":
+            contribution = None
+            for slot in range(expert_tile):
+                act_s = act_in[slot : slot + 1].reshape(tokens, intermediate)
+                down_s = down[slot : slot + 1].reshape(width, intermediate)
+                dscale_s = down_scale[slot : slot + 1].reshape(width, -1)
+                dscale2_s = down_scale2[slot : slot + 1].reshape(1)
+                res_s = ax.dsl.matmul(
+                    act_s,
+                    down_s,
+                    w_scale=dscale_s,
+                    w_scale2=dscale2_s,
+                    transposed=True,
+                    output_dtype=x.dtype,
+                )
+                w_s = ax.dsl.mul(res_s, probs[slot : slot + 1].reshape(tokens, 1), output_dtype=ax.fp32)
+                contribution = w_s if contribution is None else ax.dsl.add(contribution, w_s, output_dtype=ax.fp32)
+        else:
+            if _os.environ.get("R50_MOE_NO_ADD_ASSIGN", "0") == "1":
+                down_total = ax.dsl.matmul(
+                    act_in,
+                    down,
+                    w_scale=down_scale,
+                    transposed=True,
+                    output_dtype=ax.fp32,
+                )
+            else:
+                down_total = ax.dsl.create_tensor((expert_tile, tokens, width), ax.fp32)
+                ax.dsl.expand(ax.dsl.zeros((1,), ax.fp32), shape=down_total.shape, r=down_total)
+                ax.dsl.matmul(
+                    act_in,
+                    down,
+                    w_scale=down_scale,
+                    transposed=True,
+                    output_dtype=ax.fp32,
+                    r=down_total,
+                    output_add_assign=True,
+                )
+            result = ax.dsl.mul(down_total, down_scale2.reshape(expert_tile, 1, 1), output_dtype=x.dtype)
+            weighted = ax.dsl.mul(result, probs.reshape(expert_tile, tokens, 1), output_dtype=ax.fp32)
+            contribution = ax.dsl.sum(weighted, dim=0, output_dtype=ax.fp32)
+        next_total = ax.dsl.add(total, contribution, output_dtype=ax.fp32)
+        if disjoint_act:
+            return (next_total,)
+        if epoch_barrier:
+            row_sum = ax.dsl.sum(contribution, dim=0, keepdim=True, output_dtype=ax.fp32)
+            sync_vec = row_sum[:, :128]
+            for tile_off in range(128, width, 128):
+                sync_vec = ax.dsl.add(sync_vec, row_sum[:, tile_off : tile_off + 128], output_dtype=ax.fp32)
+            zero_vec = ax.dsl.mul(sync_vec, ax.dsl.zeros((1,), ax.fp32), output_dtype=ax.bf16)
+            ax.dsl.move(zero_vec, r=epoch[core : core + 1, :])
+            axd.pub(epoch)
+            axd.sub(epoch)
+            epoch_sum = ax.dsl.sum(epoch, dim=0, keepdim=True, output_dtype=ax.fp32)
+            next_zero = ax.dsl.cast(epoch_sum[:, :1], dtype=x.dtype).reshape(1, 1, 1)
+            return (next_total, next_zero)
+        row_sum = ax.dsl.sum(contribution, dim=0, keepdim=True, output_dtype=ax.fp32)
+        sync_vec = row_sum[:, :128]
+        for tile_off in range(128, width, 128):
+            sync_vec = ax.dsl.add(sync_vec, row_sum[:, tile_off : tile_off + 128], output_dtype=ax.fp32)
+        ax.dsl.cast(sync_vec, dtype=ax.bf16, r=epoch[core : core + 1, :])
+        axd.pub(epoch)
+        axd.sub(epoch)
+        return (next_total,)
+
+    total = ax.dsl.cast(accumulated[:tokens], dtype=ax.fp32)
+    if _os.environ.get("R50_MOE_STATIC_HEAD2", "0") == "1" and disjoint_act:
+        two_i = ax.dsl.full((1,), ax.int32, 2)
+        gate_first = _os.environ.get("R50_MOE_GATE_FIRST", "0") == "1"
+
+        def _sbufs():
+            return (
+                ax.dsl.create_tensor((expert_tile * 2 * channels, hidden), w_gate.dtype),
+                ax.dsl.create_tensor((expert_tile * 2 * channels, w_scale_gate.shape[-1]), w_scale_gate.dtype),
+                ax.dsl.create_tensor((expert_tile, width, intermediate), w_down.dtype),
+                ax.dsl.create_tensor((expert_tile, width, w_scale_down.shape[-1]), w_scale_down.dtype),
+            )
+
+        def _sprep(group_idx, gate_b, scale_b, down_b, dscale_b):
+            positions = group_idx * step + offsets
+            slot_valid = ax.dsl.minimum(
+                ax.dsl.maximum(ax.dsl.sub(active_count, positions, output_dtype=ax.int32), zero),
+                one,
+            )
+            safe_pos = positions * slot_valid
+            ids = gather_rows(active_ids, safe_pos, dim=0, banks=banks)
+            if gate_first:
+                for slot in range(expert_tile):
+                    expert = ids[slot : slot + 1]
+                    owned = slice(slot * 2 * channels, (slot + 1) * 2 * channels)
+                    _load_expert_gate_tiles(
+                        expert, w_gate, w_scale_gate, cs, intermediate,
+                        r=(gate_b[owned], scale_b[owned]), banks=banks,
+                    )
+                for slot in range(expert_tile):
+                    expert = ids[slot : slot + 1]
+                    _load_expert_down_tiles(
+                        expert, w_down, w_scale_down, hs,
+                        r=(
+                            down_b[slot : slot + 1].reshape(width, intermediate),
+                            dscale_b[slot : slot + 1].reshape(width, -1),
+                        ),
+                        banks=banks,
+                    )
+            else:
+                for slot in range(expert_tile):
+                    expert = ids[slot : slot + 1]
+                    owned = slice(slot * 2 * channels, (slot + 1) * 2 * channels)
+                    _load_expert_weight_tiles(
+                        expert, w_gate, w_scale_gate, w_down, w_scale_down, cs, hs,
+                        r=(
+                            gate_b[owned],
+                            scale_b[owned],
+                            down_b[slot : slot + 1].reshape(width, intermediate),
+                            dscale_b[slot : slot + 1].reshape(width, -1),
+                        ),
+                        banks=banks,
+                    )
+            return ids, slot_valid
+
+        def _scomp(cur_total, ids, slot_valid, gate_b, scale_b, down_b, dscale_b):
+            scale2 = gather_rows(w_scale2_gate, ids, dim=0, banks=banks)
+            down_scale2 = _gather_topk_scale2(w_scale2_down, ids, banks=banks)
+            probs = gather_rows(weight_map, ids, dim=0, banks=banks)
+            if weight_map.shape[1] != tokens:
+                probs = probs[:, :tokens]
+            slot_valid_f = ax.dsl.cast(slot_valid, dtype=ax.fp32).reshape(expert_tile, 1)
+            probs = ax.dsl.mul(probs, slot_valid_f, output_dtype=ax.fp32)
+            projected = ax.dsl.create_tensor((tokens, expert_tile * 2 * channels), ax.fp32)
+            ax.dsl.expand(ax.dsl.zeros((1,), ax.fp32), shape=projected.shape, r=projected)
+            ax.dsl.matmul(
+                x, gate_b, w_scale=scale_b, w_scale2=unit_scale,
+                transposed=True, output_dtype=ax.fp32, output_add_assign=True, r=projected,
+            )
+            projected = projected.reshape(tokens, expert_tile, 2, channels)
+            projected = ax.dsl.mul(projected, scale2.reshape(1, expert_tile, 2, 1), output_dtype=x.dtype)
+            gate_v = projected[:, :, :1, :].reshape(tokens, expert_tile, channels)
+            up_v = projected[:, :, 1:, :].reshape(tokens, expert_tile, channels)
+            swiglu = ax.dsl.mul(ax.dsl.silu(gate_v), up_v, output_dtype=x.dtype)
+            swiglu_t = ax.dsl.transpose(swiglu, perm=(1, 0, 2))
+            act_s = ax.dsl.create_tensor((expert_tile, tokens, intermediate), x.dtype, ax.MemoryType.SHARED_OCM)
+            ax.dsl.move(swiglu_t, r=act_s[:, :, cs])
+            axd.pub(act_s)
+            axd.sub(act_s)
+            if _os.environ.get("R50_MOE_2D_DOWN", "0") == "1":
+                contrib = None
+                for slot in range(expert_tile):
+                    a_s = act_s[slot : slot + 1].reshape(tokens, intermediate)
+                    d_s = down_b[slot : slot + 1].reshape(width, intermediate)
+                    ds_s = dscale_b[slot : slot + 1].reshape(width, -1)
+                    ds2_s = down_scale2[slot : slot + 1].reshape(1)
+                    res_s = ax.dsl.matmul(
+                        a_s, d_s, w_scale=ds_s, w_scale2=ds2_s,
+                        transposed=True, output_dtype=x.dtype,
+                    )
+                    w_s = ax.dsl.mul(res_s, probs[slot : slot + 1].reshape(tokens, 1), output_dtype=ax.fp32)
+                    contrib = w_s if contrib is None else ax.dsl.add(contrib, w_s, output_dtype=ax.fp32)
+            else:
+                down_total = ax.dsl.create_tensor((expert_tile, tokens, width), ax.fp32)
+                ax.dsl.expand(ax.dsl.zeros((1,), ax.fp32), shape=down_total.shape, r=down_total)
+                ax.dsl.matmul(
+                    act_s, down_b, w_scale=dscale_b,
+                    transposed=True, output_dtype=ax.fp32, r=down_total, output_add_assign=True,
+                )
+                res = ax.dsl.mul(down_total, down_scale2.reshape(expert_tile, 1, 1), output_dtype=x.dtype)
+                weighted = ax.dsl.mul(res, probs.reshape(expert_tile, tokens, 1), output_dtype=ax.fp32)
+                contrib = ax.dsl.sum(weighted, dim=0, output_dtype=ax.fp32)
+            return ax.dsl.add(cur_total, contrib, output_dtype=ax.fp32)
+
+        first_b = _sbufs()
+        second_b = _sbufs()
+        ids0, sv0 = _sprep(zero, *first_b)
+        ids1, sv1 = _sprep(one, *second_b)
+        total = _scomp(total, ids0, sv0, *first_b)
+        total = _scomp(total, ids1, sv1, *second_b)
+        rem_groups = ax.dsl.maximum(ax.dsl.sub(groups, two_i, output_dtype=ax.int32), zero)
+
+        def run_tail_group(t_idx, cur_total):
+            return run_group(t_idx + two_i, cur_total)
+
+        (total,) = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32),
+            zero,
+            rem_groups,
+            one,
+            run_tail_group,
+            total,
+            unroll_factor=1,
+        )
+    elif epoch_barrier and not disjoint_act:
+        sync_zero = ax.dsl.zeros((1, 1, 1), x.dtype)
+        total, _ = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32),
+            zero,
+            groups,
+            one,
+            run_group,
+            total,
+            sync_zero,
+            unroll_factor=1,
+        )
+    else:
+        (total,) = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32),
+            zero,
+            groups,
+            one,
+            run_group,
+            total,
+            unroll_factor=1,
+        )
+    out_bf16 = ax.dsl.cast(total, dtype=output.dtype)
+    if output.memory_type == ax.MemoryType.DDR:
+        store_tile(out_bf16, r=output[:, hs], banks=banks)
+    else:
+        ax.dsl.move(out_bf16, r=output[:, hs])
+    axd.pub(output)
+    axd.sub(output)
+    return output
 
 
 def _prefill_routed_experts(
@@ -665,26 +1303,25 @@ def _prefill_routed_experts(
     once and prefetch the next expert's routes, weights and first token tile.
     The token Range keeps the resident expert's weights as a closure operand.
     """
-    if _MOE_STAGE_SKIP_EXPERTS:
-        # Timing probe: preparation has already written output, but the expert
-        # loop and its weight traffic are omitted.  Cut here rather than in the
-        # caller so the release-path output aliasing stays identical.
-        return output
-    tokens = (token_map if token_map is not None else weight_map).shape[1]
+    tokens = token_map.shape[1]
     experts, hidden, intermediate = w_down.shape
     hidden_width = hidden // cores
     channels = intermediate // cores
-    prefetch_input = (
-        (tokens > 2048 or (_MOE_PREFETCH_INPUT and tokens >= 2048))
-        and not keep_input_resident
-    )
+    prefetch_input = tokens > 2048 and not keep_input_resident
     hs = slice(core * hidden_width, (core + 1) * hidden_width)
     cs = slice(core * channels, (core + 1) * channels)
-    local_input = x[:, hs] if prefetch_input else load_tile(x[:, hs], banks=banks)
+    if prefetch_input:
+        local_input = x[:, hs]
+    elif x.memory_type == ax.MemoryType.DDR:
+        local_input = load_tile(x[:, hs], banks=banks)
+    else:
+        local_input = ax.dsl.create_tensor((tokens, hidden_width), x.dtype)
+        ax.dsl.move(x[:, hs], r=local_input)
     shared_input = ax.dsl.create_tensor((row_tile, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     activated = ax.dsl.create_tensor((row_tile, intermediate), ax.bf16, ax.MemoryType.SHARED_OCM)
+    epoch_cols = ((row_tile + 63) // 64) * ((hidden_width + 255) // 256)
     epoch = ax.dsl.create_tensor(
-        (cores, ((row_tile + 63) // 64) * ((hidden_width + 255) // 256)),
+        (cores, max(128, epoch_cols) if tokens <= 8 else epoch_cols),
         ax.bf16,
         ax.MemoryType.SHARED_OCM,
     )
@@ -710,8 +1347,8 @@ def _prefill_routed_experts(
         # zero its probability, and scatter the inactive result to the sentinel.
         rows = selected + sentinel * (one - active)
         weights = gather_rows(weight_row.reshape(tokens), selected, dim=0, banks=banks)
-        # mul: gathered weights [R]/map dtype, active [R]/INT32 -> [R]/map dtype.
-        weights = ax.dsl.mul(weights, active, output_dtype=weight_row.dtype).reshape(-1, 1)
+        # mul: gathered weights [R]/BF16, active [R]/INT32 -> [R]/BF16, viewed as weights [R,1].
+        weights = ax.dsl.mul(weights, active, output_dtype=ax.bf16).reshape(-1, 1)
         loaded = gather_rows(local_input, selected, dim=0, r=r, banks=banks)
         return rows, weights, loaded
 
@@ -745,102 +1382,50 @@ def _prefill_routed_experts(
             axd.sub(shared_input)
 
             # One MatMul lets native IC jobs share an atomic NMC destination.
-            if _MOE_DET_GATEUP:
-                projected = linear(
-                    shared_input, gate_weight, gate_scale,
-                    "prefill_expert_gate_up_det",
-                    weight_scale2=unit_scale,
-                    output_dtype=ax.fp32,
-                    accumulation_dtype=ax.fp32,
-                    ic_tile_size=_MOE_DET_IC,
-                    oc_tile_size=2 * channels,
-                    m_tile_size=row_tile,
-                    ic_accumulation="teng",
-                )
-                projected = ax.dsl.mul(
-                    projected.reshape(row_tile, 2, channels), gate_scale2,
-                    output_dtype=ax.fp32,
-                )
-                projected = ax.dsl.cast(projected, dtype=ax.bf16)
-            else:
-                gateup_dtype = ax.fp32 if _MOE_FP32_GATEUP else ax.bf16
-                zero_gateup = ax.dsl.zeros((1,), gateup_dtype)
-                projected = ax.dsl.expand(zero_gateup, shape=(row_tile, 2 * channels))
-                # matmul: shared_input [R,H]/BF16, gate_weight [2C,H]/FP4,
-                # gate_scale [2C,H/B]/E4M3-or-E8M0, unit_scale [1]/FP32 -> [R,2C]/BF16 NMC.
-                ax.dsl.matmul(
-                    shared_input,
-                    gate_weight,
-                    w_scale=gate_scale,
-                    w_scale2=unit_scale,
-                    transposed=True,
-                    output_dtype=gateup_dtype,
-                    output_add_assign=True,
-                    r=projected,
-                )
-                # mul: projected [R,2,C]/gateup_dtype, gate_scale2 [1,2,1]/FP32 -> [R,2,C]/gateup_dtype.
-                projected = ax.dsl.mul(
-                    projected.reshape(row_tile, 2, channels), gate_scale2,
-                    output_dtype=gateup_dtype,
-                )
-                if gateup_dtype != ax.bf16:
-                    projected = ax.dsl.cast(projected, dtype=ax.bf16)
+            projected = ax.dsl.expand(zero_bf16, shape=(row_tile, 2 * channels))
+            # matmul: shared_input [R,H]/BF16, gate_weight [2C,H]/FP4,
+            # gate_scale [2C,H/B]/E4M3-or-E8M0, unit_scale [1]/FP32 -> [R,2C]/BF16 NMC.
+            ax.dsl.matmul(
+                shared_input,
+                gate_weight,
+                w_scale=gate_scale,
+                w_scale2=unit_scale,
+                transposed=True,
+                output_dtype=ax.bf16,
+                output_add_assign=True,
+                r=projected,
+            )
+            # mul: projected [R,2,C]/BF16, gate_scale2 [1,2,1]/FP32 -> [R,2,C]/BF16.
+            projected = ax.dsl.mul(projected.reshape(row_tile, 2, channels), gate_scale2, output_dtype=ax.bf16)
             gate = projected[:, :1].reshape(row_tile, channels)
             up = projected[:, 1:].reshape(row_tile, channels)
             # silu: gate [R,C]/BF16 -> [R,C]/BF16.
             # mul: SiLU and up [R,C]/BF16 -> swiglu [R,C]/BF16.
             swiglu = ax.dsl.mul(ax.dsl.silu(gate), up, output_dtype=ax.bf16)
             # mul: swiglu [R,C]/BF16, weights [R,1]/BF16 -> activation shard [R,C]/BF16.
-            if _MOE_FP32_ACC:
-                ax.dsl.move(swiglu, r=activated[:, cs])
-            else:
-                ax.dsl.mul(swiglu, weights, output_dtype=ax.bf16, r=activated[:, cs])
+            ax.dsl.mul(swiglu, weights, output_dtype=ax.bf16, r=activated[:, cs])
             axd.pub(activated)
             axd.sub(activated)
 
-            result_dtype = ax.fp32 if _MOE_FP32_ACC else ax.bf16
-            if _MOE_DET_DOWN:
-                # Same fixed-order reduction as Gate/Up: independent IC
-                # partials are summed by TENG in source order instead of
-                # atomically accumulating the output tile in NMC.
-                result = linear(
-                    activated,
+            result = ax.dsl.create_tensor((row_tile, hidden_width), ax.bf16)
+            for m in range(0, row_tile, 64):
+                m_stop = min(m + 64, row_tile)
+                # matmul: activated [m_stop-m,I]/BF16, down_weight [D,I]/FP4,
+                # down_scale [D,I/B]/E4M3-or-E8M0, down_scale2 [1]/FP32 -> [m_stop-m,D]/BF16.
+                ax.dsl.matmul(
+                    activated[m:m_stop],
                     down_weight,
-                    down_scale,
-                    "prefill_expert_down_det",
-                    weight_scale2=down_scale2,
-                    output_dtype=result_dtype,
-                    accumulation_dtype=ax.fp32,
-                    ic_tile_size=_MOE_DET_IC,
-                    oc_tile_size=hidden_width,
-                    m_tile_size=64,
-                    ic_accumulation="teng",
+                    w_scale=down_scale,
+                    w_scale2=down_scale2,
+                    transposed=True,
+                    output_dtype=ax.bf16,
+                    r=result[m:m_stop],
                 )
-            else:
-                result = ax.dsl.create_tensor((row_tile, hidden_width), result_dtype)
-                for m in range(0, row_tile, 64):
-                    m_stop = min(m + 64, row_tile)
-                    # matmul: activated [m_stop-m,I]/BF16, down_weight [D,I]/FP4,
-                    # down_scale [D,I/B]/E4M3-or-E8M0, down_scale2 [1]/FP32 -> [m_stop-m,D]/BF16.
-                    ax.dsl.matmul(
-                        activated[m:m_stop],
-                        down_weight,
-                        w_scale=down_scale,
-                        w_scale2=down_scale2,
-                        transposed=True,
-                        output_dtype=result_dtype,
-                        r=result[m:m_stop],
-                    )
-            if _MOE_FP32_ACC:
-                result = ax.dsl.mul(result, weights, output_dtype=ax.fp32)
             # index_add: result [R,D]/BF16, rows [R]/INT32 -> total [T+1,D]/BF16.
             ax.dsl.index_add(result, rows, dim=0, r=total)
             # Publish a completion value from every physical output tile.
-            completed = [
-                ax.dsl.cast(result[m : m + 1, o : o + 1], dtype=epoch.dtype)
-                for m in range(0, row_tile, 64) for o in range(0, hidden_width, 256)
-            ]
-            ax.dsl.concat(*completed, dim=1, r=epoch[core : core + 1])
+            completed = [result[m : m + 1, o : o + 1] for m in range(0, row_tile, 64) for o in range(0, hidden_width, 256)]
+            ax.dsl.concat(*completed, dim=1, r=epoch[core : core + 1, :epoch_cols])
             axd.pub(epoch)
             axd.sub(epoch)
             return (total,)
@@ -863,20 +1448,12 @@ def _prefill_routed_experts(
         )
 
     def load_routes(expert):
+        # Trailing zero prevents all-nonzero row hazard on hardware (e.g. tokens==4).
+        row = gather_rows(token_map, expert, dim=0, banks=banks)
+        row_padded = ax.dsl.concat(row, ax.dsl.zeros((1, 1), ax.uint8), dim=1)
+        indices, count = ax.dsl.nonzero(row_padded)
+        indices = indices[:, :tokens]
         weight_row = gather_rows(weight_map, expert, dim=0, banks=banks)
-        # nonzero: expert token map [1,T]/UINT8 -> indices [1,T]/INT32, count [1,1]/UINT32.
-        # A positive route weight is the membership record in map-only mode.
-        live_row = weight_row
-        if token_map is None:
-            live_row = ax.dsl.cast(
-                ax.dsl.mul(
-                    weight_row, ax.dsl.full((1,), ax.bf16, 1.0e6),
-                    output_dtype=ax.bf16,
-                ), dtype=ax.int32,
-            )
-        else:
-            live_row = gather_rows(token_map, expert, dim=0, banks=banks)
-        indices, count = ax.dsl.nonzero(live_row)
         return indices, count.reshape(1), weight_row
 
     def expert_body(
@@ -905,29 +1482,16 @@ def _prefill_routed_experts(
             down_scale2,
             prepared=prepared if prefetch_input else None,
         )
-        def fetch_next():
-            # Only immutable next-expert data is prepared ahead of computation.
-            next_expert = gather_rows(
-                active_ids, expert_index + one, dim=0, banks=banks,
-            ).reshape(1)
-            next_routes = load_routes(next_expert)
-            next_weights = load_weights(next_expert)
-            next_prepared = (
-                prepare_tokens(*next_routes, positions) if prefetch_input else ()
-            )
-            return next_routes, next_weights, next_prepared
-
-        if _MOE_PREFETCH_FIRST:
-            # With one 128-row token tile per expert (R<=2048) the original
-            # after-compute prefetch has no tile left to overlap with, so every
-            # expert serializes its 1.3 MiB weight read with its own matmuls.
-            # Issue the next expert's weight DMA before this expert's compute;
-            # the buffers are independent, so SDMA can run under CONV/TENG.
-            next_routes, next_weights, next_prepared = fetch_next()
-            total = token_body(zero, total)[0]
-        else:
-            total = token_body(zero, total)[0]
-            next_routes, next_weights, next_prepared = fetch_next()
+        total = token_body(zero, total)[0]
+        # Only immutable next-expert data is prepared ahead of computation.
+        next_expert = gather_rows(
+            active_ids, expert_index + one, dim=0, banks=banks,
+        ).reshape(1)
+        next_routes = load_routes(next_expert)
+        next_weights = load_weights(next_expert)
+        next_prepared = (
+            prepare_tokens(*next_routes, positions) if prefetch_input else ()
+        )
         # div: count [1]/UINT32, tile [1]/INT32 -> tile count [1]/FP32.
         # ceil: tile count [1]/FP32 -> stop [1]/INT32.
         stop = ax.dsl.ceil(ax.dsl.div(count, tile, output_dtype=ax.fp32))
@@ -937,19 +1501,10 @@ def _prefill_routed_experts(
         return total, *next_routes, *next_weights, *next_prepared
 
     # sum: token_map [E,T]/UINT8 -> counts [E]/INT32, reducing tokens.
-    if token_map is None:
-        counts = ax.dsl.sum(
-            ax.dsl.cast(
-                ax.dsl.mul(
-                    weight_map, ax.dsl.full((1,), ax.bf16, 1.0e6),
-                    output_dtype=ax.bf16,
-                ), dtype=ax.int32,
-            ), dim=1, output_dtype=ax.int32,
-        )
-    else:
-        counts = ax.dsl.sum(token_map, dim=1, output_dtype=ax.int32)
-    # nonzero: counts [E]/INT32 -> active_ids [E]/INT32, active_count [1]/UINT32.
-    active_ids, active_count = ax.dsl.nonzero(counts)
+    counts = ax.dsl.sum(token_map, dim=1, output_dtype=ax.int32)
+    counts_padded = ax.dsl.concat(counts, zero, dim=0)
+    # nonzero: counts [E+1]/INT32 -> active_ids [E+1]/INT32, active_count [1]/UINT32.
+    active_ids, active_count = ax.dsl.nonzero(counts_padded)
     # Counts fit in [1,E]. Produce the signed Range bound in the subtraction.
     # sub: active_count [1]/UINT32, one [1]/INT32 -> active_stop [1]/INT32.
     active_stop = ax.dsl.sub(active_count, one, output_dtype=ax.int32)
@@ -1010,27 +1565,17 @@ def _prefill_routed_experts(
         total,
         unroll_factor=1,
     )[0]
-    final = accumulated[:tokens]
-    if final.dtype != output.dtype:
-        final = ax.dsl.cast(final, dtype=output.dtype)
-    store_tile(final, r=output[:, hs], banks=banks)
+    if output.memory_type == ax.MemoryType.DDR:
+        store_tile(accumulated[:tokens], r=output[:, hs], banks=banks)
+    else:
+        ax.dsl.move(accumulated[:tokens], r=output[:, hs])
+    axd.pub(output)
+    axd.sub(output)
     return output
 
 
 def _prefill_router_projection(x, weight):
     """Accumulate independent native IC partitions through one FP32 NMC call."""
-    if _MOE_DET_ROUTER:
-        # 128-channel MatMuls map to one CONV job each; the TENG reduction is
-        # emitted in program order, so the FP32 sum is bitwise reproducible.
-        return linear(
-            x, weight, None, "prefill_router_det",
-            output_dtype=ax.fp32,
-            accumulation_dtype=ax.fp32,
-            ic_tile_size=_MOE_DET_IC,
-            oc_tile_size=weight.shape[0],
-            m_tile_size=x.shape[-2],
-            ic_accumulation="teng",
-        )
     result = ax.dsl.create_tensor((*x.shape[:-1], weight.shape[0]), ax.fp32, name="prefill_router_accumulator")
     ax.dsl.expand(ax.dsl.zeros((1,), ax.fp32), shape=result.shape, r=result)
     # Keep all rows in each IC shard to amortize CONV startup. Native NMC
@@ -1090,7 +1635,6 @@ def _prefill_moe(
     expert_count=None,
     prep_row_tile=256,
     valid_tokens=None,
-    private_map=None,
 ):
     """Stream 256-token preparation tiles, then process routed experts in C shards.
 
@@ -1121,77 +1665,46 @@ def _prefill_moe(
     # complete page rows; the 4-row verify path uses one tile of exactly the
     # K+1 rows, so its router/normalization never touches a 256-row page.
     row_tile = prep_row_tile
-    ts = slice(core * (row_tile // cores), (core + 1) * (row_tile // cores))
+    ts = slice(0, row_tile) if (tokens <= 8 and tokens == row_tile and _os.environ.get('R50_LOCAL_ROUTE', '0') == '1') else slice(core * (row_tile // cores), (core + 1) * (row_tile // cores))
+    local_route = tokens <= 8 and tokens == row_tile and __import__("os").environ.get("R50_LOCAL_ROUTE", "0") == "1"
     # The final row absorbs routes outside this expert chunk. It is never
     # visited: the routed kernel receives only the first ``experts`` rows.
     zero_u8 = ax.dsl.zeros((1,), ax.uint8)
     zero_bf16 = ax.dsl.zeros((1,), ax.bf16)
-    private_map_mode = private_map is not None
-    if private_map_mode:
-        # Per-core routing map: every core keeps the whole (experts+1, tokens)
-        # map in its OWN OCM slice.  This removes the cross-core
-        # scatter/read dependency that loses rows on the board.  The external
-        # moe_scratch DDR bank is intentionally not touched: writing a big
-        # expand into DDR is rejected by the cycle model and would reintroduce
-        # the shared-buffer race.
-        map_dtype = ax.fp32 if _MOE_FP32_ACC else ax.bf16
-        zero_map = ax.dsl.zeros((1,), map_dtype)
-        weight_map = ax.dsl.create_tensor((experts + 1, tokens), map_dtype)
-        token_map = None
-        ax.dsl.expand(zero_map, shape=(experts + 1, tokens), r=weight_map)
+    map_cols = tokens if tokens % 4 == 0 else ((tokens + 3) // 4) * 4
+    if local_route:
+        token_map = ax.dsl.create_tensor((experts + 1, map_cols), ax.uint8)
+        weight_map = ax.dsl.create_tensor((experts + 1, map_cols), ax.bf16)
+        ax.dsl.expand(zero_u8, shape=(experts + 1, map_cols), r=token_map)
+        ax.dsl.expand(zero_bf16, shape=(experts + 1, map_cols), r=weight_map)
     else:
         token_map = ax.dsl.create_tensor((experts + 1, tokens), ax.uint8, ax.MemoryType.SHARED_OCM)
-        map_dtype = ax.fp32 if _MOE_FP32_ACC else ax.bf16
-        weight_map = ax.dsl.create_tensor((experts + 1, tokens), map_dtype, ax.MemoryType.SHARED_OCM)
-        zero_map = ax.dsl.zeros((1,), map_dtype)
+        weight_map = ax.dsl.create_tensor((experts + 1, tokens), ax.bf16, ax.MemoryType.SHARED_OCM)
         local_es = slice(core * ((experts + 1) // cores), min((core + 1) * ((experts + 1) // cores), experts + 1))
         ax.dsl.expand(zero_u8, shape=(local_es.stop - local_es.start, tokens), r=token_map[local_es])
-        ax.dsl.expand(zero_map, shape=(local_es.stop - local_es.start, tokens), r=weight_map[local_es])
+        ax.dsl.expand(zero_bf16, shape=(local_es.stop - local_es.start, tokens), r=weight_map[local_es])
         axd.pub(token_map)
         axd.pub(weight_map)
         axd.sub(token_map)
         axd.sub(weight_map)
-    # Private-map mode has no membership map; carry a distinct dummy so the
-    # preparation Range never sees the same weight_map tensor as two operands.
-    if token_map is not None:
-        map_carry = token_map
-    elif private_map_mode:
-        map_carry = ax.dsl.zeros((1,), ax.uint8)
-    else:
-        map_carry = weight_map
-    acc_dtype = ax.fp32 if _MOE_FP32_ACC else ax.bf16
-    accumulated = ax.dsl.create_tensor((tokens + 1, hidden // cores), acc_dtype)
-    # Preparation overwrites every real row before routing.  A tail page can
-    # leave the final preparation tiles untouched, so zero the whole
-    # accumulator (including the inactive scatter sentinel) to keep capacity
-    # padding finite and neutral.
-    ax.dsl.expand(ax.dsl.zeros((1,), acc_dtype), shape=(tokens, hidden // cores),
-                  r=accumulated[:tokens])
-    ax.dsl.expand(ax.dsl.zeros((1,), acc_dtype), shape=(1, hidden // cores),
-                  r=accumulated[tokens : tokens + 1])
+    accumulated = ax.dsl.create_tensor((tokens + 1, hidden // cores), ax.bf16)
+    # Preparation overwrites every real row before routing; only the inactive
+    # scatter sentinel needs initialization.
+    ax.dsl.expand(zero_bf16, shape=(1, hidden // cores), r=accumulated[tokens : tokens + 1])
     normed = ax.dsl.create_tensor((row_tile, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     router = ax.dsl.create_tensor((row_tile, global_experts), router_dtype, ax.MemoryType.SHARED_OCM)
     if shared_expert_gate is not None:
         activation = ax.dsl.create_tensor((row_tile, intermediate), ax.bf16, ax.MemoryType.SHARED_OCM)
-        shared_gate = ax.dsl.create_tensor((row_tile, 1), ax.bf16, ax.MemoryType.SHARED_OCM)
+        shared_gate = None if local_route else ax.dsl.create_tensor((row_tile, 1), ax.bf16, ax.MemoryType.SHARED_OCM)
     zero = ax.dsl.zeros((1,), ax.int32)
     one = ax.dsl.full((1,), ax.int32, fill_value=1)
     stride = ax.dsl.full((1,), ax.int32, fill_value=row_tile)
     positions = ax.dsl.from_numpy(np.arange(row_tile, dtype=np.int32))
-    token_stride = ax.dsl.full((1,), ax.int32, fill_value=tokens)
+    token_stride = ax.dsl.full((1,), ax.int32, fill_value=map_cols)
     unit = ax.dsl.full((1,), ax.fp32, fill_value=1)
     preparation_index = ax.dsl.zeros((1,), ax.int32)
-    if valid_tokens is None:
-        valid_tokens = ax.dsl.full((1,), ax.int32, fill_value=tokens)
-    else:
-        valid_tokens = valid_tokens.reshape(1)
-        if valid_tokens.memory_type == ax.MemoryType.DDR:
-            valid_tokens = ax.dsl.load(valid_tokens)
-    preparation_tiles = ax.dsl.ceil(ax.dsl.div(
-        valid_tokens, ax.dsl.full((1,), ax.int32, fill_value=row_tile),
-        output_dtype=ax.fp32,
-    ))
-    route_membership = ax.dsl.full((row_tile // cores * top_k,), ax.uint8, fill_value=1)
+    preparation_tiles = ax.dsl.full((1,), ax.int32, fill_value=tokens // row_tile)
+    route_membership = ax.dsl.full(((row_tile if local_route else row_tile // cores) * top_k,), ax.uint8, fill_value=1)
     # These operands are immutable across preparation tiles. Carry their OCM
     # views explicitly through the Range instead of rereading DDR each time.
     router_weight = load_tile(w_route[es], banks=banks)
@@ -1257,25 +1770,28 @@ def _prefill_moe(
         *shared_operands,
         first=False,
     ):
-        # Private-map mode derives membership from the route weights, so the
-        # separate UINT8 map is neither written nor read.
-        membership_target = None if private_map_mode else loop_map
         rows = tile * stride + positions
-        local = gather_rows(
-            x,
-            rows[ts],
-            dim=0,
-            banks=banks,
-            r=normed[ts] if input_norm_w is None else None,
-        )
-        if input_norm_w is not None:
-            # rmsnorm: local [R_c,H]/BF16, norm weight [H]/BF16 -> normed shard [R_c,H]/BF16.
-            rmsnorm(
-                local,
-                load_tile(input_norm_w, banks=banks),
-                eps=norm_eps,
-                r=normed[ts],
+        if local_route and input_norm_w is None:
+            if x.memory_type == ax.MemoryType.DDR:
+                load_tile(x[:, hs], r=normed[:, hs], banks=banks)
+            else:
+                ax.dsl.move(x[:, hs], r=normed[:, hs])
+        else:
+            local = gather_rows(
+                x,
+                rows[ts],
+                dim=0,
+                banks=banks,
+                r=normed[ts] if input_norm_w is None else None,
             )
+            if input_norm_w is not None:
+                # rmsnorm: local [R_c,H]/BF16, norm weight [H]/BF16 -> normed shard [R_c,H]/BF16.
+                rmsnorm(
+                    local,
+                    load_tile(input_norm_w, banks=banks),
+                    eps=norm_eps,
+                    r=normed[ts],
+                )
         if shared_expert_gate is not None:
             (
                 shared_gate_up,
@@ -1286,42 +1802,36 @@ def _prefill_moe(
                 shared_down_scale2,
                 shared_gate_weight,
             ) = shared_operands
-            # This projection needs only this core's normalized row shard;
-            # start it before waiting for the complete shared input tile.
-            # sigmoid: shared gate projection [R_c,1]/BF16 -> shared_gate shard [R_c,1]/BF16.
-            _sigmoid_exp(
-                _prefill_shared_gate_projection(normed[ts], shared_gate_weight, output_dtype=ax.bf16),
-                ax.bf16,
-                shared_gate[ts],
-            )
+            if not local_route:
+                # This projection needs only this core's normalized row shard;
+                # start it before waiting for the complete shared input tile.
+                # sigmoid: shared gate projection [R_c,1]/BF16 -> shared_gate shard [R_c,1]/BF16.
+                _sigmoid_exp(
+                    _prefill_shared_gate_projection(normed[ts], shared_gate_weight, output_dtype=ax.bf16),
+                    ax.bf16,
+                    shared_gate[ts],
+                )
         axd.pub(normed)
         axd.sub(normed)
-        if first:
-            store_tile(normed[ts], r=normalized_input[ts], banks=banks)
-        else:
-            scatter_rows(normed[ts], rows[ts], dim=0, r=normalized_input, banks=banks)
+        if normalized_input.memory_type == ax.MemoryType.DDR:
+            if first:
+                store_tile(normed[ts], r=normalized_input[ts], banks=banks)
+            else:
+                scatter_rows(normed[ts], rows[ts], dim=0, r=normalized_input, banks=banks)
+        elif tokens > row_tile:
+            raise ValueError("SHARED_OCM output_ax requires tokens == row_tile")
         logits = _prefill_router_projection(normed, router_weight)
         # mul: logits [R,E_c]/FP32, router_scale [1,E_c]/FP32 -> router shard [R,E_c]/router_dtype.
         ax.dsl.mul(logits, router_scale.reshape(1, -1), output_dtype=router_dtype, r=router[:, es])
         axd.pub(router)
         axd.sub(router)
-        if _MOE_ROUTER_FP32_PROB:
-            # Mirror decode exactly: select on FP32 softmax probabilities and
-            # normalize the selected probabilities, rather than selecting on
-            # BF16 logits (which have many exact top-8/top-9 ties) and running
-            # a second softmax.
-            probabilities = ax.dsl.softmax(router[ts], dim=-1, output_dtype=ax.fp32)
-            values, ids = ax.dsl.topk(probabilities, k=top_k, dim=-1)
-            if norm_topk_prob:
-                value_sum = ax.dsl.sum(values, dim=-1, keepdim=True, output_dtype=ax.fp32)
-                values = ax.dsl.div(values, value_sum, output_dtype=ax.fp32)
-            if not _MOE_FP32_ACC:
-                values = ax.dsl.cast(values, dtype=ax.bf16)
-        elif norm_topk_prob:
+        router_in = router if local_route else router[ts]
+        route_rows = rows if local_route else rows[ts]
+        if norm_topk_prob:
             # Normalizing selected softmax probabilities equals softmax on
             # selected logits; avoid exponentiating all experts for every row.
             # topk: router shard [R_c,E]/router_dtype -> logits [R_c,K]/router_dtype, ids [R_c,K]/INT32.
-            logits, ids = ax.dsl.topk(router[ts], k=top_k, dim=-1)
+            logits, ids = ax.dsl.topk(router_in, k=top_k, dim=-1)
             # softmax: selected logits [R_c,K]/router_dtype -> values [R_c,K]/BF16.
             values = ax.dsl.softmax(logits, dim=-1, output_dtype=router_dtype)
             if router_dtype != ax.bf16:
@@ -1329,23 +1839,12 @@ def _prefill_moe(
                 values = ax.dsl.cast(values, dtype=ax.bf16)
         else:
             # softmax: router shard [R_c,E]/router_dtype -> probabilities [R_c,E]/FP32.
-            probabilities = ax.dsl.softmax(router[ts], dim=-1, output_dtype=ax.fp32)
+            probabilities = ax.dsl.softmax(router_in, dim=-1, output_dtype=ax.fp32)
             # topk: probabilities [R_c,E]/FP32 -> values [R_c,K]/FP32, ids [R_c,K]/INT32.
             values, ids = ax.dsl.topk(probabilities, k=top_k, dim=-1)
             # Top-K must select from FP32 probabilities before rounding storage.
             # cast: values [R_c,K]/FP32 -> route weights [R_c,K]/BF16.
             values = ax.dsl.cast(values, dtype=ax.bf16)
-        # Capacity padding rows are neutral: send every route to the guard
-        # row and store zero weight.  This makes pre_moe_1024 independent of
-        # page-serial leftovers and stops padding rows from colliding with the
-        # real routes in the expert maps.
-        route_valid = ax.dsl.minimum(
-            ax.dsl.maximum(
-                ax.dsl.sub(valid_tokens, rows[ts], output_dtype=ax.int32),
-                zero, output_dtype=ax.int32,
-            ),
-            one, output_dtype=ax.int32,
-        ).reshape(-1, 1)
         local_ids = ids - ax.dsl.full((1,), ax.int32, fill_value=expert_start)
         inside = ax.dsl.minimum(
             ax.dsl.maximum(local_ids + one, zero, output_dtype=ax.int32), one,
@@ -1354,20 +1853,20 @@ def _prefill_moe(
             ax.dsl.maximum(ax.dsl.full((1,), ax.int32, fill_value=experts) - local_ids, zero,
                            output_dtype=ax.int32), one,
             output_dtype=ax.int32,
-        ) * route_valid
+        )
+        if valid_tokens is not None:
+            vt = load_tile(valid_tokens, banks=banks) if valid_tokens.memory_type == ax.MemoryType.DDR else valid_tokens
+            row_valid = ax.dsl.minimum(
+                ax.dsl.maximum(ax.dsl.sub(vt, route_rows.reshape(-1, 1), output_dtype=ax.int32), zero),
+                one,
+            )
+            inside = inside * row_valid
         safe_ids = ax.dsl.minimum(
             ax.dsl.maximum(local_ids, zero, output_dtype=ax.int32),
             ax.dsl.full((1,), ax.int32, fill_value=experts),
             output_dtype=ax.int32,
         )
-        safe_ids = ax.dsl.add(
-            ax.dsl.mul(safe_ids, route_valid, output_dtype=ax.int32),
-            ax.dsl.mul(
-                one - route_valid, ax.dsl.full((1,), ax.int32, fill_value=experts),
-                output_dtype=ax.int32,
-            ), output_dtype=ax.int32,
-        )
-        loc2 = safe_ids * token_stride + rows[ts].reshape(-1, 1)
+        loc2 = safe_ids * token_stride + route_rows.reshape(-1, 1)
         if __import__("os").environ.get("Q38_DEBUG_SHAPES"):
             print("DBG", "safe", safe_ids.shape, "loc2", loc2.shape, "rows", rows.shape,
                   "rowslice", rows[ts].shape, flush=True)
@@ -1378,47 +1877,27 @@ def _prefill_moe(
             route_membership.reshape(*values.shape), inside,
             output_dtype=route_membership.dtype,
         )
-        flat_values = ax.dsl.create_tensor((safe_ids.shape[0] * top_k,), loop_weights.dtype)
-        if masked_values.dtype != loop_weights.dtype:
-            masked_values = ax.dsl.cast(masked_values, dtype=loop_weights.dtype)
+        flat_values = ax.dsl.create_tensor((safe_ids.shape[0] * top_k,), values.dtype)
         ax.dsl.move(masked_values, r=flat_values.reshape(safe_ids.shape[0], top_k))
         ax.dsl.scatter(flat_values, locations, dim=0, r=loop_weights.reshape(-1))
         # An out-of-chunk route lands in the guard row with a zero probability.
-        if membership_target is not None:
-            flat_membership = ax.dsl.create_tensor((safe_ids.shape[0] * top_k,), route_membership.dtype)
-            ax.dsl.move(masked_membership, r=flat_membership.reshape(safe_ids.shape[0], top_k))
-            ax.dsl.scatter(flat_membership, locations, dim=0, r=membership_target.reshape(-1))
+        flat_membership = ax.dsl.create_tensor((safe_ids.shape[0] * top_k,), route_membership.dtype)
+        ax.dsl.move(masked_membership, r=flat_membership.reshape(safe_ids.shape[0], top_k))
+        ax.dsl.scatter(flat_membership, locations, dim=0, r=loop_map.reshape(-1))
         if shared_expert_gate is not None:
             # linear: normed [R,H]/BF16, Gate/Up [2C,H]/FP4, block scales [2C,H/B]/E4M3-or-E8M0,
             # unit [1]/FP32 -> [R,2C]/BF16; accumulate FP32.
-            if _MOE_DET_SHARED:
-                # The default IC split is a sequence of add-assign MatMuls into
-                # one FP32 NMC destination, so the four partial sums land in
-                # nondeterministic order.  TENG reduction keeps source order.
-                projected = linear(
-                    normed,
-                    shared_gate_up,
-                    None if bf16_shared else shared_gate_up_scale,
-                    "prefill_shared_gate_up_det",
-                    weight_scale2=None if bf16_shared or shared_gate_up_scale.dtype == ax.mxe8m0 else unit,
-                    ic_tile_size=_MOE_DET_IC,
-                    m_tile_size=64,
-                    output_dtype=ax.bf16,
-                    accumulation_dtype=ax.fp32,
-                    ic_accumulation="teng",
-                )
-            else:
-                projected = linear(
-                    normed,
-                    shared_gate_up,
-                    None if bf16_shared else shared_gate_up_scale,
-                    "prefill_shared_gate_up",
-                    weight_scale2=None if bf16_shared or shared_gate_up_scale.dtype == ax.mxe8m0 else unit,
-                    ic_tile_size=512,
-                    m_tile_size=64,
-                    output_dtype=ax.bf16,
-                    accumulation_dtype=ax.fp32,
-                )
+            projected = linear(
+                normed,
+                shared_gate_up,
+                None if bf16_shared else shared_gate_up_scale,
+                "prefill_shared_gate_up",
+                weight_scale2=None if bf16_shared or shared_gate_up_scale.dtype == ax.mxe8m0 else unit,
+                ic_tile_size=512,
+                m_tile_size=64,
+                output_dtype=ax.bf16,
+                accumulation_dtype=ax.fp32,
+            )
             # mul: projected [R,2,C]/BF16, global scales [1,2,1]/FP32 -> [R,2,C]/BF16.
             if not bf16_shared and not mx_shared:
                 projected = ax.dsl.mul(
@@ -1435,39 +1914,32 @@ def _prefill_moe(
             # mul: SiLU and up [R,C]/BF16 -> activation shard [R,C]/BF16.
             ax.dsl.mul(ax.dsl.silu(gate), up, r=activation[:, cs])
             axd.pub(activation)
-            axd.pub(shared_gate)
+            if not local_route:
+                axd.pub(shared_gate)
             axd.sub(activation)
-            axd.sub(shared_gate)
+            if not local_route:
+                axd.sub(shared_gate)
+                sg_val = shared_gate
+            else:
+                sg_val = _sigmoid_exp(
+                    _prefill_shared_gate_projection(normed, shared_gate_weight, output_dtype=ax.bf16),
+                    ax.bf16,
+                )
             # linear: activation [R,I]/BF16, shared Down [D,I]/FP4, block scales [D,I/B]/E4M3-or-E8M0,
             # global scale [1]/FP32 -> [R,D]/BF16; accumulate FP32.
-            if _MOE_DET_SHARED_DOWN:
-                result = linear(
-                    activation,
-                    shared_down,
-                    None if bf16_shared else shared_down_scale,
-                    "prefill_shared_down_det",
-                    weight_scale2=None if bf16_shared or shared_down_scale.dtype == ax.mxe8m0 else shared_down_scale2,
-                    ic_tile_size=_MOE_DET_IC,
-                    oc_tile_size=256,
-                    m_tile_size=64,
-                    output_dtype=ax.bf16,
-                    accumulation_dtype=ax.fp32,
-                    ic_accumulation="teng",
-                )
-            else:
-                result = linear(
-                    activation,
-                    shared_down,
-                    None if bf16_shared else shared_down_scale,
-                    "prefill_shared_down",
-                    weight_scale2=None if bf16_shared or shared_down_scale.dtype == ax.mxe8m0 else shared_down_scale2,
-                    oc_tile_size=256,
-                    m_tile_size=64,
-                    output_dtype=ax.bf16,
-                    accumulation_dtype=ax.fp32,
-                )
+            result = linear(
+                activation,
+                shared_down,
+                None if bf16_shared else shared_down_scale,
+                "prefill_shared_down",
+                weight_scale2=None if bf16_shared or shared_down_scale.dtype == ax.mxe8m0 else shared_down_scale2,
+                oc_tile_size=256,
+                m_tile_size=64,
+                output_dtype=ax.bf16,
+                accumulation_dtype=ax.fp32,
+            )
             # mul: result [R,D]/BF16, shared_gate [R,1]/BF16 -> result [R,D]/BF16.
-            result = ax.dsl.mul(result, shared_gate, output_dtype=ax.bf16)
+            result = ax.dsl.mul(result, sg_val, output_dtype=ax.bf16)
         else:
             result = ax.dsl.expand(zero_bf16, shape=(row_tile, hidden // cores))
         if add_residual:
@@ -1477,8 +1949,6 @@ def _prefill_moe(
                 gather_rows(x[:, hs], rows, dim=0, banks=banks),
                 output_dtype=ax.bf16,
             )
-        if result.dtype != total.dtype:
-            result = ax.dsl.cast(result, dtype=total.dtype)
         scatter_rows(result, rows, dim=0, r=total, banks=banks)
         # Both input and shared-expert scratch are reused by the next tile.
         axd.pub(normed)
@@ -1495,8 +1965,8 @@ def _prefill_moe(
 
     prepared = prepare_tile(
         zero,
-        map_carry,
-        weight_map,
+        token_map[:experts],
+        weight_map[:experts],
         accumulated,
         output_ax,
         router_weight,
@@ -1504,35 +1974,45 @@ def _prefill_moe(
         *shared_operands,
         first=True,
     )
-    prepared = ax.dsl.range(
-        preparation_index,
-        one,
-        preparation_tiles,
-        one,
-        prepare_tile,
-        *prepared,
-        unroll_factor=1,
-    )
+    if tokens > row_tile:
+        prepared = ax.dsl.range(
+            preparation_index,
+            one,
+            preparation_tiles,
+            one,
+            prepare_tile,
+            *prepared,
+            unroll_factor=1,
+        )
     token_map, weight_map, accumulated, normalized_input = prepared[:4]
-    # Preparation writes the (experts + 1)-th guard row for padding rows and
-    # routes outside this expert chunk; its scatter target must therefore keep
-    # the full map.  The routed kernel visits only the first ``experts`` rows.
-    weight_map = weight_map[:experts]
-    if private_map_mode:
-        token_map = None
-    else:
-        token_map = token_map[:experts]
-    if token_map is not None:
+    if not local_route:
         axd.pub(token_map)
         axd.pub(weight_map)
     axd.pub(output_ax)
-    if token_map is not None:
+    if not local_route:
         axd.sub(token_map)
         axd.sub(weight_map)
     axd.sub(output_ax)
+    if tokens <= 8 and __import__("os").environ.get("R50_FAST_VERIFY_MOE", "0") == "1":
+        return _verify_prefetched_expert_groups(
+            normed,
+            token_map,
+            weight_map,
+            accumulated,
+            w_gate,
+            w_scale_gate,
+            w_scale2_gate,
+            w_down,
+            w_scale_down,
+            w_scale2_down,
+            output_ax,
+            core,
+            cores,
+            banks=banks,
+        )
     return _prefill_routed_experts(
-        output_ax,
-        token_map if token_map is not None else None,
+        normed if output_ax.memory_type != ax.MemoryType.DDR else output_ax,
+        token_map,
         weight_map,
         accumulated,
         w_gate,
@@ -1713,8 +2193,6 @@ def moe_experts(
     router_dtype=ax.bf16,
     expert_start=0,
     expert_count=None,
-    valid_tokens=None,
-    private_map=None,
 ):
     """Run one decode token or complete 256-token FP4 prefill tiles."""
     assert ax.num_programs(0) == 4, "this kernel requires four cores"
@@ -1764,8 +2242,6 @@ def moe_experts(
             router_dtype=router_dtype,
             expert_start=expert_start,
             expert_count=expert_count,
-            valid_tokens=valid_tokens,
-            private_map=private_map,
         )
     normalized, residual = _prepare_decode_input(x, input_norm_w, norm_eps, banks=banks)
     selected_ids, route_weights = _route_decode_token(
@@ -1874,6 +2350,7 @@ def verify_moe(
     router_dtype=ax.bf16,
     expert_start=0,
     expert_count=None,
+    valid_tokens=None,
 ):
     """Multi-row (K+1) MoE: every hit expert's weights are read once per round.
 
@@ -1890,7 +2367,7 @@ def verify_moe(
     row_count = flat.shape[0] if rows is None else int(rows)
     assert row_count == flat.shape[0], (row_count, flat.shape)
     cores = ax.num_programs(0)
-    assert cores == 4 and row_count > 0 and row_count % cores == 0
+    assert cores == 4 and row_count > 0 and (row_count % cores == 0 or (row_count <= 8 and _os.environ.get("R50_LOCAL_ROUTE", "0") == "1"))
     return _prefill_moe(
         flat,
         shared_expert_gate,
@@ -1926,6 +2403,7 @@ def verify_moe(
         expert_start,
         expert_count,
         row_count,
+        valid_tokens=valid_tokens,
     )
 
 

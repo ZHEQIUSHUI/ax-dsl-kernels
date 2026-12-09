@@ -281,11 +281,20 @@ def _topk_blocks(q, pooled_cache, pos, rows, blocks, budget, tile, banks=None):
                         unroll_factor=1)
 
 
+
+def _sync_ddr_zero_i32(ddr_tensor, elem_width=16):
+    """Force a same-block cross-core wait on a published DDR tensor before a range."""
+    flat = ddr_tensor.reshape(-1, ddr_tensor.shape[-1])
+    sample = ax.dsl.load(flat[0:1, 0:elem_width])
+    zero_f32 = ax.dsl.zeros((1,), ax.fp32)
+    z = ax.dsl.mul(ax.dsl.cast(sample, dtype=ax.fp32), zero_f32, output_dtype=ax.fp32)
+    return ax.dsl.cast(ax.dsl.sum(z, dim=1, keepdim=False, output_dtype=ax.fp32), dtype=ax.int32).reshape(1)
+
 def indexer_select_value(
     q, raw_new, pooled_cache, cos_block, sin_block, positions,
     raw_cache, selected, w_k_norm, prefix_tokens,
     tile=SCORE_TILE, budget=BLOCK_TOPK, banks=None, cos_block_base=None,
-    clamp_idle_pool=False, valid_tokens=None,
+    clamp_idle_pool=False,
 ):
     """Write chunk keys, update pooled blocks and emit selected token ids.
 
@@ -332,24 +341,8 @@ def indexer_select_value(
               if cos_block_base.memory_type == ax.MemoryType.DDR
               else cos_block_base).reshape(1)
     )
-    if valid_tokens is None:
-        total_now = ax.dsl.add(
-            prefix, ax.dsl.full((1,), ax.int32, rows), output_dtype=ax.int32
-        )
-    else:
-        valid = (
-            ax.dsl.load(valid_tokens)
-            if valid_tokens.memory_type == ax.MemoryType.DDR
-            else valid_tokens
-        ).reshape(1)
-        # Tail pages carry up to 255 padding rows.  Only complete blocks formed by
-        # the real rows may enter the pooled cache, and padding rows must not
-        # overwrite live raw-cache cells.
-        valid = ax.dsl.minimum(
-            ax.dsl.maximum(valid, ax.dsl.zeros((1,), ax.int32), output_dtype=ax.int32),
-            ax.dsl.full((1,), ax.int32, rows), output_dtype=ax.int32,
-        )
-        total_now = ax.dsl.add(prefix, valid, output_dtype=ax.int32)
+    total_now = ax.dsl.add(prefix, ax.dsl.full((1,), ax.int32, rows),
+                           output_dtype=ax.int32)
     prefix_blocks = ax.dsl.div(
         prefix, ax.dsl.full((1,), ax.int32, COMPRESS),
         output_dtype=ax.int32, output_rounding=3, high_precision=True,
@@ -438,13 +431,6 @@ def indexer_select_value(
         # so a 256K decode never stages the full pooled rotary table.
         if clamp_idle_pool:
             offset_block = block_index
-        elif valid_tokens is not None:
-            # With the bank path the loop still runs ``per_core_blocks``
-            # iterations, but a tail chunk has fewer live blocks.  Extra
-            # iterations source the clamped last block; using the raw loop
-            # index here would pool it with the wrong rotary cells and then
-            # overwrite the last live destination via ``safe_slots``.
-            offset_block = local_base_block + source_index
         else:
             offset_block = local_base_block + local_index
         block_offset = ax.dsl.sub(
@@ -463,6 +449,10 @@ def indexer_select_value(
 
     pool_index = ax.dsl.zeros((1,), ax.int32)
     pool_zero = ax.dsl.zeros((1,), ax.int32)
+    if rows > 1:
+        pool_zero = ax.dsl.add(
+            pool_zero, _sync_ddr_zero_i32(raw_cache), output_dtype=ax.int32,
+        )
     pool_one_step = ax.dsl.full((1,), ax.int32, 1)
     pool_steps = (
         ax.dsl.full((1,), ax.int32, per_core_blocks) if banks else store_count
@@ -497,6 +487,10 @@ def indexer_select_value(
         )
     axd.pub(pooled_cache)
     axd.sub(pooled_cache)
+    if rows > 1:
+        blocks = ax.dsl.add(
+            blocks, _sync_ddr_zero_i32(pooled_cache), output_dtype=ax.int32,
+        )
 
     if has_rows:
         local_q = (
@@ -527,10 +521,6 @@ def indexer_select_value(
                 expand_stop - expand_start, blocks, budget,
             )
             target = selected[row_start + expand_start : row_start + expand_stop]
-            # Padding rows are never consumed by ``qsa_attention`` (KV writes
-            # and the raw cache are valid-masked above), so leave their ids
-            # unmasked.  Masking here requires a broadcast integer ``where``
-            # that the CRUN cycle model cannot schedule.
             if target.memory_type == ax.MemoryType.DDR:
                 ax.dsl.store(result, r=target)
             else:

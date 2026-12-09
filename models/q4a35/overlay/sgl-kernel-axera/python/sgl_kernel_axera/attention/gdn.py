@@ -32,24 +32,6 @@ from sgl_kernel_axera.attention.attn_utils import (
 GDN_MAX_SEQ_LEN = 256
 
 
-def _fresh_gate(tensor, scale):
-    """Select ``tensor`` when the runtime ``scale`` is nonzero, else zeros.
-
-    Multiplying a stale recurrent-state/history tile by a runtime zero
-    propagates NaN/inf from DDR (``0 * inf == NaN``).  ``where`` never uses the
-    discarded operand, so an inactive fresh page ignores stale contents.
-    """
-    if scale.memory_type == ax.MemoryType.DDR:
-        scale = ax.dsl.load(scale)
-    cond = ax.dsl.cast(scale, dtype=ax.uint8)
-    return ax.dsl.where(
-        cond.reshape(*([1] * len(tensor.shape))),
-        tensor,
-        ax.dsl.zeros((1,), tensor.dtype),
-        output_dtype=tensor.dtype,
-    )
-
-
 _REQUIRED_WEIGHTS = frozenset(
     {
         "input_norm_w",
@@ -284,35 +266,42 @@ def stateful_causal_depthwise_conv1d_silu(
     """Update history and return Conv/SiLU activation plus the next BF16 history."""
     batch, seq_len, channels = projected.shape
     state_len = conv_size - 1
-    conv_input = ax.dsl.create_tensor(
-        (batch, state_len + seq_len, channels),
-        projected.dtype,
-        name=f"{name_prefix}_conv_input",
-    )
-    # A zero-valued history load can be dropped by the one-pass scheduler in a
-    # fused graph, leaving the OCM staging tile with the previous phase's data.
-    # Materialize the zeros first; a real history load overwrites them.
-    ax.dsl.move(
-        ax.dsl.zeros(conv_input[:, :state_len, :].shape, projected.dtype),
-        r=conv_input[:, :state_len, :],
-    )
-    load_tile(x=state_in, r=conv_input[:, :state_len, :], banks=banks)
-    if history_scale is not None:
-        if history_scale.memory_type == ax.MemoryType.DDR:
-            history_scale = ax.dsl.load(history_scale)
-        if os.environ.get("Q38_GDN_FRESH_ZERO") == "1":
-            scaled_history = _fresh_gate(
-                conv_input[:, :state_len, :], history_scale,
+    if __import__("os").environ.get("R50_GDN_SSA_CONV", "0") == "1" or state_in.memory_type != ax.MemoryType.DDR:
+        hist = state_in if state_in.memory_type != ax.MemoryType.DDR else load_tile(x=state_in, banks=banks)
+        if history_scale is not None:
+            if history_scale.memory_type == ax.MemoryType.DDR:
+                history_scale = ax.dsl.load(history_scale)
+            hist = ax.dsl.mul(
+                hist,
+                history_scale.reshape(1, 1, 1),
+                output_dtype=projected.dtype,
             )
-        else:
+        conv_input = ax.dsl.concat(hist, projected, dim=1)
+    else:
+        conv_input = ax.dsl.create_tensor(
+            (batch, state_len + seq_len, channels),
+            projected.dtype,
+            name=f"{name_prefix}_conv_input",
+        )
+        # A zero-valued history load can be dropped by the one-pass scheduler in a
+        # fused graph, leaving the OCM staging tile with the previous phase's data.
+        # Materialize the zeros first; a real history load overwrites them.
+        ax.dsl.move(
+            ax.dsl.zeros(conv_input[:, :state_len, :].shape, projected.dtype),
+            r=conv_input[:, :state_len, :],
+        )
+        load_tile(x=state_in, r=conv_input[:, :state_len, :], banks=banks)
+        if history_scale is not None:
+            if history_scale.memory_type == ax.MemoryType.DDR:
+                history_scale = ax.dsl.load(history_scale)
             scaled_history = ax.dsl.mul(
                 conv_input[:, :state_len, :],
                 history_scale.reshape(1, 1, 1),
                 output_dtype=projected.dtype,
             )
-        ax.dsl.move(scaled_history, r=conv_input[:, :state_len, :])
-    # Conv consumes one contiguous history-plus-projection window.
-    ax.dsl.move(x=projected, r=conv_input[:, state_len:, :])
+            ax.dsl.move(scaled_history, r=conv_input[:, :state_len, :])
+        # Conv consumes one contiguous history-plus-projection window.
+        ax.dsl.move(x=projected, r=conv_input[:, state_len:, :])
 
     # Both PyTorch Conv1d checkpoints and DSL Conv use oldest-to-newest taps.
     # Keep their order when exposing the runtime rank-three filter.
@@ -334,6 +323,21 @@ def stateful_causal_depthwise_conv1d_silu(
             keepdim=False,
             output_dtype=projected.dtype,
         ).reshape(batch, 1, channels)
+
+    elif seq_len <= 8 and __import__("os").environ.get("R50_GDN_ELEMWISE_CONV", "0") == "1":
+        taps = ax.dsl.transpose(
+            load_tile(weight, banks=banks).reshape(channels, conv_size),
+            perm=(1, 0),
+        )
+        acc = None
+        for tap in range(conv_size):
+            prod = ax.dsl.mul(
+                conv_input[:, tap : tap + seq_len, :],
+                taps[tap : tap + 1, :].reshape(1, 1, channels),
+                output_dtype=ax.fp32,
+            )
+            acc = prod if acc is None else ax.dsl.add(acc, prod, output_dtype=ax.fp32)
+        conv_value = ax.dsl.cast(acc, dtype=projected.dtype)
 
     else:
         # History is already prepended: valid Conv emits exactly the S new rows.
@@ -361,20 +365,7 @@ def stateful_causal_depthwise_conv1d_silu(
         # The window starts at the real token count, including old history
         # when fewer than conv_size - 1 new tokens are valid.
         next_history = ax.dsl.index_select(conv_input.reshape(state_len + seq_len, channels), history_rows, dim=0)
-    if os.environ.get("Q38_GDN_STATE_SNAPSHOT") == "1":
-        history_snapshot = ax.dsl.create_tensor(
-            (1, state_len, channels), projected.dtype, ax.MemoryType.DDR,
-            name=f"{name_prefix}_next_history_ddr",
-        )
-        ax.dsl.store(next_history.reshape(1, state_len, channels), r=history_snapshot)
-        next_history = ax.dsl.load(history_snapshot).reshape(state_len, channels)
-    if (Q38_GDN_CONV_HISTORY_STORE == "store"
-            and seq_len == 1 and history_rows is None):
-        # Decode overwrites the whole history window, so this is not a sparse
-        # scatter.  Writing the slice directly avoids a cross-core
-        # read-modify-write of the shared conv-state row.
-        ax.dsl.store(next_history, r=state_out.reshape(state_len, channels))
-    else:
+    if not (history_rows_out is not None and __import__("os").environ.get("R50_SKIP_CONV_STATE_OUT", "0") == "1"):
         scatter_rows(
             next_history,
             rows,
@@ -388,13 +379,17 @@ def stateful_causal_depthwise_conv1d_silu(
         # pre-conv inputs up to and including row i).  Store every prefix so
         # the host can keep the snapshot of the accepted prefix without a
         # weight re-read.
-        for i in range(seq_len):
-            ax.dsl.store(
-                conv_input[:, i + 1 : i + 1 + state_len, :].reshape(
-                    1, batch, state_len, channels
-                ),
-                r=history_rows_out[i : i + 1],
+        hist_slices = [
+            conv_input[:, i + 1 : i + 1 + state_len, :].reshape(
+                1, batch, state_len, channels
             )
+            for i in range(seq_len)
+        ]
+        hist_cat = hist_slices[0] if seq_len == 1 else ax.dsl.concat(*hist_slices, dim=0)
+        if history_rows_out.memory_type != ax.MemoryType.DDR:
+            ax.dsl.move(hist_cat, r=history_rows_out)
+        else:
+            ax.dsl.store(hist_cat, r=history_rows_out)
 
     # silu: [B,S,C] BF16 -> [B,S,C] BF16, after Conv output rounding.
     # silu: conv_value conv_value.shape/projected.dtype -> conv_value.shape/projected.dtype.
@@ -595,11 +590,13 @@ def store_row_parallel_o_proj_residual_nmc(
                 slice_fc_scale(w_o_scale, slice(None), slice_ic, w_o.shape[1]),
                 banks=banks,
             )
+    no_nmc_add = __import__("os").environ.get("R50_GDN_NO_NMC_ADD", "0") == "1"
     for reduction_round in range(core_num):
         hidden_start = ((reduction_round + core_id) * hidden_per_core) % hidden
         for oc_slice in oc_slices:
             slice_hidden = slice(hidden_start + oc_slice.start, hidden_start + oc_slice.stop)
             output_width = oc_slice.stop - oc_slice.start
+            oc_acc = None
             for local_ic_slice in ic_slices:
                 global_ic_slice = slice(
                     slice_ic.start + local_ic_slice.start,
@@ -632,27 +629,29 @@ def store_row_parallel_o_proj_residual_nmc(
                             2,
                         )
                     )
-                # matmul: input_fc[:, local_ic_slice] input_fc[:, local_ic_slice].shape/input_fc[:,
-                # local_ic_slice].dtype, load_tile(w_o[slice_hidden, global_ic_slice], banks=banks)
-                # w_o[slice_hidden, global_ic_slice].shape/w_o[slice_hidden, global_ic_slice].dtype,
-                # w_o_scale_value w_o_scale_value.shape/w_o_scale_value.dtype, scale2
-                # w_o_scale2.shape/w_o_scale2.dtype -> matmul(input_fc[:, local_ic_slice].shape,
-                # w_o[slice_hidden, global_ic_slice].shape)/residual_out.dtype.
                 projected = ax.dsl.matmul(
                     input_fc[:, local_ic_slice],
                     load_tile(w_o[slice_hidden, global_ic_slice], banks=banks),
                     w_scale=w_o_scale_value,
                     w_scale2=scale2,
                     transposed=True,
-                    output_dtype=residual_out.dtype,
+                    output_dtype=ax.fp32 if no_nmc_add else residual_out.dtype,
                 ).reshape(batch, tile_seq_len, output_width)
-                # move (NMC add): projected [batch, tile_seq_len, output_width]/residual_out.dtype
-                # -> accumulator[:, :, slice_hidden].shape/accumulator[:, :, slice_hidden].dtype.
-                ax.dsl.move(
-                    x=projected,
-                    r=accumulator[:, :, slice_hidden],
-                    op="add",
+                if no_nmc_add:
+                    oc_acc = projected if oc_acc is None else ax.dsl.add(oc_acc, projected, output_dtype=ax.fp32)
+                else:
+                    ax.dsl.move(
+                        x=projected,
+                        r=accumulator[:, :, slice_hidden],
+                        op="add",
+                    )
+            if no_nmc_add:
+                updated = ax.dsl.add(
+                    accumulator[:, :, slice_hidden],
+                    oc_acc,
+                    output_dtype=residual_out.dtype,
                 )
+                ax.dsl.move(x=updated, r=accumulator[:, :, slice_hidden])
         # The next core must consume this round's completed partial sum.
         axd.pub(accumulator)
         axd.sub(accumulator)
@@ -855,27 +854,36 @@ def project_normed_inputs_scaled_waves(
                 _, next_slice, source_weight, source_scale, _ = owners[owner_index + 1]
                 next_weight = load_tile(source_weight[next_slice, :], banks=banks)
                 next_scale = load_tile(slice_wave_scale(source_scale, next_slice, slice(None)), banks=banks)
+            no_wave_add = __import__("os").environ.get("R50_GDN_NO_WAVE_ADD", "0") == "1"
+            wave_acc = None
             for wave_index, input_slice in enumerate(ic_tiles):
                 group_slice = slice(
                     input_slice.start // scale_group_size,
                     input_slice.stop // scale_group_size,
                 )
-                # matmul: x_rows[:, input_slice] [x_scaled.shape_size // (original_shape[-1]),
-                # len(input_slice)]/x_scaled.dtype, weight[:, input_slice] weight[:,
-                # input_slice].shape/weight[:, input_slice].dtype, slice_wave_scale(scale,
-                # slice(None), group_slice) slice_wave_scale(scale, slice(None),
-                # group_slice).shape/slice_wave_scale(scale, slice(None), group_slice).dtype, scale2
-                # scale2.shape/scale2.dtype -> [x_rows.shape[0], len(output_slice)]/x_scaled.dtype.
-                ax.dsl.matmul(
-                    x_rows[:, input_slice],
-                    weight[:, input_slice],
-                    w_scale=slice_wave_scale(scale, slice(None), group_slice),
-                    w_scale2=scale2,
-                    transposed=True,
-                    output_dtype=x_scaled.dtype,
-                    r=raw[:, output_slice],
-                    output_add_assign=wave_index > 0,
-                )
+                if no_wave_add:
+                    part = ax.dsl.matmul(
+                        x_rows[:, input_slice],
+                        weight[:, input_slice],
+                        w_scale=slice_wave_scale(scale, slice(None), group_slice),
+                        w_scale2=scale2,
+                        transposed=True,
+                        output_dtype=ax.fp32,
+                    )
+                    wave_acc = part if wave_acc is None else ax.dsl.add(wave_acc, part, output_dtype=ax.fp32)
+                else:
+                    ax.dsl.matmul(
+                        x_rows[:, input_slice],
+                        weight[:, input_slice],
+                        w_scale=slice_wave_scale(scale, slice(None), group_slice),
+                        w_scale2=scale2,
+                        transposed=True,
+                        output_dtype=x_scaled.dtype,
+                        r=raw[:, output_slice],
+                        output_add_assign=wave_index > 0,
+                    )
+            if no_wave_add:
+                ax.dsl.cast(wave_acc, dtype=x_scaled.dtype, r=raw[:, output_slice])
             weight, scale = next_weight, next_scale
     else:
         # Two pending IC waves already retain the complete payload. Load bounded
@@ -1183,8 +1191,6 @@ def _sigmoid_exp(x, dtype):
     the same op is correct standalone.  Build it from exp/div so the generic
     elementwise path is used.
     """
-    if os.environ.get("Q38_R43_NATIVE_SIGMOID") == "1":
-        return ax.dsl.sigmoid(x, output_dtype=dtype)
     neg = ax.dsl.mul(x, ax.dsl.full((1,), ax.fp32, -1.0), output_dtype=ax.fp32)
     e = ax.dsl.exp(neg, output_dtype=ax.fp32)
     one = ax.dsl.full((1,), ax.fp32, 1.0)
@@ -1295,7 +1301,6 @@ def chunk_prefix_sum_fp32(x, chunk_size, name):
 
 def small_matmul_fp32(x, y):
     """Multiply FP32 matrices with bounded scratch and balanced accumulation."""
-    import os
     assert x.shape[:-2] == y.shape[:-2]
     rows, reduction = x.shape[-2:]
     assert y.shape[-2] == reduction
@@ -1315,9 +1320,8 @@ def small_matmul_fp32(x, y):
     # [*B,M,Kt,1] FP32 * [*B,1,Kt,N] FP32 -> [*B,M,Kt,N] FP32.
     # Bound the reduction scratch; independent partials can use different TENGs.
     partials = []
-    step = int(os.environ.get("Q38_R43_SMALL_K", "4"))
-    for start in range(0, reduction, step):
-        stop = min(start + step, reduction)
+    for start in range(0, reduction, 4):
+        stop = min(start + 4, reduction)
         width = stop - start
         # mul: reshape result [*x.shape[:-2], rows, width, 1]/FP32, reshape result [*y.shape[:-2], 1, width,
         # columns]/FP32 -> [broadcast(*x.shape[:-2], *y.shape[:-2]), rows, width, columns]/FP32.
@@ -1418,38 +1422,6 @@ def inverse_unit_lower_recursive(negative_lower, name_prefix):
 
     inverse = inverse_unit_lower_blocks(matrix, name_prefix)
     return inverse[:, :size, :size].reshape(*batch_shape, size, size)
-
-
-def neumann_inverse_unit_lower(negative_lower, name_prefix):
-    """BF16 finite Neumann series for ``(I-N)^-1`` on the CONV MatMul path.
-
-    Port of upstream ``qwen_gdn_utils._exact_inverse_unit_lower``.  Strict
-    triangularity gives ``N**C = 0``, so the inverse is the exact finite
-    series ``I + N + ... + N**(C-1)``.  Series doubling uses log2(C) BF16
-    MatMuls instead of the FP32 recursive block inverse's TENG mul/sum.
-    """
-    chunk_len = negative_lower.shape[-1]
-    assert negative_lower.shape[-2:] == (chunk_len, chunk_len)
-    assert chunk_len & (chunk_len - 1) == 0
-    identity = ax.dsl.from_numpy(
-        np.eye(chunk_len, dtype=np.float32).astype(ml_dtypes.bfloat16),
-        prefix=f"{name_prefix}_identity",
-    )
-    series = identity
-    power = negative_lower
-    span = 1
-    while span < chunk_len:
-        series = ax.dsl.add(
-            series,
-            ax.dsl.matmul(power, series, output_dtype=negative_lower.dtype),
-            output_dtype=negative_lower.dtype,
-        )
-        span *= 2
-        if span < chunk_len:
-            power = ax.dsl.matmul(
-                power, power, output_dtype=negative_lower.dtype,
-            )
-    return series
 
 
 def gdn_stable_chunk(
@@ -1627,24 +1599,12 @@ GDN_PREFILL_TILE_SIZE = 256
 GDN_BASELINE_CHUNK_SIZE = 32
 # Keep production-size unscaled pre-projection tiles within the OCM budget.
 GDN_PRE_PROJECTION_TILE_WIDTH = 256
-
-# Decode conv history is exactly ``conv_size - 1`` rows and the current token
-# overwrites all of them.  The release uses select_scatter with an implicit
-# read-modify-write on a four-core-shared state slice; on AX8860 that lets the
-# last core's whole-slice writeback clobber another core's columns.  The r46 J
-# control replaces it with a plain row store, which is value-identical for
-# decode but has no read-modify-write.  Default keeps the release behaviour.
-Q38_GDN_CONV_HISTORY_STORE = os.environ.get(
-    "Q38_GDN_CONV_HISTORY_STORE", "scatter"
-)
 # BF16 pre-projection weights stage 2 MiB per 256-OC full-IC tile. 1024-IC
 # waves keep the double-buffered staging footprint below that single tile.
 GDN_PRE_PROJECTION_IC_TILE_WIDTH = 1024
 # Baseline and optimized packed projection tiles are selected by sequence length
 # at the GDN wrapper boundary so decode-only tuning does not affect prefill.
-GDN_NVFP4_BASELINE_PROJECTION_TILE_WIDTH = int(
-    os.getenv("Q38_FP8_DEC_OC_TILE", "256")
-)
+GDN_NVFP4_BASELINE_PROJECTION_TILE_WIDTH = 256
 GDN_NVFP4_PROJECTION_TILE_WIDTH = 1024
 # FP8 weights are one byte per element, so the 27B V projection shard
 # (1536 rows x 5120 at four cores) is 7.5 MiB: a single staged load
@@ -1660,7 +1620,7 @@ GDN_MXFP8_IC_TILE_WIDTH = 256
 # Decode has a single token, so larger waves trade compute overlap for fewer
 # MatMul/wave boundaries.  1024-IC overflows the 7 MiB shared OCM in the full
 # dec_gdn role (pair staging + QSA/HC/PLE), so cap it at 512.
-GDN_MXFP8_DECODE_IC_TILE_WIDTH = int(os.getenv("Q38_FP8_DEC_IC_TILE", "512"))
+GDN_MXFP8_DECODE_IC_TILE_WIDTH = 512
 # MXFP4 stages four bits per weight. The selected prefill path uses a 512-IC wave
 # with one 1024-OC owner per projection; decode retains its separately tuned width.
 GDN_MXFP4_IC_TILE_WIDTH = 1024
@@ -1774,11 +1734,6 @@ def _gdn_output_gate(z, output_gate, dtype):
     if output_gate == "silu":
         return ax.dsl.silu(z, output_dtype=dtype)
     if output_gate == "sigmoid":
-        # Prefill does not hit the fused decode-graph sigmoid miscompile, so it
-        # can use the single native TENG sigmoid instead of exp+div.  The
-        # exp/div fallback stays the default for decode.
-        if os.environ.get("Q38_GDN_NATIVE_SIGMOID") == "1":
-            return ax.dsl.sigmoid(z, output_dtype=dtype)
         return _sigmoid_exp(z, dtype)
     raise ValueError(f"unsupported GDN output gate {output_gate!r}")
 
@@ -1848,6 +1803,10 @@ def gdn_prefill_impl(
     q_conv_rows_out=None,
     k_conv_rows_out=None,
     v_conv_rows_out=None,
+    direct_state_bank=None,
+    direct_state_layer_idx=None,
+    direct_row_state_banks=None,
+    name_suffix="",
 ):
     """GDN prefill attention sublayer; post-attention LayerNorm belongs to MLP."""
     core_id = ax.program_id(0) if core_id is None else core_id
@@ -2063,39 +2022,67 @@ def gdn_prefill_impl(
             banks=banks,
         )
 
-    q, q_history = stateful_causal_depthwise_conv1d_silu(
-        q_projected,
-        w_q_conv[slice_key, :],
-        q_conv_state_in[:, :, slice_key],
-        q_conv_state_out[:, :, slice_key],
-        conv_size,
-        "gdn_prefill_q",
-        banks=banks,
-        history_rows=history_rows,
-        history_scale=prior_state_scale,
-        history_rows_out=None if q_conv_rows_out is None else q_conv_rows_out[:, :, :, slice_key],
-    )
-    q = q.reshape(batch, seq_len, key_heads_per_core, key_dim)
-    k, k_history = stateful_causal_depthwise_conv1d_silu(
-        k_projected,
-        w_k_conv[slice_key, :],
-        k_conv_state_in[:, :, slice_key],
-        k_conv_state_out[:, :, slice_key],
-        conv_size,
-        "gdn_prefill_k",
-        banks=banks,
-        history_rows=history_rows,
-        history_scale=prior_state_scale,
-        history_rows_out=None if k_conv_rows_out is None else k_conv_rows_out[:, :, :, slice_key],
-    )
-    k = k.reshape(batch, seq_len, key_heads_per_core, key_dim)
+    if __import__("os").environ.get("R50_GDN_K_FIRST", "0") == "1":
+        k, k_history = stateful_causal_depthwise_conv1d_silu(
+            k_projected,
+            w_k_conv[slice_key, :],
+            k_conv_state_in[:, :, slice_key],
+            k_conv_state_out[:, :, slice_key],
+            conv_size,
+            f"gdn_prefill_k{name_suffix}",
+            banks=banks,
+            history_rows=history_rows,
+            history_scale=prior_state_scale,
+            history_rows_out=None if k_conv_rows_out is None else k_conv_rows_out[:, :, :, slice_key],
+        )
+        k = k.reshape(batch, seq_len, key_heads_per_core, key_dim)
+        q, q_history = stateful_causal_depthwise_conv1d_silu(
+            q_projected,
+            w_q_conv[slice_key, :],
+            q_conv_state_in[:, :, slice_key],
+            q_conv_state_out[:, :, slice_key],
+            conv_size,
+            f"gdn_prefill_q{name_suffix}",
+            banks=banks,
+            history_rows=history_rows,
+            history_scale=prior_state_scale,
+            history_rows_out=None if q_conv_rows_out is None else q_conv_rows_out[:, :, :, slice_key],
+        )
+        q = q.reshape(batch, seq_len, key_heads_per_core, key_dim)
+    else:
+        q, q_history = stateful_causal_depthwise_conv1d_silu(
+            q_projected,
+            w_q_conv[slice_key, :],
+            q_conv_state_in[:, :, slice_key],
+            q_conv_state_out[:, :, slice_key],
+            conv_size,
+            f"gdn_prefill_q{name_suffix}",
+            banks=banks,
+            history_rows=history_rows,
+            history_scale=prior_state_scale,
+            history_rows_out=None if q_conv_rows_out is None else q_conv_rows_out[:, :, :, slice_key],
+        )
+        q = q.reshape(batch, seq_len, key_heads_per_core, key_dim)
+        k, k_history = stateful_causal_depthwise_conv1d_silu(
+            k_projected,
+            w_k_conv[slice_key, :],
+            k_conv_state_in[:, :, slice_key],
+            k_conv_state_out[:, :, slice_key],
+            conv_size,
+            f"gdn_prefill_k{name_suffix}",
+            banks=banks,
+            history_rows=history_rows,
+            history_scale=prior_state_scale,
+            history_rows_out=None if k_conv_rows_out is None else k_conv_rows_out[:, :, :, slice_key],
+        )
+        k = k.reshape(batch, seq_len, key_heads_per_core, key_dim)
     v, v_history = stateful_causal_depthwise_conv1d_silu(
         v_projected,
         w_v_conv[slice_value, :],
         v_conv_state_in[:, :, slice_value],
         v_conv_state_out[:, :, slice_value],
         conv_size,
-        "gdn_prefill_v",
+        f"gdn_prefill_v{name_suffix}",
         banks=banks,
         history_rows=history_rows,
         history_scale=prior_state_scale,
@@ -2143,7 +2130,10 @@ def gdn_prefill_impl(
         # where: mask [1, seq_len, 1]/keep.dtype, g_all g_all.shape/g_all.dtype, zeros result [1]/FP32 ->
         # g_all.shape/FP32.
         g_all = ax.dsl.where(mask, g_all, ax.dsl.zeros((1,), ax.fp32), output_dtype=ax.fp32)
-    prefix_g_all = chunk_prefix_sum_fp32(g_all, chunk_size, "gdn_prefill_prefix_g")
+    if chunk_size == 1:
+        prefix_g_all = g_all
+    else:
+        prefix_g_all = chunk_prefix_sum_fp32(g_all, chunk_size, "gdn_prefill_prefix_g")
     # The batched solve and recurrent chunks share one head-major layout.
     q_heads = ax.dsl.transpose(q, perm=(0, 2, 1, 3)).reshape(key_heads_per_core, 1, seq_len, key_dim)
     k_heads = ax.dsl.transpose(k, perm=(0, 2, 1, 3)).reshape(key_heads_per_core, 1, seq_len, key_dim)
@@ -2205,85 +2195,39 @@ def gdn_prefill_impl(
             lower_mask,
             output_dtype=ax.fp32,
         )
-        if os.environ.get("Q38_R43_SOLVER") == "neumann":
-            # BF16 WY/Neumann solve: k_beta @ k^T, then log2(C) BF16 MatMuls.
-            # The key head is broadcast to its mapped value heads so beta can
-            # scale the correlation rows before the solve.
-            keys_v = ax.dsl.expand(
-                k_heads,
-                shape=(key_heads_per_core, value_heads_per_key, seq_len, key_dim),
-            ).reshape(value_heads_per_core * chunk_count, chunk_size, key_dim)
-            k_beta_v = ax.dsl.mul(
-                keys_v,
-                beta_heads.reshape(
-                    value_heads_per_core, chunk_count, chunk_size, 1
-                ).reshape(value_heads_per_core * chunk_count, chunk_size, 1),
-                output_dtype=x.dtype,
-            )
-            lower = ax.dsl.matmul(
-                k_beta_v, keys_v, transposed=True, output_dtype=x.dtype,
-            )
-            decay_flat = ax.dsl.cast(prepared_decay, dtype=x.dtype).reshape(
-                value_heads_per_core * chunk_count, chunk_size, chunk_size
-            )
-            lower = ax.dsl.mul(lower, decay_flat, output_dtype=x.dtype)
-            negative_lower = ax.dsl.mul(
-                lower, negative_mask, output_dtype=x.dtype,
-            )
-            prepared_inverse = neumann_inverse_unit_lower(
-                negative_lower, "gdn_prefill_batched_solve",
-            ).reshape(
-                value_heads_per_core, chunk_count, chunk_size, chunk_size
-            )
-        else:
-            # mul: one KK correlation per key head broadcasts over its value heads.
-            # mul: reshape result [key_heads_per_core, 1, chunk_count, chunk_size, chunk_size]/FP32, reshape
-            # result [key_heads_per_core, value_heads_per_key, chunk_count, chunk_size, 1]/beta_all.dtype ->
-            # [key_heads_per_core, value_heads_per_key, chunk_count, chunk_size, chunk_size]/FP32.
-            lower = ax.dsl.mul(
-                correlations.reshape(key_heads_per_core, 1, chunk_count, chunk_size, chunk_size),
-                beta_heads.reshape(key_heads_per_core, value_heads_per_key, chunk_count, chunk_size, 1),
-                output_dtype=ax.fp32,
-            ).reshape(value_heads_per_core, chunk_count, chunk_size, chunk_size)
-            # mul: lower [value_heads_per_core, chunk_count, chunk_size, chunk_size]/FP32, prepared_decay
-            # prepared_decay.shape/FP32 -> broadcast([value_heads_per_core, chunk_count, chunk_size,
-            # chunk_size], prepared_decay.shape)/FP32.
-            lower = ax.dsl.mul(lower, prepared_decay, output_dtype=ax.fp32)
-            # mul: lower broadcast([value_heads_per_core, chunk_count, chunk_size, chunk_size],
-            # prepared_decay.shape)/FP32, negative_mask (-np.tril(np.ones((chunk_size, chunk_size),
-            # dtype=np.float32), k=-1)).astype(ml_dtypes.bfloat16).shape/negative_mask.dtype ->
-            # broadcast(broadcast([value_heads_per_core, chunk_count, chunk_size, chunk_size],
-            # prepared_decay.shape), (-np.tril(np.ones((chunk_size, chunk_size), dtype=np.float32),
-            # k=-1)).astype(ml_dtypes.bfloat16).shape)/FP32.
-            negative_lower = ax.dsl.mul(lower, negative_mask, output_dtype=ax.fp32)
-            # The solve stays FP32 until the NNCore input boundary.
-            # cast: inverse_unit_lower_recursive(negative_lower, 'gdn_prefill_batched_solve')
-            # negative_lower.shape/FP32 -> negative_lower.shape/x.dtype.
-            prepared_inverse = ax.dsl.cast(
-                inverse_unit_lower_recursive(negative_lower, "gdn_prefill_batched_solve"),
-                dtype=x.dtype,
-            )
+        # mul: one KK correlation per key head broadcasts over its value heads.
+        # mul: reshape result [key_heads_per_core, 1, chunk_count, chunk_size, chunk_size]/FP32, reshape
+        # result [key_heads_per_core, value_heads_per_key, chunk_count, chunk_size, 1]/beta_all.dtype ->
+        # [key_heads_per_core, value_heads_per_key, chunk_count, chunk_size, chunk_size]/FP32.
+        lower = ax.dsl.mul(
+            correlations.reshape(key_heads_per_core, 1, chunk_count, chunk_size, chunk_size),
+            beta_heads.reshape(key_heads_per_core, value_heads_per_key, chunk_count, chunk_size, 1),
+            output_dtype=ax.fp32,
+        ).reshape(value_heads_per_core, chunk_count, chunk_size, chunk_size)
+        # mul: lower [value_heads_per_core, chunk_count, chunk_size, chunk_size]/FP32, prepared_decay
+        # prepared_decay.shape/FP32 -> broadcast([value_heads_per_core, chunk_count, chunk_size,
+        # chunk_size], prepared_decay.shape)/FP32.
+        lower = ax.dsl.mul(lower, prepared_decay, output_dtype=ax.fp32)
+        # mul: lower broadcast([value_heads_per_core, chunk_count, chunk_size, chunk_size],
+        # prepared_decay.shape)/FP32, negative_mask (-np.tril(np.ones((chunk_size, chunk_size),
+        # dtype=np.float32), k=-1)).astype(ml_dtypes.bfloat16).shape/negative_mask.dtype ->
+        # broadcast(broadcast([value_heads_per_core, chunk_count, chunk_size, chunk_size],
+        # prepared_decay.shape), (-np.tril(np.ones((chunk_size, chunk_size), dtype=np.float32),
+        # k=-1)).astype(ml_dtypes.bfloat16).shape)/FP32.
+        negative_lower = ax.dsl.mul(lower, negative_mask, output_dtype=ax.fp32)
+        # The solve stays FP32 until the NNCore input boundary.
+        # cast: inverse_unit_lower_recursive(negative_lower, 'gdn_prefill_batched_solve')
+        # negative_lower.shape/FP32 -> negative_lower.shape/x.dtype.
+        prepared_inverse = ax.dsl.cast(
+            inverse_unit_lower_recursive(negative_lower, "gdn_prefill_batched_solve"),
+            dtype=x.dtype,
+        )
 
     gdn_output = ax.dsl.create_tensor(
         (batch, seq_len, value_heads_per_core, value_dim),
         x.dtype,
         name="gdn_prefill_core_output",
     )
-    single_state_store = (
-        os.environ.get("Q38_GDN_STATE_SINGLE_STORE") == "1"
-        and state_rows_out is None
-        and checkpoint_state is None
-    )
-    state_store_stage = None
-    if single_state_store:
-        # Board-only hazard: two instances of the state scatter in one graph
-        # corrupt the second instance.  Stage every head group in private DDR
-        # and issue one final store instead.
-        state_store_stage = ax.dsl.create_tensor(
-            (1, value_heads_per_core, key_dim, value_dim), ax.fp32,
-            ax.MemoryType.DDR,
-            name=f"gdn_prefill_state_stage_v{value_head_start}_c{chunk_size}",
-        )
 
     # Keep projection GEMMs large, then interleave independent four-value-head
     # recurrent chains so one chain's TENG work can overlap another's CONV work.
@@ -2294,15 +2238,48 @@ def gdn_prefill_impl(
         value_heads_per_core, seq_len, key_dim
     )
     solver_masks = {}
-    head_group = int(os.environ.get("Q38_R43_HEAD_GROUP", "4"))
-    for head_start in range(0, value_heads_per_core, head_group):
-        head_stop = min(head_start + head_group, value_heads_per_core)
+    head_step = value_heads_per_core if (chunk_size == 1 and __import__("os").environ.get("R50_FAST_GDN_H8", "0") == "1") else 4
+    for head_start in range(0, value_heads_per_core, head_step):
+        head_stop = min(head_start + head_step, value_heads_per_core)
         head_count = head_stop - head_start
         head_slice = slice(head_start, head_stop)
         global_heads = slice(value_head_start + head_start, value_head_start + head_stop)
         row_state_list = []
-        # load: owned [1,Ht,K,V] FP32 DDR -> [Ht,K,V] FP32 OCM.
-        states = load_tile(state_in[:, global_heads, :, :], banks=banks).reshape(head_count, key_dim, value_dim)
+        use_direct_state = direct_state_bank is not None and direct_state_layer_idx is not None
+        if use_direct_state:
+            chunks_per_layer = value_heads // head_count
+            chunk_elem = head_count * key_dim * value_dim
+            global_chunk_offset = (value_head_start + head_start) // head_count
+            total_chunks = direct_state_bank.shape[0] * chunks_per_layer
+            flat_state_in = direct_state_bank.reshape(total_chunks, chunk_elem)
+            if isinstance(direct_state_layer_idx, int):
+                direct_slot_i = direct_state_layer_idx * chunks_per_layer + global_chunk_offset
+                direct_slot = None
+                states = ax.dsl.load(
+                    flat_state_in[direct_slot_i : direct_slot_i + 1]
+                ).reshape(head_count, key_dim, value_dim)
+            else:
+                direct_slot_i = None
+                layer_i = (
+                    ax.dsl.load(direct_state_layer_idx)
+                    if direct_state_layer_idx.memory_type == ax.MemoryType.DDR
+                    else direct_state_layer_idx
+                )
+                direct_slot = ax.dsl.add(
+                    ax.dsl.mul(
+                        layer_i,
+                        ax.dsl.full((1,), ax.int32, chunks_per_layer),
+                        output_dtype=ax.int32,
+                    ),
+                    ax.dsl.full((1,), ax.int32, global_chunk_offset),
+                    output_dtype=ax.int32,
+                )
+                states = ax.dsl.index_select(
+                    flat_state_in, direct_slot, dim=0
+                ).reshape(head_count, key_dim, value_dim)
+        else:
+            # load: owned [1,Ht,K,V] FP32 DDR -> [Ht,K,V] FP32 OCM.
+            states = load_tile(state_in[:, global_heads, :, :], banks=banks).reshape(head_count, key_dim, value_dim)
         if prior_state_scale is not None:
             # In a prefill graph the same launch accepts a fresh prompt
             # (prefix == 0) and a continuation page (prefix > 0).  Gate the
@@ -2310,14 +2287,11 @@ def gdn_prefill_impl(
             # ``fresh_prefill`` into the graph.  The state is zeroed by the
             # caller for a fresh request; this mask also protects against a
             # stale staging tile if the zero load is elided by the scheduler.
-            if os.environ.get("Q38_GDN_FRESH_ZERO") == "1":
-                states = _fresh_gate(states, prior_state_scale)
-            else:
-                states = ax.dsl.mul(
-                    states,
-                    prior_state_scale.reshape(1, 1, 1),
-                    output_dtype=ax.fp32,
-                )
+            states = ax.dsl.mul(
+                states,
+                prior_state_scale.reshape(1, 1, 1),
+                output_dtype=ax.fp32,
+            )
         for chunk_start in range(0, seq_len, chunk_size):
             chunk_stop = min(chunk_start + chunk_size, seq_len)
             chunk_len = chunk_stop - chunk_start
@@ -2330,54 +2304,80 @@ def gdn_prefill_impl(
             beta = beta_heads[head_slice, chunk_slice, :]
             lower_mask = None
             negative_strict_lower_mask = None
-            if prepared_inverse is None:
-                if chunk_len not in solver_masks:
-                    solver_masks[chunk_len] = (
-                        ax.dsl.from_numpy(
-                            np.tril(np.ones((chunk_len, chunk_len), dtype=np.float32)).astype(ml_dtypes.bfloat16),
-                            prefix=f"gdn_prefill_c{chunk_len}_lower_mask_shared",
+            if chunk_size == 1 and chunk_len == 1 and __import__("os").environ.get("R50_FAST_GDN_VERIFY", "1") == "1":
+                output_tile, states = gdn_recurrent_step(
+                    q_tile,
+                    k_tile,
+                    v_tile,
+                    prefix_g,
+                    beta,
+                    states,
+                    x.dtype,
+                )
+            else:
+                if prepared_inverse is None:
+                    if chunk_len not in solver_masks:
+                        solver_masks[chunk_len] = (
+                            ax.dsl.from_numpy(
+                                np.tril(np.ones((chunk_len, chunk_len), dtype=np.float32)).astype(ml_dtypes.bfloat16),
+                                prefix=f"gdn_prefill_c{chunk_len}_lower_mask_shared",
+                            ),
+                            ax.dsl.from_numpy(
+                                (
+                                    -np.tril(
+                                        np.ones((chunk_len, chunk_len), dtype=np.float32),
+                                        k=-1,
+                                    )
+                                ).astype(ml_dtypes.bfloat16),
+                                prefix=f"gdn_prefill_c{chunk_len}_negative_strict_lower_mask_shared",
+                            ),
+                        )
+                    lower_mask, negative_strict_lower_mask = solver_masks[chunk_len]
+                prepared_solver = None
+                if prepared_inverse is not None:
+                    chunk_index = chunk_start // chunk_size
+                    prepared_solver = (
+                        prepared_inverse[head_slice, chunk_index : chunk_index + 1, :, :].reshape(
+                            head_count, chunk_len, chunk_len
                         ),
-                        ax.dsl.from_numpy(
-                            (
-                                -np.tril(
-                                    np.ones((chunk_len, chunk_len), dtype=np.float32),
-                                    k=-1,
-                                )
-                            ).astype(ml_dtypes.bfloat16),
-                            prefix=f"gdn_prefill_c{chunk_len}_negative_strict_lower_mask_shared",
+                        prepared_decay[head_slice, chunk_index : chunk_index + 1, :, :].reshape(
+                            head_count, chunk_len, chunk_len
                         ),
                     )
-                lower_mask, negative_strict_lower_mask = solver_masks[chunk_len]
-            prepared_solver = None
-            if prepared_inverse is not None:
-                chunk_index = chunk_start // chunk_size
-                prepared_solver = (
-                    prepared_inverse[head_slice, chunk_index : chunk_index + 1, :, :].reshape(
-                        head_count, chunk_len, chunk_len
-                    ),
-                    prepared_decay[head_slice, chunk_index : chunk_index + 1, :, :].reshape(
-                        head_count, chunk_len, chunk_len
+                output_tile, states = gdn_stable_chunk(
+                    q_tile,
+                    k_tile,
+                    v_tile,
+                    beta,
+                    states,
+                    prefix_g,
+                    exp_prefix_g,
+                    f"gdn_prefill_h{head_start}_c{chunk_start}",
+                    lower_mask=lower_mask,
+                    negative_strict_lower_mask=negative_strict_lower_mask,
+                    prepared_solver=prepared_solver,
+                    skip_state_output=(
+                        prior_state_scale is None
+                        and fresh_prefill
+                        and chunk_start == 0
                     ),
                 )
-            output_tile, states = gdn_stable_chunk(
-                q_tile,
-                k_tile,
-                v_tile,
-                beta,
-                states,
-                prefix_g,
-                exp_prefix_g,
-                f"gdn_prefill_h{head_start}_c{chunk_start}",
-                lower_mask=lower_mask,
-                negative_strict_lower_mask=negative_strict_lower_mask,
-                prepared_solver=prepared_solver,
-                skip_state_output=(
-                    prior_state_scale is None
-                    and fresh_prefill
-                    and chunk_start == 0
-                ),
-            )
-            if state_rows_out is not None:
+            if direct_row_state_banks is not None and use_direct_state:
+                assert chunk_size == 1 and chunk_len == 1
+                rb_out = direct_row_state_banks[chunk_start].reshape(total_chunks, chunk_elem)
+                if direct_slot_i is not None:
+                    ax.dsl.store(
+                        states.reshape(1, chunk_elem),
+                        r=rb_out[direct_slot_i : direct_slot_i + 1],
+                    )
+                else:
+                    ax.dsl.select_scatter(
+                        states.reshape(1, chunk_elem),
+                        direct_slot,
+                        dim=0,
+                        r=rb_out,
+                    )
+            elif state_rows_out is not None:
                 # Running state after exactly ``chunk_start + chunk_len``
                 # tokens.  ``chunk_size == 1`` in verify, so row i is the
                 # state after i+1 tokens.
@@ -2392,47 +2392,25 @@ def gdn_prefill_impl(
             )
         # store: final [Ht,K,V] FP32 -> the same owned DDR state slice.
         completed_state = states.reshape(1, head_count, key_dim, value_dim)
-        if single_state_store:
-            ax.dsl.store(
-                completed_state,
-                r=state_store_stage[:, head_start:head_stop],
-            )
-            completed_state = None
-        elif os.environ.get("Q38_GDN_STATE_SNAPSHOT") == "1":
-            state_snapshot = ax.dsl.create_tensor(
-                completed_state.shape, ax.fp32, ax.MemoryType.DDR,
-                name=f"gdn_prefill_state_store_ddr_h{head_start}_v{value_head_start}",
-            )
-            ax.dsl.store(completed_state, r=state_snapshot)
-            completed_state = ax.dsl.load(state_snapshot)
-        if completed_state is not None:
+        if direct_row_state_banks is None and not (state_rows_out is not None and __import__("os").environ.get("R50_SKIP_STATE_OUT", "0") == "1"):
             store_tile(completed_state, r=state_out[:, global_heads, :, :], banks=banks)
         if checkpoint_state is not None:
             snapshots.append((completed_state, 0, global_heads))
-        if state_rows_out is not None and row_state_list:
+        if direct_row_state_banks is None and state_rows_out is not None and row_state_list:
             # One contiguous store of all rows: separate assigns into a
             # head-strided 5-D view collapse to the last write.
             ax.dsl.store(
                 ax.dsl.concat(*row_state_list, dim=0),
                 r=state_rows_out[:, :, global_heads, :, :],
             )
-    if single_state_store:
-        store_tile(
-            ax.dsl.load(state_store_stage),
-            r=state_out[
-                :, value_head_start:value_head_start + value_heads_per_core, :, :
-            ],
-            banks=banks,
-        )
 
     o_norm_scale = load_tile(o_norm_w, banks=banks).reshape(1, 1, 1, value_dim)
-    normed = rmsnorm(gdn_output, o_norm_scale, eps=o_norm_eps)
-    # silu: z [batch, seq_len, value_heads_per_core, value_dim]/z.dtype -> [batch, seq_len,
-    # value_heads_per_core, value_dim]/x.dtype.
-    # mul: normed [batch, seq_len, value_heads_per_core, value_dim]/x.dtype, silu result [batch, seq_len,
-    # value_heads_per_core, value_dim]/x.dtype -> [batch, seq_len, value_heads_per_core, value_dim]/x.dtype.
-    normed = ax.dsl.mul(normed, _gdn_output_gate(z, output_gate, x.dtype),
-                        output_dtype=x.dtype)
+    if __import__("os").environ.get("R50_GDN_FP32_ONORM", "0") == "1":
+        normed = rmsnorm(gdn_output, o_norm_scale, eps=o_norm_eps, output_dtype=ax.fp32)
+        normed = ax.dsl.mul(normed, _gdn_output_gate(z, output_gate, ax.fp32), output_dtype=x.dtype)
+    else:
+        normed = rmsnorm(gdn_output, o_norm_scale, eps=o_norm_eps)
+        normed = ax.dsl.mul(normed, _gdn_output_gate(z, output_gate, x.dtype), output_dtype=x.dtype)
     store_row_parallel_o_proj_residual_nmc(
         normed.reshape(batch * seq_len, local_value_width),
         w_o,
@@ -2753,14 +2731,11 @@ def gdn_decode_impl(
     if prior_state_scale is not None:
         if prior_state_scale.memory_type == ax.MemoryType.DDR:
             prior_state_scale = ax.dsl.load(prior_state_scale)
-        if os.environ.get("Q38_GDN_FRESH_ZERO") == "1":
-            state_tile = _fresh_gate(state_tile, prior_state_scale)
-        else:
-            state_tile = ax.dsl.mul(
-                state_tile,
-                prior_state_scale.reshape(1, 1, 1),
-                output_dtype=ax.fp32,
-            )
+        state_tile = ax.dsl.mul(
+            state_tile,
+            prior_state_scale.reshape(1, 1, 1),
+            output_dtype=ax.fp32,
+        )
     state = state_tile.reshape(value_heads_per_core, key_dim, value_dim)
     core_output, state = gdn_recurrent_step(
         q_token,
@@ -2890,6 +2865,9 @@ def gdn_kernel(
     q_conv_rows_out=None,
     k_conv_rows_out=None,
     v_conv_rows_out=None,
+    direct_state_bank=None,
+    direct_state_layer_idx=None,
+    direct_row_state_banks=None,
 ):
     """Record GDN with one INT32 valid_tokens ABI for 256-row prefill.
 
@@ -2993,6 +2971,10 @@ def gdn_kernel(
             q_conv_rows_out=q_conv_rows_out,
             k_conv_rows_out=k_conv_rows_out,
             v_conv_rows_out=v_conv_rows_out,
+            direct_state_bank=direct_state_bank,
+            direct_state_layer_idx=direct_state_layer_idx,
+            direct_row_state_banks=direct_row_state_banks,
+            name_suffix=name_suffix,
         )
     else:
         assert x.shape[1] % GDN_PREFILL_TILE_SIZE == 0

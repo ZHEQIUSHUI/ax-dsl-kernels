@@ -185,16 +185,11 @@ def _hc_write_tiled(residual, branch, injection, weights, banks, rows, tag,
 def _gdn_layer(mixed, branch, weights, banks, rows, valid_tokens,
                prior_state_scale=None, fresh_prefill=None, name_suffix="",
                chunk_size=32, state_rows_out=None, q_conv_rows_out=None,
-               k_conv_rows_out=None, v_conv_rows_out=None):
+               k_conv_rows_out=None, v_conv_rows_out=None,
+               direct_state_bank=None, direct_state_layer_idx=None,
+               direct_row_state_banks=None):
     if fresh_prefill is None:
         fresh_prefill = rows > 1 and Q38_FRESH_PREFILL
-    # Decode can stage the updated recurrent rows in DDR and let the caller
-    # scatter them into the production bank row.  Keeping the reads direct and
-    # the writeback in one named-bank operation is the board-proven path.
-    state_out = weights.get("state_out", weights["state"])
-    q_state_out = weights.get("q_state_out", weights["q_state"])
-    k_state_out = weights.get("k_state_out", weights["k_state"])
-    v_state_out = weights.get("v_state_out", weights["v_state"])
     gdn_kernel(
         mixed.reshape(1, rows, HIDDEN),
         None,
@@ -205,7 +200,7 @@ def _gdn_layer(mixed, branch, weights, banks, rows, valid_tokens,
         weights["a_log"], weights["dt_bias"], weights["o_norm"], weights["w_o"],
         weights["state"], weights["q_state"], weights["k_state"], weights["v_state"],
         None,
-        state_out, q_state_out, k_state_out, v_state_out,
+        weights["state"], weights["q_state"], weights["k_state"], weights["v_state"],
         branch.reshape(1, rows, HIDDEN),
         w_q_scale=weights.get("w_q_scale"),
         w_q_scale2=weights.get("w_q_scale2"),
@@ -243,9 +238,13 @@ def _gdn_layer(mixed, branch, weights, banks, rows, valid_tokens,
         q_conv_rows_out=q_conv_rows_out,
         k_conv_rows_out=k_conv_rows_out,
         v_conv_rows_out=v_conv_rows_out,
+        direct_state_bank=direct_state_bank,
+        direct_state_layer_idx=direct_state_layer_idx,
+        direct_row_state_banks=direct_row_state_banks,
     )
-    axd.pub(branch)
-    axd.sub(branch)
+    if branch.memory_type == ax.MemoryType.DDR:
+        axd.pub(branch)
+        axd.sub(branch)
 
 
 def _qsa_layer(mixed, branch, weights, banks, rows, ctx):
@@ -276,8 +275,9 @@ def _qsa_layer(mixed, branch, weights, banks, rows, ctx):
         indexer_clamp_idle_pool=verify,
         dynamic_attention_slots=verify,
     )
-    axd.pub(branch)
-    axd.sub(branch)
+    if branch.memory_type == ax.MemoryType.DDR:
+        axd.pub(branch)
+        axd.sub(branch)
 
 
 def _qsa_layer_tiled(mixed, branch, weights, banks, rows, ctx):
@@ -322,7 +322,7 @@ def _qsa_layer_tiled(mixed, branch, weights, banks, rows, ctx):
         )
 
 
-def _moe_layer(mixed, branch, weights, banks, rows, chunk_size=None):
+def _moe_layer(mixed, branch, weights, banks, rows, chunk_size=None, valid_tokens=None):
     moe_kwargs = {} if chunk_size is None else {"chunk_size": chunk_size}
     args = (
         mixed, weights["shared_gate"],
@@ -347,7 +347,7 @@ def _moe_layer(mixed, branch, weights, banks, rows, chunk_size=None):
             *args,
             top_k=MOE_TOP_K, num_experts=NUM_EXPERTS, norm_topk_prob=True,
             output_ax=branch, rows=rows, add_residual=False,
-            input_norm_w=None, banks=banks,
+            input_norm_w=None, banks=banks, valid_tokens=valid_tokens,
         )
     else:
         moe_experts(
@@ -356,8 +356,6 @@ def _moe_layer(mixed, branch, weights, banks, rows, chunk_size=None):
             output_ax=branch, add_residual=False, input_norm_w=None, banks=banks,
             **moe_kwargs,
         )
-    axd.pub(branch)
-    axd.sub(branch)
 
 
 def _layer_weights(weights, banks, block, phase):
@@ -577,7 +575,7 @@ def _run_block(hidden, weights, banks, rows, phase_offset, valid_tokens,
 
 
 def _ple(hidden, ple_embd, weights, rows, core, cores, out=None,
-         row_shard_ddr=False, valid_tokens=None):
+         row_shard_ddr=False):
     """PLE layer 1, row-sharded across the four cores exactly like ple_kernel."""
     width = (rows + cores - 1) // cores
     start = core * width
@@ -593,135 +591,24 @@ def _ple(hidden, ple_embd, weights, rows, core, cores, out=None,
             stop = min(start + width, rows)
             history = min(CONV_STATE, start)
             pre = start - history
-            dst = hidden if out is None else out
-            if valid_tokens is None:
-                state_out = weights["ple_state"] if stop == rows else None
-                result = ple_value(
-                    hidden[pre:stop].reshape(1, stop - pre, BRANCHES, HIDDEN),
-                    ple_embd[:, pre:stop],
-                    weights["ple_key"], weights["ple_value"],
-                    weights["ple_norm_key"], weights["ple_norm_query"], weights["ple_norm_conv"],
-                    weights["ple_conv"], weights["ple_state"], state_out, history=history,
-                    w_key_scale=weights.get("ple_key_scale"),
-                    w_key_scale2=weights.get("ple_key_scale2"),
-                    w_value_scale=weights.get("ple_value_scale"),
-                    w_value_scale2=weights.get("ple_value_scale2"),
-                    output_dtype=hidden.dtype,
-                )
-                ax.dsl.store(
-                    result.reshape(stop - start, BRANCHES, HIDDEN),
-                    r=dst[start:stop],
-                )
-                return dst
-            # Tail-capable prefill.  ``valid`` is a runtime row count; each
-            # shard writes its nine-row candidate to a private DDR slot.  The
-            # owner of row valid-1 has the correct state, so core 0 selects
-            # that slot after a cross-core barrier.
-            valid = (
-                ax.dsl.load(valid_tokens)
-                if valid_tokens.memory_type == ax.MemoryType.DDR
-                else valid_tokens
-            ).reshape(1)
-            zero = ax.dsl.zeros((1,), ax.int32)
-            one = ax.dsl.full((1,), ax.int32, 1)
-            local_valid = ax.dsl.minimum(
-                ax.dsl.maximum(
-                    ax.dsl.sub(valid, ax.dsl.full((1,), ax.int32, start),
-                               output_dtype=ax.int32),
-                    zero, output_dtype=ax.int32,
-                ),
-                ax.dsl.full((1,), ax.int32, stop - start),
-                output_dtype=ax.int32,
-            )
-            # Sharded output computation.  No core writes the persistent
-            # state here: the correct nine-row window ends at runtime row
-            # ``valid-1``, which may belong to any shard.  Core 0 recomputes
-            # just that nine-row window below and writes it deterministically.
-            # Stage the incoming state into a private OCM copy first.  Core 0's
-            # main shard reads the OLD state through this copy while its
-            # recompute writes the new state back to the persistent bank, so
-            # the read cannot be reordered after the write (WAR hazard).
-            state_ocm = (ax.dsl.load(weights["ple_state"]) if core == 0
-                         else weights["ple_state"])
+            state_out = weights["ple_state"] if stop == rows else None
             result = ple_value(
                 hidden[pre:stop].reshape(1, stop - pre, BRANCHES, HIDDEN),
                 ple_embd[:, pre:stop],
                 weights["ple_key"], weights["ple_value"],
-                weights["ple_norm_key"], weights["ple_norm_query"],
-                weights["ple_norm_conv"],
-                weights["ple_conv"], state_ocm,
-                None,
-                history=history,
+                weights["ple_norm_key"], weights["ple_norm_query"], weights["ple_norm_conv"],
+                weights["ple_conv"], weights["ple_state"], state_out, history=history,
                 w_key_scale=weights.get("ple_key_scale"),
                 w_key_scale2=weights.get("ple_key_scale2"),
                 w_value_scale=weights.get("ple_value_scale"),
                 w_value_scale2=weights.get("ple_value_scale2"),
                 output_dtype=hidden.dtype,
             )
-            # Padding output rows are never consumed, but keep them neutral so
-            # no stale DDR value can be mistaken for a real PLE contribution.
-            row_ids = ax.dsl.from_numpy(
-                np.arange(0, stop - start, dtype=np.int32)
-            )
-            row_live = ax.dsl.minimum(
-                ax.dsl.maximum(
-                    ax.dsl.sub(local_valid, row_ids, output_dtype=ax.int32),
-                    zero, output_dtype=ax.int32,
-                ),
-                one, output_dtype=ax.int32,
-            )
-            result = ax.dsl.mul(
-                result,
-                ax.dsl.cast(row_live.reshape(1, stop - start, 1, 1),
-                            dtype=result.dtype),
-                output_dtype=result.dtype,
-            )
+            dst = hidden if out is None else out
             ax.dsl.store(
                 result.reshape(stop - start, BRANCHES, HIDDEN),
                 r=dst[start:stop],
             )
-            if core == 0:
-                # Recompute only the nine normalized-conv rows ending at
-                # ``valid-1``.  ple_value's ``[state; normed]`` conv layout
-                # makes this correct for every valid: offset == valid - lo,
-                # where lo = clamp(valid - 9, 0, rows - 9).  For valid < 9 the
-                # window straddles the incoming ple_state; for valid >= 9 it
-                # lies entirely inside this page.  Recomputing nine rows costs
-                # ~3.5% of a page and avoids any cross-core state transfer.
-                lo = ax.dsl.minimum(
-                    ax.dsl.maximum(
-                        ax.dsl.sub(valid, ax.dsl.full((1,), ax.int32, CONV_STATE),
-                                   output_dtype=ax.int32),
-                        zero, output_dtype=ax.int32,
-                    ),
-                    ax.dsl.full((1,), ax.int32, rows - CONV_STATE),
-                    output_dtype=ax.int32,
-                )
-                state_rows = ax.dsl.full((1,), ax.int32, CONV_STATE)
-                h_tile = ax.dsl.dynamic_ld(
-                    hidden, lo, state_rows, dim=(0,),
-                    output_shape=(CONV_STATE, BRANCHES, HIDDEN),
-                )
-                e_tile = ax.dsl.dynamic_ld(
-                    ple_embd, lo, state_rows, dim=(1,),
-                    output_shape=(1, CONV_STATE, HIDDEN),
-                )
-                state_offset = ax.dsl.sub(valid, lo, output_dtype=ax.int32)
-                ple_value(
-                    h_tile.reshape(1, CONV_STATE, BRANCHES, HIDDEN),
-                    e_tile,
-                    weights["ple_key"], weights["ple_value"],
-                    weights["ple_norm_key"], weights["ple_norm_query"],
-                    weights["ple_norm_conv"],
-                    weights["ple_conv"], state_ocm,
-                    weights["ple_state"],
-                    history=0, state_valid_offset=state_offset,
-                    w_key_scale=weights.get("ple_key_scale"),
-                    w_key_scale2=weights.get("ple_key_scale2"),
-                    w_value_scale=weights.get("ple_value_scale"),
-                    w_value_scale2=weights.get("ple_value_scale2"),
-                    output_dtype=hidden.dtype,
-                )
             return dst
         # A 256-row PLE needs a [1, 256, 4, 2560] FP32 normalization buffer,
         # which exceeds the 6.9 MiB OCM job budget.  Tile rows and let every
@@ -781,63 +668,97 @@ def _ple(hidden, ple_embd, weights, rows, core, cores, out=None,
     return hidden
 
 
+def _reduce_argmax_lists(vals_list, idxs_list):
+    if len(vals_list) == 1:
+        return vals_list[0], idxs_list[0]
+    cat_v = ax.dsl.concat(*vals_list, dim=1)
+    cat_i = ax.dsl.concat(*idxs_list, dim=1)
+    win = ax.dsl.argmax(cat_v, dim=1, keepdim=1)
+    return ax.dsl.gather(cat_v, win, dim=1), ax.dsl.gather(cat_i, win, dim=1)
+
+
 def lm_head_value(hidden, weight, output, tile_n=None,
                   weight_scale=None, weight_scale2=None,
-                  name_prefix="q38fn_lm_head"):
-    """Row-parallel BF16 LM head: no final norm in this architecture."""
+                  name_prefix="q38fn_lm_head",
+                  top_ids=None, top_vals=None, write_logits=True,
+                  max_vocab=None):
+    """Row-parallel BF16 LM head with optional fused in-OCM greedy argmax."""
     if tile_n is None:
         tile_n = int(_os.environ.get("Q38_HEAD_TILE_N", "256"))
-    unroll_n = int(_os.environ.get("Q38_HEAD_UNROLL_N", "1"))
     rows = hidden.shape[0]
     if hidden.memory_type == ax.MemoryType.DDR:
         hidden = ax.dsl.load(hidden)
     cores, core = ax.num_programs(0), ax.program_id(0)
     vocabulary = weight.shape[0]
+    if max_vocab is not None and 0 < max_vocab < vocabulary:
+        vocabulary = max_vocab
     tiles = (vocabulary + tile_n - 1) // tile_n
-    if unroll_n > 1 and weight_scale is not None:
-        # Stage two N tiles before issuing either MatMul, matching the upstream
-        # rmsnorm_gemm UNROLL_N=2 schedule: the second weight DMA can overlap
-        # the first FP8 MatMul instead of waiting for it to finish.
-        groups = (tiles + unroll_n - 1) // unroll_n
-        for group in range(core, groups, cores):
-            staged = []
-            for step in range(unroll_n):
-                tile = group * unroll_n + step
-                if tile >= tiles:
-                    break
-                start = tile * tile_n
-                stop = min(start + tile_n, vocabulary)
-                staged.append((
-                    slice(start, stop),
-                    ax.dsl.load(weight[start:stop, :]),
-                    ax.dsl.load(weight_scale[start:stop, :]),
-                ))
-            for tile_slice, staged_weight, staged_scale in staged:
-                logits = ax.dsl.matmul(
-                    hidden,
-                    staged_weight,
-                    w_scale=staged_scale,
-                    transposed=True,
-                    output_dtype=ax.fp32,
-                )
-                ax.dsl.store(logits, r=output[:, tile_slice])
-    else:
-        for tile in range(core, tiles, cores):
-            start = tile * tile_n
-            stop = min(start + tile_n, vocabulary)
-            if weight_scale is None:
-                staged = ax.dsl.load(weight[start:stop, :])
-                logits = ax.dsl.matmul(
-                    hidden, staged, transposed=True, output_dtype=ax.fp32
-                )
-            else:
-                logits = linear(
-                    hidden,
-                    weight[start:stop, :],
-                    weight_scale[start:stop, :],
-                    f"{name_prefix}_{start}",
-                    weight_scale2=weight_scale2,
-                    output_dtype=ax.fp32,
-                )
+    do_argmax = top_ids is not None and top_vals is not None
+    grp_vals, grp_idxs = [], []
+    cur_vals, cur_idxs = [], []
+    for tile in range(core, tiles, cores):
+        start = tile * tile_n
+        stop = min(start + tile_n, vocabulary)
+        if weight_scale is None:
+            staged = ax.dsl.load(weight[start:stop, :])
+            logits = ax.dsl.matmul(
+                hidden, staged, transposed=True, output_dtype=ax.fp32
+            )
+        else:
+            logits = linear(
+                hidden,
+                weight[start:stop, :],
+                weight_scale[start:stop, :],
+                f"{name_prefix}_{start}",
+                weight_scale2=weight_scale2,
+                output_dtype=ax.fp32,
+            )
+        if write_logits and output is not None:
             ax.dsl.store(logits, r=output[:, start:stop])
+        if do_argmax:
+            t_idx = ax.dsl.argmax(logits, dim=1, keepdim=1)
+            t_val = ax.dsl.gather(logits, t_idx, dim=1)
+            if start != 0:
+                t_idx = ax.dsl.add(
+                    t_idx,
+                    ax.dsl.full((1,), ax.int32, fill_value=start),
+                    output_dtype=ax.int32,
+                )
+            cur_vals.append(t_val)
+            cur_idxs.append(t_idx)
+            if len(cur_vals) >= 16:
+                gv, gi = _reduce_argmax_lists(cur_vals, cur_idxs)
+                grp_vals.append(gv)
+                grp_idxs.append(gi)
+                cur_vals, cur_idxs = [], []
+    if do_argmax:
+        if cur_vals:
+            gv, gi = _reduce_argmax_lists(cur_vals, cur_idxs)
+            grp_vals.append(gv)
+            grp_idxs.append(gi)
+        best_v, best_i = _reduce_argmax_lists(grp_vals, grp_idxs)
+        # Contiguous per-core rows (padded to 64 cols = 256B line) in SHARED_OCM avoid any strided write hazards.
+        pad_cols = 64
+        shared_vals = ax.dsl.create_tensor(
+            (cores, pad_cols), ax.fp32, ax.MemoryType.SHARED_OCM,
+            name=f"{name_prefix}_argmax_vals",
+        )
+        shared_idxs = ax.dsl.create_tensor(
+            (cores, pad_cols), ax.int32, ax.MemoryType.SHARED_OCM,
+            name=f"{name_prefix}_argmax_idxs",
+        )
+        ax.dsl.move(best_v.reshape(1, rows), r=shared_vals[core : core + 1, :rows])
+        ax.dsl.move(best_i.reshape(1, rows), r=shared_idxs[core : core + 1, :rows])
+        axd.pub(shared_vals)
+        axd.pub(shared_idxs)
+        axd.sub(shared_vals)
+        axd.sub(shared_idxs)
+        if core == 0:
+            cand_v = ax.dsl.transpose(shared_vals[:, :rows], perm=(1, 0))
+            cand_i = ax.dsl.transpose(shared_idxs[:, :rows], perm=(1, 0))
+            win = ax.dsl.argmax(cand_v, dim=1, keepdim=1)
+            out_i = ax.dsl.gather(cand_i, win, dim=1).reshape(rows)
+            out_v = ax.dsl.gather(cand_v, win, dim=1).reshape(rows)
+            ax.dsl.store(out_i, r=top_ids)
+            ax.dsl.store(out_v, r=top_vals)
     return output

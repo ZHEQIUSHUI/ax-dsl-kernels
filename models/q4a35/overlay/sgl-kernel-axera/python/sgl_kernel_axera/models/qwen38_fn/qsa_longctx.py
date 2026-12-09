@@ -282,7 +282,7 @@ def qsa_select_blocks_dynamic(
     dim = index_q.shape[-1]
     assert index_q.shape == (rows, INDEX_HEADS, dim) and dim == INDEX_DIM
     if query_tile is None:
-        query_tile = 1 if rows == 1 else PRE_INDEX_QTILE
+        query_tile = rows if rows <= 4 else PRE_INDEX_QTILE
     assert rows % query_tile == 0
 
     win_blocks = window_pages * BLOCKS_PER_PAGE
@@ -329,8 +329,8 @@ def qsa_select_blocks_dynamic(
         ids = win_idx * wb_scalar + block_offsets  # [1, win_blocks]
 
         def scan_tile(start, s_buf, id_buf):
-            if rows == 1:
-                query = query_rows.reshape(INDEX_HEADS, dim)
+            if rows == query_tile:
+                query = query_rows.reshape(query_tile * INDEX_HEADS, dim)
                 complete = complete_all
                 prev_scores = s_buf
                 prev_ids = id_buf
@@ -358,13 +358,13 @@ def qsa_select_blocks_dynamic(
             # Per-row gather along dim=-1 avoids >576-row flat index_select.
             chosen = ax.dsl.gather(merged_ids, order, dim=-1)
 
-            if rows == 1:
+            if rows == query_tile:
                 return values, chosen
             ax.dsl.select_scatter(values, queries, dim=0, r=s_buf)
             ax.dsl.select_scatter(chosen, queries, dim=0, r=id_buf)
             return s_buf, id_buf
 
-        if rows == 1:
+        if rows == query_tile:
             return scan_tile(zero, top_scores, top_ids)
 
         q_idx = ax.dsl.zeros((1,), ax.int32)
@@ -1432,4 +1432,444 @@ def qsa_decode_layer_longctx(
     )
     axd.pub(branch)
     axd.sub(branch)
+    return branch
+
+
+def qsa_update_index_cache_verify_longctx(
+    index_k_raw,
+    qsa_index_cache,
+    qsa_raw_tail,
+    qsa_tail_rows_out,
+    qsa_idx_s,
+    norm_weight,
+    index_cos,
+    index_sin,
+    cos_block_base,
+    kv_length,
+    valid_tokens,
+    write_slot,
+    *,
+    banks=None,
+):
+    """Multi-row (rows=2..4) paged index cache update with read-only qsa_raw_tail.
+
+    Keeps ``qsa_raw_tail`` strictly read-only so rejected speculative rows never
+    corrupt the committed tail buffer, and writes exact per-row post-token tail
+    snapshots into ``qsa_tail_rows_out [rows, NUM_QSA_LAYERS, 4, 128]``.
+    """
+    rows, dim = index_k_raw.shape
+    cos_cap = index_cos.shape[0]
+    assert dim == INDEX_DIM and 2 <= rows <= 4
+
+    zero = ax.dsl.zeros((1,), ax.int32)
+    one = ax.dsl.full((1,), ax.int32, 1)
+    four = ax.dsl.full((1,), ax.int32, 4)
+    lanes = ax.dsl.from_numpy(np.arange(4, dtype=np.int32))
+    max_src = ax.dsl.full((1,), ax.int32, rows + 3)
+
+    old_length = kv_length - valid_tokens
+    old_blocks = _block_count(old_length, four)
+    new_blocks = _block_count(kv_length, four)
+    completed = new_blocks - old_blocks
+    old_tail = old_length - old_blocks * four
+
+    logical_page = ax.dsl.floor(
+        ax.dsl.mul(old_length, ax.dsl.full((1,), ax.fp32, 1.0 / PAGE_SIZE), output_dtype=ax.fp32)
+    )
+    in_page_old_block = old_blocks - logical_page * ax.dsl.full((1,), ax.int32, BLOCKS_PER_PAGE)
+
+    previous = ax.dsl.index_select(
+        qsa_raw_tail.reshape(-1, 4 * dim), write_slot, dim=0
+    ).reshape(4, dim)
+    source = ax.dsl.concat(previous, _stage(index_k_raw), dim=0)
+    gain = indexer_gain(norm_weight, banks=banks)
+
+    def source_rows(pending_ids):
+        current = ax.dsl.minimum(ax.dsl.maximum(pending_ids - old_tail + one, zero), one)
+        return pending_ids + current * (four - old_tail)
+
+    # At most 1 complete 4-token block can finish for valid_tokens <= 4 (and always <= 1 for N=3).
+    raw_rows = ax.dsl.minimum(source_rows(lanes), max_src)
+    grouped = ax.dsl.index_select(source, raw_rows, dim=0).reshape(1, 4, dim)
+    cos_idx = ax.dsl.minimum(
+        ax.dsl.maximum(old_blocks - cos_block_base, zero),
+        ax.dsl.full((1,), ax.int32, cos_cap - 1),
+    )
+    cos = ax.dsl.index_select(index_cos, cos_idx, dim=0)
+    sin = ax.dsl.index_select(index_sin, cos_idx, dim=0)
+    key_block = _compress_groups(grouped, gain, cos, sin)
+
+    flat_index_cache = qsa_index_cache.reshape(-1, dim)
+    target = write_slot * ax.dsl.full((1,), ax.int32, BLOCKS_PER_PAGE) + in_page_old_block
+    existing = ax.dsl.index_select(flat_index_cache, target, dim=0)
+    has_completed = ax.dsl.minimum(ax.dsl.maximum(completed, zero), one, output_dtype=ax.uint8)
+    key_out = ax.dsl.where(has_completed.reshape(1, 1), key_block, existing)
+    ax.dsl.select_scatter(key_out, target, dim=0, r=flat_index_cache)
+
+    # Per-row post-token tail snapshots -> qsa_tail_rows_out[r, qsa_idx, 4, 128]
+    flat_tail_out = qsa_tail_rows_out.reshape(rows * NUM_QSA_LAYERS, 4 * dim)
+    zero_row = ax.dsl.zeros((1, dim), ax.bf16)
+    for row_i in range(rows):
+        len_r = old_length + ax.dsl.full((1,), ax.int32, row_i + 1)
+        blocks_r = _block_count(len_r, four)
+        comp_r = blocks_r - old_blocks
+        tail_len_r = len_r - blocks_r * four
+        tail_ids_r = comp_r * four + lanes
+        tail_rows_r = ax.dsl.minimum(source_rows(tail_ids_r), max_src)
+        gathered_r = ax.dsl.index_select(source, tail_rows_r, dim=0)
+        keep_r = ax.dsl.minimum(ax.dsl.maximum(tail_len_r - lanes, zero), one, output_dtype=ax.uint8)
+        tail_r = ax.dsl.where(keep_r.reshape(4, 1), gathered_r, zero_row)
+        out_slot = ax.dsl.full((1,), ax.int32, row_i * NUM_QSA_LAYERS) + qsa_idx_s
+        ax.dsl.select_scatter(tail_r.reshape(1, 4 * dim), out_slot, dim=0, r=flat_tail_out)
+
+
+def qsa_verify_layer_longctx(
+    mixed,
+    branch,
+    qsa_index,
+    qsa_w,
+    qsa_cache,
+    qsa_index_cache,
+    qsa_raw_tail,
+    qsa_tail_rows_out,
+    banks,
+    ctx,
+    *,
+    name_suffix="",
+):
+    """4-core unified causal verify QSA sublayer (rows=3) sharing the 256k page-major pool.
+
+    Uses the same 4-core parallel QSA decode indexer (DEC_PAR_IDX=1) as ``dec_loop40_256k``,
+    plus parallel per-row top-K merge across cores 0..rows-1.
+    """
+    rows = mixed.shape[0]
+    assert 2 <= rows <= 4 and ax.num_programs(0) == 4
+    core = ax.program_id(0)
+    kv_head = core // 2
+    head_start = core * HEADS_PER_CORE
+    head_stop = head_start + HEADS_PER_CORE
+    local_width = HEADS_PER_CORE * HEAD_DIM
+    q_row_start = head_start * 2 * HEAD_DIM
+    q_row_stop = head_stop * 2 * HEAD_DIM
+    kv_row_start = kv_head * HEAD_DIM
+    kv_row_stop = kv_row_start + HEAD_DIM
+
+    x = _stage(mixed)
+    q_cos = _stage(ctx["q_cos"])
+    q_sin = _stage(ctx["q_sin"])
+    index_cos = _stage(ctx["index_cos"])
+    index_sin = _stage(ctx["index_sin"])
+    positions = _stage(ctx["positions"])
+    pages = _stage(ctx["pages"])
+    kv_length = _stage(ctx["kv_length"])
+    valid_tokens = _stage(ctx["valid_tokens"])
+    cache_location = _stage(ctx["cache_location"])
+    cos_block_base = _stage(ctx["cos_block_base"])
+
+    one = ax.dsl.full((1,), ax.int32, 1)
+    zero = ax.dsl.zeros((1,), ax.int32)
+    four = ax.dsl.full((1,), ax.int32, 4)
+    ten = ax.dsl.full((1,), ax.int32, NUM_QSA_LAYERS)
+    qsa_idx_s = ax.dsl.full((1,), ax.int32, qsa_index) if isinstance(qsa_index, int) else qsa_index
+    layer_pages = pages * ten + qsa_idx_s  # [MAX_PAGES] INT32
+    write_slot = ax.dsl.index_select(layer_pages, cache_location[:1], dim=0)
+
+    # 1) Q + Gate projection (4 heads/core, rows tokens). Stage gate to DDR (avoids R10 board inf hazard).
+    q_local = bank_linear(
+        x,
+        qsa_w["w_q"][q_row_start:q_row_stop],
+        "q38fn_qsa_q",
+        banks=banks,
+        oc_tile=1024,
+        weight_scale=None if qsa_w.get("w_q_scale") is None else qsa_w["w_q_scale"][q_row_start:q_row_stop],
+        weight_scale2=qsa_w.get("w_q_scale2"),
+    ).reshape(rows, HEADS_PER_CORE, 2, HEAD_DIM)
+    gate_ddr = ax.dsl.create_tensor(
+        (rows, HEADS_PER_CORE, HEAD_DIM), ax.bf16, ax.MemoryType.DDR,
+        name=f"q38fn_ver_qsa_gate_ddr{name_suffix}",
+    )
+    ax.dsl.store(q_local[:, :, 1:2, :].reshape(rows, HEADS_PER_CORE, HEAD_DIM), r=gate_ddr)
+
+    q_rot = rmsnorm(
+        q_local[:, :, 0:1, :].reshape(rows, HEADS_PER_CORE, HEAD_DIM),
+        _gain(qsa_w["q_norm"], banks=banks),
+        eps=1e-6,
+        output_dtype=ax.bf16,
+    )
+    q_rot = rope_impl(q_rot, q_cos, q_sin, head_less=False, rotary_dim=ROTARY_DIM).reshape(rows, HEADS_PER_CORE, HEAD_DIM)
+
+    # 2) K/V projection & page-boundary-safe paged store (core 0 -> kv_head 0, core 2 -> kv_head 1).
+    if core in (0, 2):
+        keys = bank_linear(
+            x,
+            qsa_w["w_k"][kv_row_start:kv_row_stop],
+            "q38fn_qsa_k",
+            banks=banks,
+            oc_tile=256,
+            weight_scale=None if qsa_w.get("w_k_scale") is None else qsa_w["w_k_scale"][kv_row_start:kv_row_stop],
+            weight_scale2=qsa_w.get("w_k_scale2"),
+        ).reshape(rows, 1, HEAD_DIM)
+        keys = rmsnorm(keys, _gain(qsa_w["k_norm"], banks=banks), eps=1e-6, output_dtype=ax.bf16)
+        keys = rope_impl(keys, q_cos, q_sin, head_less=False, rotary_dim=ROTARY_DIM).reshape(rows, HEAD_DIM)
+        values = bank_linear(
+            x,
+            qsa_w["w_v"][kv_row_start:kv_row_stop],
+            "q38fn_qsa_v",
+            banks=banks,
+            oc_tile=256,
+            weight_scale=None if qsa_w.get("w_v_scale") is None else qsa_w["w_v_scale"][kv_row_start:kv_row_stop],
+            weight_scale2=qsa_w.get("w_v_scale2"),
+        ).reshape(rows, HEAD_DIM)
+
+        token_rows = ax.dsl.from_numpy(np.arange(rows, dtype=np.int32))
+        clamped_rows = ax.dsl.minimum(token_rows, valid_tokens - one)
+        keys_sel = ax.dsl.index_select(keys, clamped_rows, dim=0)
+        vals_sel = ax.dsl.index_select(values, clamped_rows, dim=0)
+        abs_slot = ax.dsl.add(cache_location[1:2], clamped_rows, output_dtype=ax.int32)
+        page_sz = ax.dsl.full((1,), ax.int32, PAGE_SIZE)
+        page_inc = ax.dsl.floor(
+            ax.dsl.mul(abs_slot, ax.dsl.full((1,), ax.fp32, 1.0 / PAGE_SIZE), output_dtype=ax.fp32)
+        )
+        slot_in_page = ax.dsl.sub(abs_slot, page_inc * page_sz, output_dtype=ax.int32)
+        max_lp = ax.dsl.full((1,), ax.int32, pages.shape[0] - 1)
+        logical_page_r = ax.dsl.minimum(ax.dsl.add(cache_location[:1], page_inc, output_dtype=ax.int32), max_lp)
+        phys_slot_r = ax.dsl.index_select(layer_pages, logical_page_r, dim=0)
+        kv_heads_c = ax.dsl.full((1,), ax.int32, 2)
+        page_rows_c = ax.dsl.full((1,), ax.int32, 2 * PAGE_SIZE)
+        val_plane_c = ax.dsl.full((1,), ax.int32, PAGE_SIZE)
+        kh_c = ax.dsl.full((1,), ax.int32, kv_head)
+        k_idx = ax.dsl.add((phys_slot_r * page_rows_c + slot_in_page) * kv_heads_c, kh_c, output_dtype=ax.uint32)
+        v_idx = ax.dsl.add((phys_slot_r * page_rows_c + val_plane_c + slot_in_page) * kv_heads_c, kh_c, output_dtype=ax.uint32)
+        flat_cache = qsa_cache.reshape(-1, HEAD_DIM)
+        ax.dsl.select_scatter(keys_sel, k_idx, dim=0, r=flat_cache)
+        ax.dsl.select_scatter(vals_sel, v_idx, dim=0, r=flat_cache)
+
+    # 3) Core 0 updates qsa_index_cache and writes per-row qsa_tail_rows_out (qsa_raw_tail stays read-only).
+    shared_iq = ax.dsl.create_tensor(
+        (rows, INDEX_HEADS, INDEX_DIM), ax.bf16, ax.MemoryType.SHARED_OCM,
+        name=f"q38fn_ver_qsa_lctx_iq{name_suffix}",
+    ) if DEC_PAR_IDX else None
+
+    if core == 0:
+        index_q = _project_index_q(
+            x, qsa_w["w_index_qk"], qsa_w["index_q_norm"], q_cos, q_sin, rows, banks=banks,
+            w_qk_scale=qsa_w.get("w_index_qk_scale"), q_scale2=qsa_w.get("w_index_q_scale2"),
+        )
+        if DEC_PAR_IDX:
+            ax.dsl.move(index_q, r=shared_iq)
+        index_k_raw = _project_index_k_raw(
+            x, qsa_w["w_index_qk"], rows, banks=banks,
+            w_qk_scale=qsa_w.get("w_index_qk_scale"), k_scale2=qsa_w.get("w_index_k_scale2"),
+        )
+        qsa_update_index_cache_verify_longctx(
+            index_k_raw,
+            qsa_index_cache,
+            qsa_raw_tail,
+            qsa_tail_rows_out,
+            qsa_idx_s,
+            qsa_w["index_k_norm"],
+            index_cos,
+            index_sin,
+            cos_block_base,
+            kv_length,
+            valid_tokens,
+            write_slot,
+            banks=banks,
+        )
+
+    sync_pre = (qsa_cache, qsa_index_cache, qsa_tail_rows_out, shared_iq) if DEC_PAR_IDX else (qsa_cache, qsa_index_cache, qsa_tail_rows_out)
+    kv_length = _sync_before_cf(sync_pre, kv_length)
+
+    # 4) All 4 cores enter switch in lockstep for causal block selection over all `rows` queries.
+    visible = ax.dsl.minimum(positions.reshape(rows, 1) + one, kv_length)
+    complete = _block_count(visible, four)
+    total_blocks = _block_count(kv_length, four)
+    sparse_sel = ax.dsl.minimum(
+        ax.dsl.maximum(total_blocks - ax.dsl.full((1,), ax.int32, BLOCK_TOPK), zero), one
+    )
+
+    if DEC_PAR_IDX:
+        local_iq = ax.dsl.create_tensor((rows, INDEX_HEADS, INDEX_DIM), ax.bf16)
+        ax.dsl.move(shared_iq, r=local_iq)
+        loc_scores = ax.dsl.full((rows, BLOCK_TOPK), ax.fp32, -1e30)
+        loc_ids = ax.dsl.full((rows, BLOCK_TOPK), ax.int32, 1 << 28)
+
+        def ver_all_branch(iq_in, idx_in, lp_in, pos_in, kvl_in, s_out, id_out):
+            if core == 0:
+                ax.dsl.move(
+                    ax.dsl.expand(
+                        ax.dsl.from_numpy(np.arange(BLOCK_TOPK, 0, -1, dtype=np.float32).reshape(1, BLOCK_TOPK)),
+                        shape=(rows, BLOCK_TOPK),
+                    ),
+                    r=s_out,
+                )
+                ax.dsl.move(
+                    ax.dsl.expand(
+                        ax.dsl.from_numpy(np.arange(BLOCK_TOPK, dtype=np.int32).reshape(1, BLOCK_TOPK)),
+                        shape=(rows, BLOCK_TOPK),
+                    ),
+                    r=id_out,
+                )
+            else:
+                ax.dsl.add(s_out, ax.dsl.zeros((1,), ax.fp32), r=s_out)
+                ax.dsl.add(id_out, zero, r=id_out)
+            return s_out, id_out
+
+        def ver_sparse_branch(iq_in, idx_in, lp_in, pos_in, kvl_in, s_out, id_out):
+            sc, bi = qsa_select_blocks_dynamic(
+                iq_in, idx_in, lp_in, pos_in, kvl_in,
+                block_topk=BLOCK_TOPK,
+                window_pages=DEC_INDEX_WINDOW_PAGES,
+                query_tile=rows,
+                window_start=core,
+                window_step=4,
+                return_scores=True,
+            )
+            ax.dsl.move(sc, r=s_out)
+            ax.dsl.move(bi, r=id_out)
+            return s_out, id_out
+
+        loc_scores, loc_ids = ax.dsl.switch(
+            sparse_sel,
+            {0: ver_all_branch, 1: ver_sparse_branch},
+            local_iq, qsa_index_cache, layer_pages, positions, kv_length, loc_scores, loc_ids,
+        )
+        all_scores = ax.dsl.create_tensor(
+            (rows, 4, BLOCK_TOPK), ax.fp32, ax.MemoryType.SHARED_OCM,
+            name=f"q38fn_ver_qsa_lctx_scores{name_suffix}",
+        )
+        all_ids = ax.dsl.create_tensor(
+            (rows, 4, BLOCK_TOPK), ax.int32, ax.MemoryType.SHARED_OCM,
+            name=f"q38fn_ver_qsa_lctx_ids{name_suffix}",
+        )
+        for row_i in range(rows):
+            ax.dsl.move(
+                loc_scores[row_i : row_i + 1].reshape(1, 1, BLOCK_TOPK),
+                r=all_scores[row_i : row_i + 1, core : core + 1, :],
+            )
+            ax.dsl.move(
+                loc_ids[row_i : row_i + 1].reshape(1, 1, BLOCK_TOPK),
+                r=all_ids[row_i : row_i + 1, core : core + 1, :],
+            )
+        kv_length = _sync_before_cf((all_scores, all_ids), kv_length)
+
+        # Separate SHARED_OCM tensors per row avoid unaligned (2051*4=8204B) false sharing across cores.
+        selected_rows = [
+            ax.dsl.create_tensor(
+                (1, SELECTED_SLOTS), ax.int32, ax.MemoryType.SHARED_OCM,
+                name=f"q38fn_ver_qsa_lctx_sel_r{row_i}{name_suffix}",
+            )
+            for row_i in range(rows)
+        ]
+        if core < rows:
+            merged_sc = ax.dsl.create_tensor((1, 4 * BLOCK_TOPK), ax.fp32)
+            merged_id = ax.dsl.create_tensor((1, 4 * BLOCK_TOPK), ax.int32)
+            ax.dsl.move(all_scores[core : core + 1].reshape(1, 4 * BLOCK_TOPK), r=merged_sc)
+            ax.dsl.move(all_ids[core : core + 1].reshape(1, 4 * BLOCK_TOPK), r=merged_id)
+            _, order = ax.dsl.topk(merged_sc, k=BLOCK_TOPK, dim=-1)
+            best_ids = ax.dsl.gather(merged_id, order, dim=-1)
+            tokens = _expand_tokens(best_ids, complete[core : core + 1], visible[core : core + 1])
+            ax.dsl.move(tokens, r=selected_rows[core])
+        kv_length = _sync_before_cf(tuple(selected_rows), kv_length)
+
+        # 5) Each core attends its 4 Q heads over selected tokens for each causal verify row.
+        row_outs = []
+        for row_i in range(rows):
+            q_r = q_rot[row_i : row_i + 1].reshape(HEADS_PER_CORE, HEAD_DIM)
+            sel_r = ax.dsl.create_tensor((SELECTED_SLOTS,), ax.int32)
+            ax.dsl.move(selected_rows[row_i].reshape(SELECTED_SLOTS), r=sel_r)
+            pos_r = positions[row_i : row_i + 1]
+            out_r = _selected_attention_single_query(
+                q_r, qsa_cache, layer_pages, sel_r, pos_r, kv_length, kv_head,
+                tile_size=64, dynamic_slots=True,
+            )
+            row_outs.append(out_r.reshape(1, HEADS_PER_CORE, HEAD_DIM))
+    else:
+        selected = ax.dsl.create_tensor(
+            (rows, SELECTED_SLOTS), ax.int32, ax.MemoryType.SHARED_OCM,
+            name=f"q38fn_ver_qsa_lctx_selected{name_suffix}",
+        )
+        sel_local = ax.dsl.zeros((rows, SELECTED_SLOTS), ax.int32) if core == 0 else ax.dsl.zeros((1,), ax.int32)
+
+        def ver_all_branch(idx_in, lp_in, pos_in, kvl_in, comp_in, vis_in, sel_out):
+            if core == 0:
+                default_ids = ax.dsl.expand(
+                    ax.dsl.from_numpy(np.arange(BLOCK_TOPK, dtype=np.int32).reshape(1, BLOCK_TOPK)),
+                    shape=(rows, BLOCK_TOPK),
+                )
+                tokens = _expand_tokens(default_ids, comp_in, vis_in)
+                ax.dsl.move(tokens, r=sel_out)
+            else:
+                ax.dsl.add(sel_out, zero, r=sel_out)
+            return (sel_out,)
+
+        def ver_sparse_branch(idx_in, lp_in, pos_in, kvl_in, comp_in, vis_in, sel_out):
+            if core == 0:
+                best_ids = qsa_select_blocks_dynamic(
+                    index_q, idx_in, lp_in, pos_in, kvl_in,
+                    block_topk=BLOCK_TOPK, window_pages=INDEX_WINDOW_PAGES,
+                    query_tile=rows,
+                )
+                tokens = _expand_tokens(best_ids, comp_in, vis_in)
+                ax.dsl.move(tokens, r=sel_out)
+            else:
+                ax.dsl.add(sel_out, zero, r=sel_out)
+                w_dummy = ax.dsl.zeros((1,), ax.int32)
+                def _noop(_w, x_s):
+                    ax.dsl.add(x_s, zero, r=x_s)
+                    return (x_s,)
+                (sel_out,) = ax.dsl.range(
+                    w_dummy, zero, zero, one, _noop, sel_out, unroll_factor=1,
+                )
+                ax.dsl.add(sel_out, zero, r=sel_out)
+            return (sel_out,)
+
+        (sel_local,) = ax.dsl.switch(
+            sparse_sel,
+            {0: ver_all_branch, 1: ver_sparse_branch},
+            qsa_index_cache, layer_pages, positions, kv_length, complete, visible, sel_local,
+        )
+        if core == 0:
+            ax.dsl.move(sel_local, r=selected)
+
+        kv_length = _sync_before_cf((selected,), kv_length)
+
+        attn_selected = ax.dsl.create_tensor(selected.shape, selected.dtype)
+        ax.dsl.move(selected, r=attn_selected)
+        row_outs = []
+        for row_i in range(rows):
+            q_r = q_rot[row_i : row_i + 1].reshape(HEADS_PER_CORE, HEAD_DIM)
+            sel_r = attn_selected[row_i : row_i + 1].reshape(SELECTED_SLOTS)
+            pos_r = positions[row_i : row_i + 1]
+            out_r = _selected_attention_single_query(
+                q_r, qsa_cache, layer_pages, sel_r, pos_r, kv_length, kv_head,
+                tile_size=64, dynamic_slots=True,
+            )
+            row_outs.append(out_r.reshape(1, HEADS_PER_CORE, HEAD_DIM))
+
+    local_attn = ax.dsl.concat(*row_outs, dim=0)
+    gate = sigmoid_exp(ax.dsl.load(gate_ddr), ax.bf16).reshape(rows, HEADS_PER_CORE, HEAD_DIM)
+    gated = ax.dsl.mul(local_attn, gate, output_dtype=ax.bf16).reshape(rows, local_width)
+
+    # 6) Row-parallel O_proj across 4 cores -> branch [rows, 2048] SHARED_OCM.
+    store_row_parallel_o_proj_residual_nmc(
+        gated,
+        qsa_w["w_o"],
+        qsa_w.get("w_o_scale"),
+        qsa_w.get("w_o_scale2"),
+        branch.reshape(1, rows, ACTIVE.hidden_size),
+        None,
+        branch.reshape(1, rows, ACTIVE.hidden_size),
+        slice(core * local_width, (core + 1) * local_width),
+        core,
+        4,
+        name_prefix=f"q38fn_qsa_o{name_suffix}",
+        ic_tile=512,
+        oc_tile=512,
+        banks=banks,
+        add_residual=False,
+    )
+    if branch.memory_type == ax.MemoryType.DDR:
+        axd.pub(branch)
+        axd.sub(branch)
     return branch

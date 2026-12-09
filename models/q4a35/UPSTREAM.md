@@ -8,6 +8,7 @@
   - Unified paged QSA prefill (`pre_qsa_256k`) and fused 40-layer long-context decode (`dec_loop40_256k`) (`qsa_longctx.py`, `pre_qsa_longctx.py`, `dec_loop40_longctx.py`, local commit `23a710d558`).
   - Looped GDN `gdn_state_sel`/`gdn_conv_sel` multi-core race fix in `layered_decode_r12.py` and `dec_loop40_longctx.py` (local commit `6ff0c18cb3`).
   - Compacted sparse QSA prefill (`Q4_QSA_PRE_WIN_PAGES=36`, `Q4_QSA_PRE_QTILE=16`, `Q4_QSA_COMPACT_PAGES=64`) and 4-core parallel dynamic decode indexer (`Q4_QSA_DEC_PAR_IDX=1`) in `qsa_longctx.py` (local commit `a355acf2ec`).
+  - MTP speculative decoding on the 256k paged layout: fused 3-row verify (`verify_loop40_longctx.py`, `verify4_r50.py`), MTP draft step/head (`mtp_r50.py`), and the supporting changes in `gdn.py`, `flash_attn.py`, `qsa_longctx.py`, `layered_decode*.py`, `model.py`, `m_qwen3.py` (local commit `bd6d2c5d43`). These files are synced verbatim; the manifest table below predates them.
 - **Applying the overlay**: run `bash models/q4a35/tools/apply_overlay.sh <clean-npu-codebase-e1b5dce35b-dir>`.
 
 ## Overlay File Manifest (39 files: 36 Added, 3 Modified)
