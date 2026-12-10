@@ -1,0 +1,13 @@
+diff --git a/axnn/axnn/backend/ax8860/eu_chunk_generator.py b/axnn/axnn/backend/ax8860/eu_chunk_generator.py
+index e37e02030b..c0e4f00d01 100644
+--- a/axnn/axnn/backend/ax8860/eu_chunk_generator.py
++++ b/axnn/axnn/backend/ax8860/eu_chunk_generator.py
+@@ -2438,6 +2438,8 @@ class BaseMulticoreChunkScheduler:
+         current_chunk: EUChunk,
+         bundle: typing.List[RunnableGang],
+     ) -> bool:
++        if os.getenv("AX8860_NO_INTER_CHUNK_PREFETCH") == "1":   # bring-up bisect knob (default: unchanged)
++            return False
+         previous_chunk = current_chunk.prev_chunk
+         if previous_chunk is None:
+             return False
