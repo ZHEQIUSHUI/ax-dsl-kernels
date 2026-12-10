@@ -42,6 +42,44 @@ The text prefill path is decomposed into the `pre_gdn` / `pre_qsa_256k` /
 prefill `.axmodel` in the published package; the retired fused `prefill.py`
 experiment is not part of this release (see `Q38FN_RELEASE.md`).
 
+## Shared source with `models/q4a35`
+
+`models/q38fn` is a self-contained source snapshot.  It does not import from or
+modify `models/q4a35`; keeping the Qwen4 MD5 baseline immutable is a release
+constraint.  Relative to `models/q4a35/overlay/sgl-kernel-axera/python/
+sgl_kernel_axera/models/qwen38_fn/` (the `origin/main` reference at
+`9496b89d`), 21 filenames are common:
+
+- Nine are byte-identical: `__init__.py`, `dense_nvfp4.py`,
+  `layered_decode_r9.py`, `layered_decode_r11.py`, `layered_head.py`,
+  `ops.py`, `pre_qsa_longctx.py`, `pre_qsa_v2.py`, and `qwen4_config.py`.
+  Their canonical shared reference is the same-named file under
+  `models/q4a35/overlay/.../qwen38_fn/`.  q38fn keeps byte-identical frozen
+  copies in its overlay so one checkout is sufficient for reproducibility and
+  a later q4a35 change cannot silently alter this release.
+- Twelve differ because q38fn is the 48-layer (36 GDN + 12 QSA, hidden 2560)
+  Flash-Next release lineage while q4a35 carries the later Qwen4-35B geometry
+  and r50/r52/r53 experiments: `dec_loop40_longctx.py` (layer count is
+  `ACTIVE.num_layers // 4` rather than a fixed ten blocks), `indexer.py`
+  (q4a35 adds multi-row DDR zero/synchronization hooks), `layered_decode.py`
+  (HC/QSA buffer placement, opt2 tiling, and r50 injection paths),
+  `layered_decode_35b.py` (Q4_CONFIG assertion), `layered_decode_r12.py`
+  (q4a35 test/runtime-index and `flat3d` state hooks), `layered_gdn.py`
+  (`state_view` publication semantics), `layered_split.py` (q4a35 adds
+  `valid_tokens`, expert row tiling, private maps, HC sharding, and a 512-row
+  tier), `model.py` (q4a35 adds valid-token MoE/head handling), `ple.py`
+  (layer/geometry-specific PLE), `pre_moe_upwrap.py` (q38fn derives constants
+  from `ACTIVE` and supports `R48_NO_VALID_TOKENS`), `qsa_layer.py` (decode
+  buffer/publication differences), and `qsa_longctx.py` (q38fn retains the
+  one-row query and opt2 `ic_tile` paths; q4a35 adds verify helpers).
+
+q4a35-only sources are `mtp_r50.py`, `verify4_r50.py`,
+`verify_loop40_longctx.py`, `pre_gdn_v2.py`, and `v8g_kernels.py`.  q38fn-only
+sources are `decode.py`, `layered.py`, `layered_decode_all.py`,
+`layered_decode_topk.py`, `layered_qsa.py`, `mtp.py`, `prefill.py`,
+`probe_r17n.py`, `verify.py`, and `weights.py`.  Treat q4a35 as a layout
+reference, not a dependency.
+
 ## Quick start
 
 ### 1. Prepare two clean source checkouts

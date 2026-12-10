@@ -104,7 +104,7 @@ Source: `npu-q38 @ 02283a7eb2` (dirty release tree) plus
 workspace.  These files are kept separate because their `qwen38_fn` modules
 differ substantially from r28 and must not be mixed with the modern tree.
 
-### `sgl-kernel-axera/python/sgl_kernel_axera/` (23 files)
+### `sgl-kernel-axera/python/sgl_kernel_axera/` (25 files)
 
 - Added: `attention/qsa.py`, `models/common/gated_residual.py`,
   `models/kernel.py`, and
@@ -143,13 +143,23 @@ differ substantially from r28 and must not be mixed with the modern tree.
 `models/q38fn` carries its own `qwen38_fn` sources.  It does **not** point at
 `models/q4a35` and does not modify it.  The two releases share the same general
 layer vocabulary, but the q38fn r28 sources are a different branch/geometry
-(48 layers: 36 GDN + 12 QSA, 2560 hidden) and differ in many files, including
-`indexer.py`, `layered_decode.py`, `layered_decode_35b.py`,
-`layered_decode_r12.py`, `layered_gdn.py`, `layered_split.py`, `model.py`,
-`ple.py`, `pre_moe_upwrap.py`, `qsa_layer.py`, `qsa_longctx.py`, and
-`dec_loop40_longctx.py`.  q4a35 has extra MTP/verify files
-(`mtp_r50.py`, `verify4_r50.py`, `verify_loop40_longctx.py`,
-`pre_gdn_v2.py`, `v8g_kernels.py`) that q38fn does not use; q38fn has older
-`decode.py`, `layered.py`, `layered_qsa.py`, `mtp.py`, `prefill.py`,
-`probe_r17n.py`, `verify.py`, and `weights.py` sources retained for
-completeness.  Treat q4a35 as a layout/reference, not as a drop-in dependency.
+(48 layers: 36 GDN + 12 QSA, 2560 hidden).
+
+Of the 21 common `qwen38_fn` filenames, nine are byte-identical and twelve
+differ.  The identical set is `__init__.py`, `dense_nvfp4.py`,
+`layered_decode_r9.py`, `layered_decode_r11.py`, `layered_head.py`, `ops.py`,
+`pre_qsa_longctx.py`, `pre_qsa_v2.py`, and `qwen4_config.py`.  Their canonical
+shared reference is `models/q4a35/overlay/sgl-kernel-axera/python/
+sgl_kernel_axera/models/qwen38_fn/`; q38fn nevertheless retains byte-identical
+copies so the overlay is a frozen, one-checkout snapshot.  The divergent set is
+`dec_loop40_longctx.py`, `indexer.py`, `layered_decode.py`,
+`layered_decode_35b.py`, `layered_decode_r12.py`, `layered_gdn.py`,
+`layered_split.py`, `model.py`, `ple.py`, `pre_moe_upwrap.py`, `qsa_layer.py`,
+and `qsa_longctx.py`; the reasons are itemized in `README.md`.
+
+q4a35 has extra MTP/verify files (`mtp_r50.py`, `verify4_r50.py`,
+`verify_loop40_longctx.py`, `pre_gdn_v2.py`, `v8g_kernels.py`) that q38fn does
+not use; q38fn has older `decode.py`, `layered.py`, `layered_qsa.py`, `mtp.py`,
+`prefill.py`, `probe_r17n.py`, `verify.py`, and `weights.py` sources retained
+for completeness.  Treat q4a35 as a layout/reference, not as a drop-in
+dependency.

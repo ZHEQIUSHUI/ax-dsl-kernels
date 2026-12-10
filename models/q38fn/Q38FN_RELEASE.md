@@ -178,7 +178,9 @@ schedule-jitter family: reruns produced `783,672`, `783,640`, `783,352`,
 `PYTHONHASHSEED=0` reproducibly selects `783,512` bytes.  This is the same
 class of `pre_moe_2048` backend jitter recorded in the Qwen4 release
 (`models/q4a35/Q4A35_RELEASE.md` §4): raw graph bodies differ in encoding,
-while graph IO and numerics are unchanged.
+while graph IO is unchanged.  The source reports record rounding-level numeric
+equivalence for the published role; the jitter variants themselves were not
+board-tested during fnp.
 
 ## 5. Unverified / out of scope
 
