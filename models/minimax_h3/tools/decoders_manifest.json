@@ -1,0 +1,37 @@
+{
+  "_comment": "DSL decoder deliverables for the MiniMax H3 serving integration: video Sol-H3-VAE + audio BigVGAN. Served by the self-contained runners in sglang_axera/.../minimax_h3_{video,audio}_vae/axera_dsl_decoder.py (env-gated, startup-staged weights, no-compile guard); kernel caches are host-precompiled by the compile_*_host.py drivers in this directory and pushed to the board's MINIMAX_H3_BRUN_CACHE. Weights and caches live outside the repo; pinned by sha256 where available. NOTE: cache keys bind to THIS repo's axnn build — the campaign tarballs below were compiled on other trees and are kept as quality/latency provenance, not for replay here.",
+  "video_vae_decoder_sol": {
+    "artifact_mxfp8": "axmodels_hub/video_vae_decoder_sol/minimax_h3_sol_vae_mxfp8.safetensors",
+    "sha256_mxfp8": "766e7d46b374c371725146b550004fe0e1ceb35b660d8cb8b5db962988448dcf",
+    "bytes_mxfp8": 2036075896,
+    "artifact_int8_fallback": "axmodels_hub/video_vae_decoder_sol/minimax_h3_sol_vae_int8_convrot.safetensors",
+    "sha256_int8_fallback": "a742069ba173bc3aba64cf8d8289d073e0818f2753f2fc2768f0342645089682",
+    "bytes_int8_fallback": 1988306504,
+    "io_contract": "[1, 24, T, H, W] de-normalized latent -> raw model-space frames [1, 3, 4T-3*ceil(T/5), 16H, 16W] FP16 on host; the serving stage finalizes (ImageNet denorm + clamp). Stills (T=1) supported by the runner.",
+    "kernel_family": "ax-kernels/ax_kernels/minimax_h3_sol_vae",
+    "serving_env": "SGLANG_AXERA_H3_VIDEO_DECODER=<weights safetensors>; SGLANG_AXERA_H3_VIDEO_DECODER_DTYPE=mxfp8|int8|fp16 (default mxfp8); MINIMAX_H3_BRUN_CACHE=<cache dir>",
+    "cache_note": "kernel graphs are keyed by clip geometry: compile per shape with compile_sol_vae_host.py (production [57,48,84] -> 192 frames, ~43 entries, ~39 min cold for mxfp8)",
+    "campaign_cache_provenance": {
+      "mxfp8": "axmodels_hub/video_vae_decoder_sol/sol_cache_mxfp8.tgz (sha256 f1063a6f18b359e4d61cd6377af16a78f70c793541c9c085f4bd046bcc0667fe, compiled on the pre-E2E tree)",
+      "int8": "axmodels_hub/video_vae_decoder_sol/sol_cache_prod.tgz (sha256 048e9a9e240465200789edb728bb4606490b2b559bcbdf30fcdc787bcaf279f7, compiled on the pre-E2E tree)"
+    },
+    "board_acceptance": {
+      "mxfp8": "38.59 s warm / 42.40 dB vs production dump (ai03, 2026-11-11, clip [1,24,57,48,84] -> 192 frames, 4 cores)",
+      "int8": "82.42 s warm / 42.43 dB (AX8860P .155, 2026-11-11; QAT convrot line, kept as validated fallback and acceptance reference)",
+      "note": "mxfp8 is the designated production path (Sol-H3-VAE-NPU移植结论.md §7); board MX load needs driver >= V0.6.0_20261111020145 and revalidation after the 2026-11-19 driver cold reset"
+    },
+    "build_entry": "compile_sol_vae_host.py",
+    "board_runner": "run_sol_decode_brun.py"
+  },
+  "audio_vae_decoder": {
+    "artifact": "<model bundle>/audio_vae/diffusion_pytorch_model*.safetensors (the standard fp32 VAE checkpoint; only the decoder half is consumed — no separate weights artifact)",
+    "io_contract": "[B=2, 32, T] de-normalized latent (stereo channels as batch) -> [1, 2, T*800] FP32 waveform @32 kHz clamped [-1,1]; request steps are zero-padded to max_latent_steps=200 multiples so the cache span set is fixed at {200, 242, 284} rows for any request length",
+    "kernel_family": "ax-kernels/ax_kernels/minimax_h3_audio_vae",
+    "serving_env": "SGLANG_AXERA_H3_AUDIO_DECODER=<checkpoint file or dir>; SGLANG_AXERA_H3_AUDIO_DECODER_DTYPE=bf16|fp8|fp4|nvfp4 (default bf16); MINIMAX_H3_BRUN_CACHE=<cache dir>",
+    "board_acceptance": {
+      "status": "DSL line NOT yet board-validated; first validation entry is run_audio_dsl_decode_brun.py (--ref against a torch fp32 reference or the AIR 9-segment chain output). The board-validated AIR reference is the 9-segment axmodel chain: 0.63 s / 31.59 dB at T=200, fixed-window (kept out of serving: serving audio lengths are arbitrary and the DSL halo chunking is exact for any T)."
+    },
+    "build_entry": "compile_audio_vae_host.py",
+    "board_runner": "run_audio_dsl_decode_brun.py"
+  }
+}

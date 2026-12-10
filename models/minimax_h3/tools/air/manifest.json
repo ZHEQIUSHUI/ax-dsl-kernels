@@ -1,0 +1,35 @@
+{
+  "_comment": "AIR encoder deliverables for the MiniMax H3 serving integration. Served by the self-contained runners in sglang_axera/.../models/vaes/minimax_h3_{audio,video}_vae/axera_air_encoder.py (env-gated); host-compiled by the *_build.py scripts in this directory. Artifacts live outside the repo (axmodels_hub / board payload); pin them by sha256 here.",
+  "audio_vae_encoder": {
+    "artifact": "axmodels_hub/audio_vae_encoder/audio_vae_encoder_npu2nat_fullgraph.axmodel",
+    "sha256": "601cbe5eef2d798d239a8ff3cdac516e436b37df5c221500a1cf26c3d678c2b2",
+    "bytes": 349008899,
+    "io_contract": "[2, 1, 800*T] fp32 -> [2, 32, T] fp32 (stereo-as-batch; T=207 for this copy, the 5 s deliverable is T=200/160000)",
+    "graph_baked_tail": "(z - mean) / std latent normalization is inside the graph; the serving runner inverts it host-side",
+    "serving_env": "SGLANG_AXERA_H3_AUDIO_VAE=<axmodel path>",
+    "board_acceptance": {
+      "latency_s_per_call": 0.34,
+      "snr_db_vs_torch": 35.61,
+      "corr": 0.99986,
+      "workload": "[2,1,160000] stereo -> [2,32,200] latent, AX8860 NPU2 native full graph"
+    },
+    "build_entry": "audio_vae_encoder_build.py",
+    "board_runner": "audio_vae_encoder_board_np.py"
+  },
+  "video_vae_keyframe_encoder": {
+    "artifact": "axmodels_hub/video_vae_encoder/video_enc_tile256_npu4.axmodel",
+    "sha256": "6fc9d682cb692be2e49d87e806ea421e74551b691dd3412479074987d814f668",
+    "io_contract": "[1, 3, 256, 256] fp32 -> [1, 48, 16, 16] fp32 moments (mean|logvar 24+24 ch); one call per 256 px tile, linear-blend assembly + seed-42 posterior on host",
+    "serving_env": "SGLANG_AXERA_H3_VIDEO_VAE=<axmodel path>",
+    "board_acceptance": {
+      "moments_snr_db_vs_gpu_dump": 43.77,
+      "rows_snr_db_vs_gpu_dump": 30.44,
+      "note": "dump carries a 43.4 dB TF32 floor; bf16 conv-boundary rounding dominates"
+    },
+    "build_entry": "video_vae_encoder_build.py",
+    "board_runner": "video_vae_encoder_board_np.py"
+  },
+  "not_in_repo_yet": {
+    "multiframe_video_encoder": "MF compile sources and DSL kernels stay in the campaign workspace until MF integration lands"
+  }
+}
