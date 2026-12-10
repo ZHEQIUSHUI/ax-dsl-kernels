@@ -15,15 +15,15 @@
 
 ## 1. 下载权重并准备板端文件
 
-| 组件                      | 来源和文件                                                                                   | 在这条链路中的用途                                                                                                                                                                       |
-| ------------------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 流水线及音频编码器        | Hugging Face `MiniMaxAI/MiniMax-H3`，`FL2VA/` 分区；音频权重是 `audio_vae/model.safetensors` | 提供 `model_index.json`、各组件配置、tokenizer、processor 和音频 AIR 编译源。保留发布目录结构；用 FP8 payload 推理不等于可以删除加载器要枚举的文件。                                     |
-| DiT                       | `Comfy-Org/MiniMax-H3`：`diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors`    | 打包 FP8 基础权重及共享权重；无需另外下载一个 BF16 DiT 用来打包。                                                                                                                        |
-| 四步 LoRA                 | 同上：`loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`                 | 与上述 DiT 成对打包；服务不要再用 `--lora-path` 重复加载。                                                                                                                               |
-| Qwen3-VL 文本和视觉编码器 | 同上：`text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`                           | 同一文件含 LLM 和 ViT。服务读取折叠过 AWQ `pre_quant_scale` 的副本。Refiner 的权重来自 DiT 的 `shared.pt`，无需单独下载。                                                                |
-| 视频关键帧编码器          | 同上：`vae/minimax_h3_video_vae_fp16.safetensors`                                            | 视频 AIR 编译源，含脚本读取的 latent 统计元数据。                                                                                                                                        |
-| 音频解码器                | 同上：`vae/minimax_h3_audio_vae_fp32.safetensors`                                            | BigVGAN 直接读取已合并 weight norm 的权重；与音频 AIR 的源文件分开指定。                                                                                                                 |
-| Sol 视频解码器            | **项目交付件** `minimax_h3_sol_vae_mxfp8.safetensors`                                        | 从项目模型制品库索取 `tools/minimax_h3/decoders_manifest.json` 中 `video_vae_decoder_sol.artifact_mxfp8` 对应的文件。公开的 Comfy FP16 版不是这一文件；仓库未给出 MXFP8 的公开下载地址。 |
+| 组件                      | 来源和文件                                                                                   | 在这条链路中的用途                                                                                                                                                                                                        |
+| ------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 流水线及音频编码器        | Hugging Face `MiniMaxAI/MiniMax-H3`，`FL2VA/` 分区；音频权重是 `audio_vae/model.safetensors` | 提供 `model_index.json`、各组件配置、tokenizer、processor 和音频 AIR 编译源。保留发布目录结构；用 FP8 payload 推理不等于可以删除加载器要枚举的文件。                                                                      |
+| DiT                       | `Comfy-Org/MiniMax-H3`：`diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors`    | 打包 FP8 基础权重及共享权重；无需另外下载一个 BF16 DiT 用来打包。                                                                                                                                                         |
+| 四步 LoRA                 | 同上：`loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`                 | 与上述 DiT 成对打包；服务不要再用 `--lora-path` 重复加载。                                                                                                                                                                |
+| Qwen3-VL 文本和视觉编码器 | 同上：`text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`                           | 同一文件含 LLM 和 ViT。服务读取折叠过 AWQ `pre_quant_scale` 的副本。Refiner 的权重来自 DiT 的 `shared.pt`，无需单独下载。                                                                                                 |
+| 视频关键帧编码器          | 同上：`vae/minimax_h3_video_vae_fp16.safetensors`                                            | 视频 AIR 编译源，含脚本读取的 latent 统计元数据。                                                                                                                                                                         |
+| 音频解码器                | 同上：`vae/minimax_h3_audio_vae_fp32.safetensors`                                            | BigVGAN 直接读取已合并 weight norm 的权重；与音频 AIR 的源文件分开指定。                                                                                                                                                  |
+| Sol 视频解码器            | 同上：`vae/minimax_h3_sol_vae_fp16.safetensors`                                              | 用 `tools/minimax_h3/quantize_sol_vae_mxfp8.py` 做仅权重 MXFP8 离线量化，生成 `minimax_h3_sol_vae_mxfp8.safetensors`（与 `tools/minimax_h3/decoders_manifest.json` 中 `video_vae_decoder_sol.sha256_mxfp8` 逐字节一致）。 |
 
 在有 AXERA 开发环境和 Hugging Face CLI（`hf`）的主机执行。完整 `FL2VA` 分区较大，若已有同版本完整分区，可复用，无需下载 `Ref2VA`。下面只把板端会用到的文件放入 `deploy/`；下载的原始 Comfy 权重保存在 `sources/`。
 
@@ -40,14 +40,17 @@ hf download Comfy-Org/MiniMax-H3 --local-dir "$SRC" \
   diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors \
   loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors \
   text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
-  vae/minimax_h3_video_vae_fp16.safetensors vae/minimax_h3_audio_vae_fp32.safetensors
+  vae/minimax_h3_video_vae_fp16.safetensors vae/minimax_h3_audio_vae_fp32.safetensors \
+  vae/minimax_h3_sol_vae_fp16.safetensors
 ```
 
-把取得的 Sol MXFP8 文件放入 `$DEP/weights/`，先校验再编译。**若没有这个文件，先取得交付件；主机预编译不会生成它。**
+在主机完成 Sol 视频解码器 MXFP8 量化、DiT 打包和 TE AWQ `pre_quant_scale` 折叠，并校验关键产物。
 
 ```bash
 set -e
 export SOL="$DEP/weights/minimax_h3_sol_vae_mxfp8.safetensors"
+python "$T/quantize_sol_vae_mxfp8.py" \
+  --input "$SRC/vae/minimax_h3_sol_vae_fp16.safetensors" --output "$SOL"
 printf '%s  %s\n' 766e7d46b374c371725146b550004fe0e1ceb35b660d8cb8b5db962988448dcf "$SOL" | sha256sum -c -
 test -s "$BUNDLE/model_index.json" && test -s "$BUNDLE/audio_vae/model.safetensors"
 
