@@ -15,6 +15,9 @@ at load and runs a kernel directory through the model adapter its `manifest.json
 | `models/qwen3_embedding` | Qwen3-Embedding-0.6B | `qwen3` |
 | `models/qwen3_asr` | Qwen3-ASR-0.6B / 1.7B (text model + audio encoder) | `qwen3`, `qwen3_asr` |
 | `models/qwen3_tts` | Qwen3-TTS-0.6B / 1.7B (talker, code predictor, codec decoder) | `qwen3`, `qwen3_tts` |
+| `models/minimax_h3` | MiniMax-H3 single-stage 4-step Turbo LoRA Dense DiT Attn, TE/ViT, Audio/Sol VAE & AIR builders | `sglang_axera` |
+| `models/minimax_h3_lowmem` | MiniMax-H3 low-memory staging & Ping-Pong layer (Dual CMM Arena, Form-B streamer, lazy VAEs; pairs with `minimax_h3` / `minimax_h3_sol`) | `sglang_axera` |
+| `models/minimax_h3_sol` | MiniMax-H3 two-stage Sol-H3-Spark cascade (Upscaler/Adapter, LTX-2.5 22B Sol/VSA, THWC Conv3D VAE) | `sglang_axera` |
 | `tools/manifest` | `mkmanifest.py`: a kernel directory's `manifest.json` from its kernels' IO tables and layouts | |
 | `tools/board` | board programs: `axrun` (one kernel with inputs by name, timed), `iojson` (a kernel's IO table), multi-core tests | |
 

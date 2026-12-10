@@ -1,0 +1,2677 @@
+diff --git a/axnn/axnn/backend/ax8860/backend_checker.py b/axnn/axnn/backend/ax8860/backend_checker.py
+index 8ca85f6c..63ed6dab 100644
+--- a/axnn/axnn/backend/ax8860/backend_checker.py
++++ b/axnn/axnn/backend/ax8860/backend_checker.py
+@@ -37,23 +37,107 @@ def AX8860_conv_v2_check(
+     outputs_spec: typing.Dict[str, tensor.Tensor],
+ ) -> typing.Tuple[bool, str]:
+     del npu_backend
+-    if any(t.dtype != datatype.bf16 for t in (inputs_spec["x"], inputs_spec["w"], outputs_spec["r"])):
+-        return (False, "AX8860 AxConvV2 supports BF16 x, w and output only")
+-    if tuple(attrs.get("dilation")) != (1,):
+-        return (False, "AX8860 AxConvV2 supports dilation=1 only")
+-    if attrs.get("layout") == "NLC":
+-        if attrs.get("group") == 1:
+-            return (True, "AX8860 supports BF16 runtime-weight Conv1D")
+-        if attrs.get("group") == inputs_spec["x"].shape[2]:
+-            weight_shape = inputs_spec["w"].shape
+-            if weight_shape[0] != inputs_spec["x"].shape[2] or weight_shape[1] != 1:
+-                return (False, "AX8860 NLC depthwise AxConvV2 requires w [C, 1, K]")
+-            return (True, "AX8860 supports BF16 runtime-weight NLC depthwise Conv1D")
+-    if attrs.get("layout") == "NCL" and attrs.get("group") == inputs_spec["x"].shape[1]:
+-        if inputs_spec["w"].shape != (inputs_spec["x"].shape[1], 1, inputs_spec["w"].shape[2]):
+-            return (False, "AX8860 depthwise AxConvV2 requires w [C, 1, K]")
+-        return (True, "AX8860 supports BF16 runtime-weight depthwise Conv1D")
+-    return (False, "AX8860 AxConvV2 supports NLC group=1/depthwise or NCL depthwise only")
++    tx = inputs_spec["x"]
++    tw = inputs_spec["w"]
++    tb = inputs_spec.get("b")
++    tr = outputs_spec["r"]
++    tensors_to_check = [tx, tw, tr] + ([tb] if tb is not None else [])
++    if any(t.dtype != datatype.bf16 for t in tensors_to_check):
++        return (False, "AX8860 AxConvV2 supports BF16 x, w, optional b and output only")
++    if tb is not None and (len(tb.shape) != 1 or tb.shape[0] != tw.shape[0]):
++        return (False, "AX8860 AxConvV2 bias shape must be [OC]")
++
++    from axnn.backend.ax8860.oprimpl.conv_constants import KERNEL_LIMIT, STRIDE_LIMIT
++
++    layout = attrs.get("layout")
++    if layout in ("NLC", "NCL"):
++        if len(tx.shape) != 3 or len(tw.shape) != 3 or len(tr.shape) != 3:
++            return (False, "AX8860 1D AxConvV2 expects rank-3 x, w and r")
++        stride = tuple(attrs.get("stride"))
++        padding = tuple(attrs.get("padding"))
++        dilation = tuple(attrs.get("dilation"))
++        if len(stride) != 1 or len(padding) != 2 or len(dilation) != 1:
++            return (False, "AX8860 1D AxConvV2 expects stride(1), padding(2), dilation(1)")
++        if dilation != (1,):
++            return (False, "AX8860 1D AxConvV2 supports dilation=1 only")
++        kernel = tw.shape[2]
++        stride_w = stride[0]
++        if kernel > KERNEL_LIMIT:
++            return (False, f"AX8860 1D AxConvV2 requires kernel <= {KERNEL_LIMIT}")
++        if stride_w < 1:
++            return (False, "AX8860 1D AxConvV2 requires stride >= 1")
++        if layout == "NLC":
++            if attrs.get("group") == 1:
++                if tx.shape[2] != tw.shape[1]:
++                    return (False, "AX8860 NLC AxConvV2 group=1 requires matching x/w channels")
++                if kernel > 1 and (stride_w > STRIDE_LIMIT or stride_w > kernel):
++                    return (False, f"AX8860 1D AxConvV2 requires stride <= min({STRIDE_LIMIT}, kernel)")
++                return (True, "AX8860 supports BF16 runtime-weight Conv1D")
++            if attrs.get("group") == tx.shape[2]:
++                if tw.shape[0] != tx.shape[2] or tw.shape[1] != 1:
++                    return (False, "AX8860 NLC depthwise AxConvV2 requires w [C, 1, K]")
++                if stride_w > STRIDE_LIMIT or stride_w > kernel:
++                    return (False, f"AX8860 1D depthwise AxConvV2 requires stride <= min({STRIDE_LIMIT}, kernel)")
++                return (True, "AX8860 supports BF16 runtime-weight NLC depthwise Conv1D")
++        if layout == "NCL" and attrs.get("group") == tx.shape[1]:
++            if tw.shape != (tx.shape[1], 1, tw.shape[2]):
++                return (False, "AX8860 depthwise AxConvV2 requires w [C, 1, K]")
++            if stride_w > STRIDE_LIMIT or stride_w > kernel:
++                return (False, f"AX8860 1D depthwise AxConvV2 requires stride <= min({STRIDE_LIMIT}, kernel)")
++            return (True, "AX8860 supports BF16 runtime-weight depthwise Conv1D")
++        return (False, "AX8860 1D AxConvV2 supports NLC group=1/depthwise or NCL depthwise only")
++
++    if layout in ("NDHWC", "NCDHW"):
++        if len(tx.shape) != 5 or len(tw.shape) != 5 or len(tr.shape) != 5:
++            return (False, "AX8860 3D AxConvV2 expects rank-5 x, w and r")
++        input_channels = tx.shape[-1] if layout == "NDHWC" else tx.shape[1]
++        stride = tuple(attrs.get("stride"))
++        padding = tuple(attrs.get("padding"))
++        dilation = tuple(attrs.get("dilation"))
++        if len(stride) != 3 or len(padding) != 6 or len(dilation) != 3:
++            return (False, "AX8860 3D AxConvV2 expects stride(3), padding(6), dilation(3)")
++        oc, w_ic, kd, kh, kw = tw.shape
++        sd, sh, sw = stride
++        dd, dh, dw = dilation
++        group = attrs.get("group")
++        if group < 1:
++            return (False, "AX8860 3D AxConvV2 requires group >= 1")
++        if sd < 1 or sh < 1 or sw < 1:
++            return (False, "AX8860 3D AxConvV2 requires stride >= 1")
++
++        # Depthwise temporal Conv3D: groups == C, kernel (kD, 1, 1), stride (sD, 1, 1), dilation (1, 1, 1).
++        if group > 1:
++            if (
++                group == input_channels
++                and oc == input_channels
++                and w_ic == 1
++                and (kh, kw) == (1, 1)
++                and (sh, sw) == (1, 1)
++                and padding[2:] == (0, 0, 0, 0)
++                and (dd, dh, dw) == (1, 1, 1)
++                and kd <= KERNEL_LIMIT
++                and (kd == 1 or (sd <= STRIDE_LIMIT and sd <= kd))
++            ):
++                return (True, "AX8860 supports BF16 runtime-weight depthwise temporal Conv3D")
++            return (False, "AX8860 3D AxConvV2 supports group=1 or depthwise temporal (kD, 1, 1) only")
++
++        if w_ic != input_channels:
++            return (False, "AX8860 3D AxConvV2 input and weight channels must match")
++        # Non-overlapping patch-embed path supports arbitrary kernel == stride with dilation=1.
++        if dilation == (1, 1, 1) and stride == (kd, kh, kw):
++            return (True, "AX8860 supports BF16 runtime-weight patch-embed Conv3D")
++        if dd != 1 or dh != 1:
++            return (False, "AX8860 3D AxConvV2 supports dilation=1 on D and H axes only")
++        if kd > KERNEL_LIMIT or kh > KERNEL_LIMIT:
++            return (False, f"AX8860 3D AxConvV2 requires kD, kH <= {KERNEL_LIMIT} when stride != kernel")
++        if (kd > 1 and (sd > STRIDE_LIMIT or sd > kd)) or (kh > 1 and (sh > STRIDE_LIMIT or sh > kh)):
++            return (
++                False,
++                f"AX8860 3D AxConvV2 requires sD <= min({STRIDE_LIMIT}, kD) and sH <= min({STRIDE_LIMIT}, kH)",
++            )
++        return (True, "AX8860 supports BF16 runtime-weight Conv3D")
++
++    return (False, "AX8860 AxConvV2 supports NLC, NCL, NDHWC, and NCDHW layouts only")
+ 
+ 
+ def AX8860_convtranspose_check(
+diff --git a/axnn/axnn/backend/ax8860/oprimpl/conv_v2.py b/axnn/axnn/backend/ax8860/oprimpl/conv_v2.py
+index d379f0bf..297d7edf 100644
+--- a/axnn/axnn/backend/ax8860/oprimpl/conv_v2.py
++++ b/axnn/axnn/backend/ax8860/oprimpl/conv_v2.py
+@@ -2,9 +2,20 @@ import typing
+ 
+ import numpy as np
+ 
+-from axnn.backend.ax8860 import backend_checker
++from axnn.backend.ax8860 import backend_checker, spec
+ from axnn.backend.ax8860.oprimpl import conv_utils
+ from axnn.backend.ax8860.oprimpl.conv_common import get_iocb_size
++from axnn.backend.ax8860.oprimpl.conv_constants import (
++    AXI_WIDTH_BIT,
++    HEIGHT_LIMIT,
++    IFM_LIMIT,
++    KERNEL_LIMIT,
++    PAD_LIMIT,
++    PIXEL_PER_CYCLE,
++    STRIDE_LIMIT,
++    WEIGHT_BUFFER_SIZE,
++    WIDTH_LIMIT,
++)
+ from axnn.opset import datatype
+ from axnn.opset import graph_builder
+ from axnn.opset import oprdef
+@@ -12,26 +23,387 @@ from axnn.opset import tensor
+ from axnn.opset import utils
+ 
+ 
++def _make_slices(length: int, tile_size: int) -> typing.List[slice]:
++    return [slice(start, min(start + tile_size, length)) for start in range(0, length, tile_size)]
++
++
++def _needs_materialize_padding(pad_before: int, pad_after: int, kernel: int, stride: int) -> bool:
++    """Return whether padding on an axis must be materialized via AxPad before hardware CONV.
++
++    Materialize when padding exceeds hardware PAD_LIMIT, when k==1 with stride>1 needs explicit
++    subsampling, or when pad >= kernel (which could otherwise leave a tiled slice with zero
++    valid input pixels).
++    """
++    return (
++        pad_before > PAD_LIMIT
++        or pad_after > PAD_LIMIT
++        or pad_before >= kernel
++        or pad_after >= kernel
++        or (kernel == 1 and stride > 1)
++    )
++
++
++def _slice_1d_conv_input(
++    o_start: int,
++    o_end: int,
++    stride: int,
++    kernel: int,
++    pad_before: int,
++    pad_after: int,
++    input_size: int,
++) -> typing.Tuple[slice, int, int]:
++    del pad_after
++    raw_start = o_start * stride - pad_before
++    raw_end = (o_end - 1) * stride + kernel - pad_before
++    sub_pad_before = max(0, -raw_start)
++    sub_pad_after = max(0, raw_end - input_size)
++    in_start = max(0, raw_start)
++    in_end = min(input_size, raw_end)
++    assert 0 <= in_start < in_end <= input_size, (
++        f"conv input slice is empty or invalid: [{in_start}:{in_end}] for input_size={input_size}, "
++        f"o=[{o_start}:{o_end}], stride={stride}, kernel={kernel}, pad_before={pad_before}"
++    )
++    return slice(in_start, in_end), sub_pad_before, sub_pad_after
++
++
++def _encode_bf16_weight(graph: graph_builder.GraphBuilder, weight_4d: tensor.Tensor) -> tensor.Tensor:
++    if weight_4d.bit_strides[-1] != weight_4d.num_bits:
++        weight_4d = graph.mv({}, {"x": weight_4d})["r"]
++    output_channels, input_channels, kh, kw = weight_4d.shape
++    ic_block, oc_block, _ = get_iocb_size(utils.DType(weight_4d.dtype))
++    padded_ic = utils.align(input_channels, ic_block)
++    # Match the Conv encoder's small-OC rule: a sub-OC below one full block
++    # uses the next power-of-two lane count instead of a full OCB.
++    padded_oc = utils.a_align(output_channels, oc_block)
++    if padded_ic != input_channels or padded_oc != output_channels:
++        weight_4d = graph.AxPad(
++            {
++                "value": 0,
++                "padding": (
++                    0,
++                    padded_oc - output_channels,
++                    0,
++                    padded_ic - input_channels,
++                    0,
++                    0,
++                    0,
++                    0,
++                ),
++            },
++            {"x": weight_4d},
++        )["r"]
++
++    encoded_oc_block = oc_block if padded_oc >= oc_block else padded_oc
++    oc_blocks = padded_oc // encoded_oc_block
++    ic_blocks = padded_ic // ic_block
++    weight_layout = graph.reshape(
++        {"shape": (oc_blocks, encoded_oc_block, ic_blocks, ic_block, kh, kw)},
++        {"x": weight_4d},
++    )["r"]
++    weight_layout = graph.AxTranspose({"perm": (0, 4, 5, 2, 1, 3)}, {"x": weight_layout})["r"]
++    return graph.reshape(
++        {"shape": (oc_blocks * kh * kw, ic_blocks * encoded_oc_block * ic_block)},
++        {"x": weight_layout},
++    )["r"]
++
++
++def _build_bf16_bk(
++    graph: graph_builder.GraphBuilder,
++    bias_fp32: tensor.Tensor,
++    oc_slice: slice,
++    target_oc: typing.Optional[int] = None,
++) -> tensor.Tensor:
++    sub_oc = utils.length_of_slice(oc_slice)
++    effective_oc = sub_oc if target_oc is None else target_oc
++    # CONV hardware loads bias (FP32) followed by post_k (FP32), each 256-bit aligned (8 FP32s).
++    bk_oc = utils.align(effective_oc, 8)
++    sub_b = bias_fp32[oc_slice]
++    if sub_oc < bk_oc:
++        sub_b = graph.AxPad({"value": 0.0, "padding": (0, bk_oc - sub_oc)}, {"x": sub_b})["r"]
++    sub_b_2d = graph.reshape({"shape": (1, bk_oc)}, {"x": sub_b})["r"]
++    k_ones = graph.from_numpy(np.ones((1, bk_oc), dtype=np.float32))
++    return graph.AxConcat({"dim": 0}, {"xs": [sub_b_2d, k_ones]})["r"]
++
++
++def _plan_conv2d_tiling(
++    ic: int,
++    oc: int,
++    oh: int,
++    ow: int,
++    kh: int,
++    kw: int,
++    sh: int,
++    sw: int,
++) -> typing.Tuple[typing.List[slice], typing.List[slice], typing.List[slice], typing.List[slice]]:
++    bf16_dtype = utils.DType(datatype.bf16)
++    ic_block, oc_block, max_oc = get_iocb_size(bf16_dtype)
++    # Multi-tile OC slices must start on a 256-bit (16 BF16 element) boundary.
++    oc_slice_align = max(AXI_WIDTH_BIT // bf16_dtype.num_bits, oc_block)
++    max_ic_oc_elems = WEIGHT_BUFFER_SIZE // (kh * kw * bf16_dtype.num_bits)
++
++    if oc <= max_oc and utils.a_align(oc, oc_block) * ic_block <= max_ic_oc_elems:
++        oc_tile = oc
++    else:
++        oc_tile = min(oc, max_oc)
++        oc_tile = max(oc_slice_align, (oc_tile // oc_slice_align) * oc_slice_align)
++        while utils.a_align(oc_tile, oc_block) * ic_block > max_ic_oc_elems and oc_tile > oc_slice_align:
++            oc_tile -= oc_slice_align
++
++    padded_oc_tile = utils.a_align(oc_tile, oc_block)
++    max_ic_wbuf = max(ic_block, (max_ic_oc_elems // padded_oc_tile) // ic_block * ic_block)
++
++    if (kh, kw) == (1, 1):
++        max_ic_ifm = IFM_LIMIT * ic_block
++    else:
++        min_ow = min(ow, PIXEL_PER_CYCLE)
++        min_ifm_w = (min_ow - 1) * sw + kw
++        if sw == 1:
++            min_w_blocks = utils.ceil_div(min_ifm_w, PIXEL_PER_CYCLE)
++        else:
++            min_w_blocks = utils.ceil_div(utils.ceil_div(min_ifm_w, sw), PIXEL_PER_CYCLE) * sw
++        max_ic_ifm = max(1, IFM_LIMIT // (kh * min_w_blocks)) * ic_block
++
++    ic_tile = min(ic, max_ic_wbuf, max_ic_ifm)
++    if ic_tile < ic:
++        ic_tile = max(ic_block, (ic_tile // ic_block) * ic_block)
++
++    if (kh, kw) == (1, 1):
++        ow_tile = min(ow, WIDTH_LIMIT)
++    else:
++        icb_act = utils.ceil_div(ic_tile, ic_block)
++
++        def _fits_ifm(cand_ow: int) -> bool:
++            ifm_w = (cand_ow - 1) * sw + kw
++            if sw == 1:
++                block_size = utils.ceil_div(ifm_w, PIXEL_PER_CYCLE) * icb_act
++            else:
++                block_size = utils.ceil_div(utils.ceil_div(ifm_w, sw), PIXEL_PER_CYCLE) * icb_act * sw
++            return kh * block_size <= IFM_LIMIT
++
++        max_ow = min(ow, WIDTH_LIMIT)
++        if _fits_ifm(max_ow):
++            ow_tile = max_ow
++        else:
++            ow_tile = 1
++            for cand in range((max_ow // PIXEL_PER_CYCLE) * PIXEL_PER_CYCLE, 0, -PIXEL_PER_CYCLE):
++                if _fits_ifm(cand):
++                    ow_tile = cand
++                    break
++            else:
++                for cand in range(min(max_ow, PIXEL_PER_CYCLE - 1), 0, -1):
++                    if _fits_ifm(cand):
++                        ow_tile = cand
++                        break
++
++    # Hardware checks iH + pad_top + pad_bottom == (oh_tile - 1) * sh + kh <= HEIGHT_LIMIT.
++    max_oh = max(1, (HEIGHT_LIMIT - kh) // sh + 1)
++    oh_tile = min(oh, max_oh)
++    return (
++        _make_slices(oh, oh_tile),
++        _make_slices(ow, ow_tile),
++        _make_slices(oc, oc_tile),
++        _make_slices(ic, ic_tile),
++    )
++
++
++def _prepare_runtime_conv2d_params(
++    graph: graph_builder.GraphBuilder,
++    weight_4d: tensor.Tensor,
++    bias_fp32: typing.Optional[tensor.Tensor],
++    oc_slices: typing.List[slice],
++    ic_slices: typing.List[slice],
++) -> typing.Tuple[typing.Dict[typing.Tuple[int, int], tensor.Tensor], typing.Dict[int, tensor.Tensor]]:
++    encoded_weights: typing.Dict[typing.Tuple[int, int], tensor.Tensor] = {}
++    encoded_bks: typing.Dict[int, tensor.Tensor] = {}
++    for oc_idx, oc_slice in enumerate(oc_slices):
++        if bias_fp32 is not None:
++            encoded_bks[oc_idx] = _build_bf16_bk(graph, bias_fp32, oc_slice)
++        for ic_idx, ic_slice in enumerate(ic_slices):
++            sub_weight = weight_4d[oc_slice, ic_slice, :, :]
++            encoded_weights[(oc_idx, ic_idx)] = _encode_bf16_weight(graph, sub_weight)
++    return encoded_weights, encoded_bks
++
++
++def _prepare_runtime_conv3d_folded_params(
++    graph: graph_builder.GraphBuilder,
++    tw: tensor.Tensor,
++    bias_fp32: typing.Optional[tensor.Tensor],
++    oc_slices: typing.List[slice],
++    ic_slices: typing.List[slice],
++) -> typing.Tuple[typing.Dict[typing.Tuple[int, int], tensor.Tensor], typing.Dict[int, tensor.Tensor]]:
++    """Slice and encode (oc, ic, kd, kh, kw) weights directly per (oc, fused_ic) tile.
++
++    Avoids materializing a full transposed (oc, kw, ic, kd, kh) copy in OCM when
++    folding kw into ic for sliding-window Conv3D.
++    """
++    _, ic, _, _, kw = tw.shape
++    encoded_weights: typing.Dict[typing.Tuple[int, int], tensor.Tensor] = {}
++    encoded_bks: typing.Dict[int, tensor.Tensor] = {}
++    for oc_idx, oc_slice in enumerate(oc_slices):
++        if bias_fp32 is not None:
++            encoded_bks[oc_idx] = _build_bf16_bk(graph, bias_fp32, oc_slice)
++        for ic_idx, ic_slice in enumerate(ic_slices):
++            start, stop = ic_slice.start, ic_slice.stop
++            parts = []
++            for kw_idx in range(start // ic, (stop - 1) // ic + 1):
++                local_start = max(0, start - kw_idx * ic)
++                local_stop = min(ic, stop - kw_idx * ic)
++                part = tw[oc_slice, local_start:local_stop, :, :, kw_idx : kw_idx + 1].squeeze_one(dim=-1)
++                if part.bit_strides[-1] != part.num_bits:
++                    part = graph.mv({}, {"x": part})["r"]
++                parts.append(part)
++            if len(parts) == 1:
++                sub_weight = parts[0]
++            else:
++                sub_weight = graph.AxConcat({"dim": 1}, {"xs": parts})["r"]
++            encoded_weights[(oc_idx, ic_idx)] = _encode_bf16_weight(graph, sub_weight)
++    return encoded_weights, encoded_bks
++
++
++def _emit_tiled_conv2d(
++    graph: graph_builder.GraphBuilder,
++    attrs_ir: oprdef.Attrs,
++    tx: tensor.Tensor,
++    tr: tensor.Tensor,
++    kernel: typing.Tuple[int, int],
++    stride: typing.Tuple[int, int],
++    padding: typing.Tuple[int, int, int, int],
++    oh_slices: typing.List[slice],
++    ow_slices: typing.List[slice],
++    oc_slices: typing.List[slice],
++    ic_slices: typing.List[slice],
++    encoded_weights: typing.Dict[typing.Tuple[int, int], tensor.Tensor],
++    encoded_bks: typing.Dict[int, tensor.Tensor],
++    prefix_tag: str = "",
++) -> None:
++    n_batch, ih, iw, _ = tx.shape
++    kh, kw = kernel
++    sh, sw = stride
++    p_top, p_bottom, p_left, p_right = padding
++    _, oc_block, _ = get_iocb_size(utils.DType(tr.dtype))
++    reduce_num = len(ic_slices)
++    need_presum = reduce_num > 1
++
++    for n_idx in range(n_batch):
++        n_slice = slice(n_idx, n_idx + 1)
++        for oh_idx, oh_slice in enumerate(oh_slices):
++            h_slice, sub_p_top, sub_p_bottom = _slice_1d_conv_input(
++                oh_slice.start, oh_slice.stop, sh, kh, p_top, p_bottom, ih
++            )
++            for ow_idx, ow_slice in enumerate(ow_slices):
++                w_slice, sub_p_left, sub_p_right = _slice_1d_conv_input(
++                    ow_slice.start, ow_slice.stop, sw, kw, p_left, p_right, iw
++                )
++                for oc_idx, oc_slice in enumerate(oc_slices):
++                    sub_tr = tr[n_slice, oh_slice, ow_slice, oc_slice]
++                    sub_oh = utils.length_of_slice(oh_slice)
++                    sub_ow = utils.length_of_slice(ow_slice)
++                    sub_oc = utils.length_of_slice(oc_slice)
++                    tile_prefix = (
++                        f"{prefix_tag}_n{n_idx}_h{oh_idx}_w{ow_idx}_oc{oc_idx}"
++                        if prefix_tag
++                        else f"n{n_idx}_h{oh_idx}_w{ow_idx}_oc{oc_idx}"
++                    )
++
++                    # When oc_pad_mode=1 (of_pixel_bits >= 256 and not 256-bit aligned), CONV emits
++                    # 256-bit-padded pixels, so a tight multi-pixel output must stage through an
++                    # A256-aligned buffer before copying back to the tight destination.
++                    of_pixel_bits = utils.a_align(sub_oc, oc_block) * sub_tr.num_bits
++                    need_aligned_tr = (
++                        sub_tr.is_contiguous_at(-1)
++                        and (sub_oh * sub_ow > 1)
++                        and of_pixel_bits >= AXI_WIDTH_BIT
++                        and of_pixel_bits % AXI_WIDTH_BIT != 0
++                    )
++                    if need_aligned_tr:
++                        conv_tr_storage, conv_tr = utils.align_tensor(
++                            tensor.Tensor(attrs_ir.addprefix(f"{tile_prefix}_out"), sub_tr.shape, sub_tr.dtype)
++                        )
++                        graph.append_extra_tensor(conv_tr_storage)
++                    else:
++                        conv_tr = sub_tr
++
++                    t_presum = None
++                    if need_presum:
++                        w_align = utils.align(sub_ow, PIXEL_PER_CYCLE)
++                        c_align = utils.a_align(sub_oc, oc_block)
++                        t_presum_a = tensor.Tensor(
++                            attrs_ir.addprefix(f"{tile_prefix}_presum"),
++                            (1, sub_oh, w_align, c_align),
++                            np.float32,
++                        )
++                        t_presum = t_presum_a[..., :sub_ow, :sub_oc]
++                        graph.append_extra_tensor(t_presum_a)
++
++                    sub_tbk = encoded_bks.get(oc_idx)
++                    for ic_idx, ic_slice in enumerate(ic_slices):
++                        sub_tx = tx[n_slice, h_slice, w_slice, ic_slice]
++                        sub_attrs = attrs_ir.copy_update(
++                            prefix=attrs_ir.addprefix(f"{tile_prefix}_ic{ic_idx}"),
++                            kernel=(kh, kw),
++                            stride=(sh, sw),
++                            padding=(sub_p_top, sub_p_bottom, sub_p_left, sub_p_right),
++                            dilation=(1, 1),
++                            group=1,
++                            layout="NHWC",
++                            const_inputs={},
++                        )
++                        is_first = ic_idx == 0
++                        is_last = ic_idx == reduce_num - 1
++                        use_bk = is_first and sub_tbk is not None
++                        t_out = conv_tr if is_last else t_presum
++                        t_pre = t_presum if (need_presum and is_last) else None
++                        nmc = need_presum and (0 < ic_idx < reduce_num - 1)
++                        conv_job = conv_utils.conv_atom_builder(
++                            sub_attrs,
++                            sub_tx,
++                            encoded_weights[(oc_idx, ic_idx)],
++                            sub_tbk if use_bk else None,
++                            t_out,
++                            t_pre=t_pre,
++                            cfg=conv_utils.ConvConfig(
++                                fetch_bk=use_bk,
++                                add_bias=use_bk,
++                                nmc=nmc,
++                                is_final_and_fp=is_last,
++                                fshape=sub_tx.shape,
++                                oshape=t_out.shape,
++                                post_acc_mul_en=0,
++                                groupN=0,
++                            ),
++                        )
++                        graph.append_job(conv_job)
++                    if need_aligned_tr:
++                        graph.mv({}, {"x": conv_tr}, {"r": sub_tr})
++
++
+ def conv_v2_builder(
+     attrs_ir: oprdef.Attrs,
+     inputs_spec: typing.Dict[str, tensor.Tensor],
+     outputs_spec: typing.Dict[str, tensor.Tensor],
+     builder_hints: oprdef.BuilderHints = None,
+ ):
+-    del builder_hints
+     tx = inputs_spec["x"]
+     tw = inputs_spec["w"]
++    tb = inputs_spec.get("b")
+     tr = outputs_spec["r"]
+ 
+-    if tx.dtype != datatype.bf16 or tw.dtype != datatype.bf16 or tr.dtype != datatype.bf16:
+-        raise ValueError("AxConvV2 on AX8860 currently supports BF16 x, w and output only")
++    tensors_to_check = [tx, tw, tr] + ([tb] if tb is not None else [])
++    if any(t.dtype != datatype.bf16 for t in tensors_to_check):
++        raise ValueError("AxConvV2 on AX8860 currently supports BF16 x, w, optional b and output only")
++    if tb is not None and (len(tb.shape) != 1 or tb.shape[0] != tw.shape[0]):
++        raise ValueError(f"AxConvV2 bias shape must be ({tw.shape[0]},), got {tb.shape}")
++
++    if attrs_ir.layout in ("NDHWC", "NCDHW"):
++        return _build_conv3d(attrs_ir, tx, tw, tb, tr, builder_hints=builder_hints)
++
+     if len(tx.shape) != 3 or len(tw.shape) != 3 or len(tr.shape) != 3:
+-        raise ValueError("AxConvV2 expects rank-3 x, w and r")
++        raise ValueError("AxConvV2 expects rank-3 x, w and r for 1D layouts")
+ 
+     if attrs_ir.layout == "NCL":
+-        return _build_depthwise_ncl(attrs_ir, tx, tw, tr)
++        return _build_depthwise_ncl(attrs_ir, tx, tw, tb, tr)
+     if attrs_ir.layout == "NLC" and attrs_ir.group > 1 and attrs_ir.group == tx.shape[-1]:
+-        return _build_depthwise_ncl(attrs_ir, tx, tw, tr)
++        return _build_depthwise_ncl(attrs_ir, tx, tw, tb, tr)
+     if attrs_ir.layout != "NLC" or attrs_ir.group != 1 or tuple(attrs_ir.dilation) != (1,):
+         raise ValueError("AxConvV2 on AX8860 supports NLC group=1/depthwise or NCL depthwise only")
+ 
+@@ -41,70 +413,742 @@ def conv_v2_builder(
+ 
+     stride = attrs_ir.stride[0]
+     pad_left, pad_right = attrs_ir.padding
+-    attrs = attrs_ir.copy_update(
++    if kernel > KERNEL_LIMIT:
++        raise ValueError(f"1D AxConvV2 requires kernel <= {KERNEL_LIMIT}, got {kernel}")
++    if stride < 1:
++        raise ValueError(f"1D AxConvV2 requires stride >= 1, got {stride}")
++
++    graph = graph_builder.GraphBuilder(attrs_ir.prefix)
++    if _needs_materialize_padding(pad_left, pad_right, kernel, stride) and (pad_left > 0 or pad_right > 0):
++        tx = graph.AxPad({"value": 0, "padding": (0, 0, pad_left, pad_right, 0, 0)}, {"x": tx})["r"]
++        pad_left, pad_right = 0, 0
++    if kernel == 1 and stride > 1:
++        tx = tx[:, : tr.shape[1] * stride : stride, :]
++        stride = 1
++    if stride > STRIDE_LIMIT or stride > kernel:
++        raise ValueError(f"1D AxConvV2 requires stride <= min({STRIDE_LIMIT}, kernel), got stride={stride}, k={kernel}")
++
++    tx_4d = tx.explode(1, (1, tx.shape[1]))
++    tr_4d = tr.explode(1, (1, tr.shape[1]))
++    weight_4d = tw.explode(2, (1, kernel))
++    bias_fp32 = graph.AxCast({"to": "FP32"}, {"x": tb})["r"] if tb is not None else None
++
++    oh_slices, ow_slices, oc_slices, ic_slices = _plan_conv2d_tiling(
++        input_channels, output_channels, tr_4d.shape[1], tr_4d.shape[2], 1, kernel, 1, stride
++    )
++    encoded_weights, encoded_bks = _prepare_runtime_conv2d_params(graph, weight_4d, bias_fp32, oc_slices, ic_slices)
++    _emit_tiled_conv2d(
++        graph,
++        attrs_ir,
++        tx_4d,
++        tr_4d,
+         kernel=(1, kernel),
+         stride=(1, stride),
+         padding=(0, 0, pad_left, pad_right),
+-        dilation=(1, 1),
+-        layout="NHWC",
+-        const_inputs={},
++        oh_slices=oh_slices,
++        ow_slices=ow_slices,
++        oc_slices=oc_slices,
++        ic_slices=ic_slices,
++        encoded_weights=encoded_weights,
++        encoded_bks=encoded_bks,
+     )
++    return graph.results()
+ 
+-    graph = graph_builder.GraphBuilder(attrs.prefix)
+-    tx = tx.explode(1, (1, tx.shape[1]))
+-    tr = tr.explode(1, (1, tr.shape[1]))
+-    runtime_weight = tw.explode(2, (1, kernel))
+ 
+-    ic_block, oc_block, _ = get_iocb_size(utils.DType(tw.dtype))
+-    padded_ic = utils.align(input_channels, ic_block)
+-    # Match the Conv encoder's small-OC rule: a sub-OC below one full block
+-    # uses the next power-of-two lane count instead of a full OCB.
+-    padded_oc = utils.a_align(output_channels, oc_block)
+-    if padded_ic != input_channels or padded_oc != output_channels:
+-        runtime_weight = graph.AxPad(
++def _build_conv3d(
++    attrs_ir: oprdef.Attrs,
++    tx: tensor.Tensor,
++    tw: tensor.Tensor,
++    tb: typing.Optional[tensor.Tensor],
++    tr: tensor.Tensor,
++    builder_hints: typing.Optional[oprdef.BuilderHints] = None,
++):
++    if len(tx.shape) != 5 or len(tw.shape) != 5 or len(tr.shape) != 5:
++        raise ValueError("3D AxConvV2 expects rank-5 x, w and r")
++    if attrs_ir.group > 1:
++        return _build_conv3d_depthwise_temporal(attrs_ir, tx, tw, tb, tr)
++    if attrs_ir.group != 1:
++        raise ValueError("3D AxConvV2 on AX8860 requires group >= 1")
++
++    is_ncdhw = attrs_ir.layout == "NCDHW"
++    if not is_ncdhw and attrs_ir.layout != "NDHWC":
++        raise ValueError(f"Unsupported 3D AxConvV2 layout: {attrs_ir.layout}")
++
++    oc, w_ic, kd, kh, kw = tw.shape
++    sd, sh, sw = attrs_ir.stride
++    p_front, p_behind, p_top, p_bottom, p_left, p_right = attrs_ir.padding
++    dd, dh, dw = attrs_ir.dilation
++
++    graph = graph_builder.GraphBuilder(attrs_ir.prefix)
++
++    if is_ncdhw:
++        n, ic, id_len, ih, iw = tx.shape
++        _, _, od, oh, ow = tr.shape
++        tx_3d = graph.reshape({"shape": (n, ic, id_len * ih * iw)}, {"x": tx})["r"]
++        tx_3d = graph.AxTranspose({"perm": (0, 2, 1)}, {"x": tx_3d})["r"]
++        tx_ndhwc = graph.reshape({"shape": (n, id_len, ih, iw, ic)}, {"x": tx_3d})["r"]
++        tr_ndhwc_storage, tr_ndhwc = utils.align_tensor(
++            tensor.Tensor(attrs_ir.addprefix("r_ndhwc"), (n, od, oh, ow, oc), tr.dtype)
++        )
++        graph.append_extra_tensor(tr_ndhwc_storage)
++    else:
++        n, id_len, ih, iw, ic = tx.shape
++        _, od, oh, ow, _ = tr.shape
++        tx_ndhwc = tx
++        tr_ndhwc = tr
++
++    if ic != w_ic:
++        raise ValueError(f"3D AxConvV2 input channels ({ic}) and weight channels ({w_ic}) must match")
++
++    bias_fp32 = graph.AxCast({"to": "FP32"}, {"x": tb})["r"] if tb is not None else None
++    padding_3d = (p_front, p_behind, p_top, p_bottom, p_left, p_right)
++
++    if (dd, dh, dw) == (1, 1, 1) and (sd, sh, sw) == (kd, kh, kw):
++        _build_conv3d_patch_embed(
++            graph,
++            attrs_ir,
++            tx_ndhwc,
++            tw,
++            bias_fp32,
++            tr_ndhwc,
++            padding_3d,
++        )
++    else:
++        matmul_plan = _plan_conv3d_matmul_taps(
++            tx_ndhwc,
++            tw,
++            bias_fp32,
++            tr_ndhwc,
++            (sd, sh, sw),
++            padding_3d,
++            (dd, dh, dw),
++            builder_hints=builder_hints,
++        )
++        if matmul_plan is not None:
++            oc_slices, oh_slices = matmul_plan
++            _build_conv3d_matmul_taps(
++                graph,
++                attrs_ir,
++                tx_ndhwc,
++                tw,
++                bias_fp32,
++                tr_ndhwc,
++                padding_3d,
++                oc_slices,
++                oh_slices,
++            )
++        else:
++            _build_conv3d_sliding_window(
++                graph,
++                attrs_ir,
++                tx_ndhwc,
++                tw,
++                bias_fp32,
++                tr_ndhwc,
++                (sd, sh, sw),
++                padding_3d,
++                (dd, dh, dw),
++            )
++
++    if is_ncdhw:
++        tr_3d_in = graph.reshape({"shape": (n, od * oh * ow, oc)}, {"x": tr_ndhwc})["r"]
++        if utils.can_reshape_for_free(tr, (n, oc, od * oh * ow)):
++            graph.AxTranspose({"perm": (0, 2, 1)}, {"x": tr_3d_in}, {"r": tr.reshape(n, oc, od * oh * ow)})
++        else:
++            tr_3d_out = graph.AxTranspose({"perm": (0, 2, 1)}, {"x": tr_3d_in})["r"]
++            graph.mv({}, {"x": tr_3d_out.reshape(n, oc, od, oh, ow)}, {"r": tr})
++
++    return graph.results()
++
++
++def _build_conv3d_patch_embed(
++    graph: graph_builder.GraphBuilder,
++    attrs_ir: oprdef.Attrs,
++    tx_ndhwc: tensor.Tensor,
++    tw: tensor.Tensor,
++    bias_fp32: typing.Optional[tensor.Tensor],
++    tr_ndhwc: tensor.Tensor,
++    padding: typing.Tuple[int, int, int, int, int, int],
++) -> None:
++    """Lower non-overlapping Conv3D (stride == kernel, dilation == 1) to a tiled 1x1 Conv2D."""
++    p_front, p_behind, p_top, p_bottom, p_left, p_right = padding
++    if any(p > 0 for p in padding):
++        tx_ndhwc = graph.AxPad(
++            {
++                "value": 0,
++                "padding": (0, 0, p_front, p_behind, p_top, p_bottom, p_left, p_right, 0, 0),
++            },
++            {"x": tx_ndhwc},
++        )["r"]
++
++    n, od, oh, ow, oc = tr_ndhwc.shape
++    _, ic, kd, kh, kw = tw.shape
++    k_elems = kd * kh * kw
++    fused_ic = k_elems * ic
++
++    # Drop any trailing pixels that do not form a complete patch window.
++    tx_cropped = tx_ndhwc[:, : od * kd, : oh * kh, : ow * kw, :]
++    x_step1 = graph.reshape({"shape": (n * od, kd, oh, kh, ow * kw * ic)}, {"x": tx_cropped})["r"]
++    if kd > 1 and oh > 1:
++        x_step1 = graph.AxTranspose({"perm": (0, 2, 1, 3, 4)}, {"x": x_step1})["r"]
++    x_step2 = graph.reshape({"shape": (n * od * oh, kd * kh, ow, kw * ic)}, {"x": x_step1})["r"]
++    if kd * kh > 1 and ow > 1:
++        x_step2 = graph.AxTranspose({"perm": (0, 2, 1, 3)}, {"x": x_step2})["r"]
++    tx_2d = graph.reshape({"shape": (n, od * oh, ow, fused_ic)}, {"x": x_step2})["r"]
++
++    if k_elems == 1:
++        weight_4d = graph.reshape({"shape": (oc, fused_ic, 1, 1)}, {"x": tw})["r"]
++    else:
++        w_3d = graph.reshape({"shape": (oc, ic, k_elems)}, {"x": tw})["r"]
++        w_3d = graph.AxTranspose({"perm": (0, 2, 1)}, {"x": w_3d})["r"]
++        weight_4d = graph.reshape({"shape": (oc, fused_ic, 1, 1)}, {"x": w_3d})["r"]
++
++    can_alias_tr = utils.can_reshape_for_free(tr_ndhwc, (n, od * oh, ow, oc))
++    if can_alias_tr:
++        tr_2d = tr_ndhwc.reshape(n, od * oh, ow, oc)
++    else:
++        tr_2d = tensor.Tensor(attrs_ir.addprefix("r_patch2d"), (n, od * oh, ow, oc), tr_ndhwc.dtype)
++        graph.append_extra_tensor(tr_2d)
++
++    oh_slices, ow_slices, oc_slices, ic_slices = _plan_conv2d_tiling(fused_ic, oc, od * oh, ow, 1, 1, 1, 1)
++    encoded_weights, encoded_bks = _prepare_runtime_conv2d_params(graph, weight_4d, bias_fp32, oc_slices, ic_slices)
++    _emit_tiled_conv2d(
++        graph,
++        attrs_ir,
++        tx_2d,
++        tr_2d,
++        kernel=(1, 1),
++        stride=(1, 1),
++        padding=(0, 0, 0, 0),
++        oh_slices=oh_slices,
++        ow_slices=ow_slices,
++        oc_slices=oc_slices,
++        ic_slices=ic_slices,
++        encoded_weights=encoded_weights,
++        encoded_bks=encoded_bks,
++        prefix_tag="patch",
++    )
++
++    if not can_alias_tr:
++        graph.mv({}, {"x": tr_2d.reshape(n, od, oh, ow, oc)}, {"r": tr_ndhwc})
++
++
++def _aligned_tensor_bytes(shape: typing.Tuple[int, ...], dtype) -> int:
++    aligned, _ = utils.align_tensor(tensor.Tensor("tmp", shape, dtype))
++    return int(aligned.size)
++
++
++def _plan_conv3d_matmul_taps(
++    tx_ndhwc: tensor.Tensor,
++    tw: tensor.Tensor,
++    bias_fp32: typing.Optional[tensor.Tensor],
++    tr_ndhwc: tensor.Tensor,
++    stride: typing.Tuple[int, int, int],
++    padding: typing.Tuple[int, int, int, int, int, int],
++    dilation: typing.Tuple[int, int, int],
++    builder_hints: typing.Optional[oprdef.BuilderHints] = None,
++) -> typing.Optional[typing.Tuple[typing.List[slice], typing.List[slice]]]:
++    """Select OCM-safe (oc_slices, oh_slices) for stride-1 shifted-2D MatMul Conv3D.
++
++    Returns ``None`` when the shape is better served by ``_build_conv3d_sliding_window``
++    or cannot fit inside the resolved OCM budget.
++    """
++    n, id_len, ih, iw, ic = tx_ndhwc.shape
++    oc, _, kd, kh, kw = tw.shape
++    _, _, oh, ow, _ = tr_ndhwc.shape
++    k_vol = kd * kh * kw
++    bf16_dtype = utils.DType(datatype.bf16)
++    axi_bf16_align = AXI_WIDTH_BIT // bf16_dtype.num_bits
++
++    # Restrict to stride-1, unit-dilation multi-tap shapes with 32B-aligned ic >= 64
++    # (saturates BF16 MAC and keeps shifted frame slices zero-copy) and ow >= kw
++    # (bounds interstitial row-span overhead).
++    if stride != (1, 1, 1) or dilation != (1, 1, 1) or k_vol <= 1 or ic < 64 or ic % axi_bf16_align != 0 or ow < kw:
++        return None
++
++    p_front, p_behind, p_top, p_bottom, p_left, p_right = padding
++    usable_ocm = spec.resolve_usable_ocm_size(builder_hints.ocm_size if builder_hints is not None else None)
++    # Keep 15% scheduling/fragmentation headroom below the usable OCM ceiling.
++    ocm_limit = int(usable_ocm * 0.85)
++
++    base_live = int(tx_ndhwc.stride_size + tw.stride_size + tr_ndhwc.stride_size)
++    if bias_fp32 is not None:
++        base_live += int(bias_fp32.stride_size)
++    if any(p > 0 for p in padding):
++        pad_shape = (n, id_len + p_front + p_behind, ih + p_top + p_bottom, iw + p_left + p_right, ic)
++        base_live += _aligned_tensor_bytes(pad_shape, tx_ndhwc.dtype)
++
++    workspace_budget = ocm_limit - base_live
++    if workspace_budget <= 0:
++        return None
++
++    _, oc_block, max_oc_fp32 = get_iocb_size(bf16_dtype, out_fp32=True)
++    oc_slice_align = max(axi_bf16_align, oc_block)
++    w_in = ow + kw - 1
++
++    def _workspace_peak(oc_t: int, h_t: int) -> int:
++        # Weight unpack briefly holds compacted (oc_t, ic, k_vol) + transposed (k_vol, oc_t, ic).
++        w_taps_bytes = _aligned_tensor_bytes((k_vol, oc_t, ic), datatype.bf16)
++        w_prep_peak = 2 * w_taps_bytes
++        m_span = (h_t - 1) * w_in + ow
++        y_acc_bytes = _aligned_tensor_bytes((m_span, oc_t), np.float32)
++        y_bf16_bytes = _aligned_tensor_bytes((m_span, oc_t), datatype.bf16)
++        return max(w_prep_peak, w_taps_bytes + y_acc_bytes + y_bf16_bytes)
++
++    max_oc = min(oc, max_oc_fp32)
++    oc_tile = None
++    if max_oc == oc and _workspace_peak(oc, 1) <= workspace_budget:
++        oc_tile = oc
++    else:
++        cand = min(max_oc, oc)
++        if cand < oc:
++            cand = (cand // oc_slice_align) * oc_slice_align
++        while cand >= oc_slice_align:
++            if _workspace_peak(cand, 1) <= workspace_budget:
++                oc_tile = cand
++                break
++            cand -= oc_slice_align
++        if oc_tile is None and oc < oc_slice_align and _workspace_peak(oc, 1) <= workspace_budget:
++            oc_tile = oc
++
++    if oc_tile is None:
++        return None
++
++    # Pick the largest h_tile fitting the workspace budget and keeping m_span <= WIDTH_LIMIT
++    # (so each tap runs in one spatial tile inside AxMatMul).
++    h_tile = 1
++    lo, hi = 1, oh
++    while lo <= hi:
++        mid = (lo + hi) // 2
++        m_span = (mid - 1) * w_in + ow
++        if (mid == 1 or m_span <= WIDTH_LIMIT) and _workspace_peak(oc_tile, mid) <= workspace_budget:
++            h_tile = mid
++            lo = mid + 1
++        else:
++            hi = mid - 1
++
++    return _make_slices(oc, oc_tile), _make_slices(oh, h_tile)
++
++
++def _build_conv3d_matmul_taps(
++    graph: graph_builder.GraphBuilder,
++    attrs_ir: oprdef.Attrs,
++    tx_ndhwc: tensor.Tensor,
++    tw: tensor.Tensor,
++    bias_fp32: typing.Optional[tensor.Tensor],
++    tr_ndhwc: tensor.Tensor,
++    padding: typing.Tuple[int, int, int, int, int, int],
++    oc_slices: typing.List[slice],
++    oh_slices: typing.List[slice],
++) -> None:
++    """Lower stride-1 Conv3D to once-per-OC-tile weight unpack + shifted 2D AxMatMul taps."""
++    p_front, p_behind, p_top, p_bottom, p_left, p_right = padding
++    if any(p > 0 for p in padding):
++        tx_pad = graph.AxPad(
++            {
++                "value": 0,
++                "padding": (0, 0, p_front, p_behind, p_top, p_bottom, p_left, p_right, 0, 0),
++            },
++            {"x": tx_ndhwc},
++        )["r"]
++    else:
++        tx_pad = tx_ndhwc
++
++    n, _, _, w_in, ic = tx_pad.shape
++    _, _, kd, kh, kw = tw.shape
++    _, od, _, ow, _ = tr_ndhwc.shape
++    k_vol = kd * kh * kw
++
++    for oc_idx, oc_slice in enumerate(oc_slices):
++        oc_len = utils.length_of_slice(oc_slice)
++        # Compact 5D A256-aligned weight slice into (oc_len, ic, k_vol), then transpose once
++        # to (k_vol, oc_len, ic) so every tap slice (oc_len, ic) is zero-copy and 32B-aligned.
++        w_3d = graph.reshape({"shape": (oc_len, ic, k_vol)}, {"x": tw[oc_slice, :, :, :, :]})["r"]
++        w_taps = graph.AxTranspose({"perm": (2, 0, 1)}, {"x": w_3d})["r"]
++        sub_b_2d = (
++            graph.reshape({"shape": (1, oc_len)}, {"x": bias_fp32[oc_slice]})["r"] if bias_fp32 is not None else None
++        )
++
++        for n_idx in range(n):
++            n_slice = slice(n_idx, n_idx + 1)
++            for od_idx in range(od):
++                od_slice = slice(od_idx, od_idx + 1)
++                for oh_idx, oh_slice in enumerate(oh_slices):
++                    oh0, oh1 = oh_slice.start, oh_slice.stop
++                    ht = oh1 - oh0
++                    h_in = ht + kh - 1
++                    m_span = (ht - 1) * w_in + ow
++                    tile_prefix = f"mm_oc{oc_idx}_n{n_idx}_d{od_idx}_h{oh_idx}"
++
++                    y_acc_storage, y_acc = utils.align_tensor(
++                        tensor.Tensor(attrs_ir.addprefix(f"{tile_prefix}_acc"), (m_span, oc_len), np.float32)
++                    )
++                    graph.append_extra_tensor(y_acc_storage)
++
++                    for kd_i in range(kd):
++                        x_frame = graph.reshape(
++                            {"shape": (h_in * w_in, ic)},
++                            {"x": tx_pad[n_slice, od_idx + kd_i : od_idx + kd_i + 1, oh0 : oh0 + h_in, :, :]},
++                        )["r"]
++                        for kh_i in range(kh):
++                            for kw_i in range(kw):
++                                tap = (kd_i * kh + kh_i) * kw + kw_i
++                                off = kh_i * w_in + kw_i
++                                x_2d = x_frame[off : off + m_span, :]
++                                w_2d = w_taps[tap : tap + 1, :, :].squeeze_one(dim=0)
++                                graph.AxMatMul(
++                                    {
++                                        "prefix": attrs_ir.addprefix(f"{tile_prefix}_t{tap}"),
++                                        "transposed": True,
++                                        "output_dtype": np.float32,
++                                        "output_add_assign": tap > 0,
++                                        "const_inputs": {},
++                                    },
++                                    {"x": x_2d, "y": w_2d},
++                                    {"r": y_acc},
++                                )
++
++                    sub_tr = tr_ndhwc[n_slice, od_slice, oh_slice, :, oc_slice]
++                    if ht == 1 or w_in == ow:
++                        direct_out = (
++                            utils.can_reshape_for_free(sub_tr, (m_span, oc_len))
++                            and sub_tr.bit_offset % AXI_WIDTH_BIT == 0
++                        )
++                        out_spec = {"r": sub_tr.reshape(m_span, oc_len)} if direct_out else None
++                        if sub_b_2d is not None:
++                            y_bf16 = graph.AxAdd(
++                                {"output_dtype": datatype.bf16},
++                                {"x": y_acc, "y": sub_b_2d},
++                                out_spec,
++                            )["r"]
++                        else:
++                            y_bf16 = graph.AxCast({"to": "BF16"}, {"x": y_acc}, out_spec)["r"]
++                        if not direct_out:
++                            graph.mv({}, {"x": y_bf16.reshape(1, 1, ht, ow, oc_len)}, {"r": sub_tr})
++                    else:
++                        if sub_b_2d is not None:
++                            y_bf16 = graph.AxAdd(
++                                {"output_dtype": datatype.bf16},
++                                {"x": y_acc, "y": sub_b_2d},
++                            )["r"]
++                        else:
++                            y_bf16 = graph.AxCast({"to": "BF16"}, {"x": y_acc})["r"]
++                        # Strip the (kw - 1) interstitial columns from the first (ht - 1) rows
++                        # and write head and tail directly into tr_ndhwc without extra concat.
++                        y_head = y_bf16[: (ht - 1) * w_in, :].reshape(1, 1, ht - 1, w_in, oc_len)[:, :, :, :ow, :]
++                        graph.mv({}, {"x": y_head}, {"r": tr_ndhwc[n_slice, od_slice, oh0 : oh1 - 1, :, oc_slice]})
++                        y_last = y_bf16[(ht - 1) * w_in :, :].reshape(1, 1, 1, ow, oc_len)
++                        graph.mv({}, {"x": y_last}, {"r": tr_ndhwc[n_slice, od_slice, oh1 - 1 : oh1, :, oc_slice]})
++
++
++def _build_conv3d_sliding_window(
++    graph: graph_builder.GraphBuilder,
++    attrs_ir: oprdef.Attrs,
++    tx_ndhwc: tensor.Tensor,
++    tw: tensor.Tensor,
++    bias_fp32: typing.Optional[tensor.Tensor],
++    tr_ndhwc: tensor.Tensor,
++    stride: typing.Tuple[int, int, int],
++    padding: typing.Tuple[int, int, int, int, int, int],
++    dilation: typing.Tuple[int, int, int],
++) -> None:
++    """Lower general Conv3D by folding kW into IC and running oW tiled Conv2D slices over (D, H)."""
++    oc, ic, kd, kh, kw = tw.shape
++    sd, sh, sw = stride
++    p_front, p_behind, p_top, p_bottom, p_left, p_right = padding
++    dd, dh, dw = dilation
++    n, od, oh, ow, _ = tr_ndhwc.shape
++
++    if dd != 1 or dh != 1:
++        raise ValueError("3D AxConvV2 supports dilation=1 on D and H axes only")
++    if kd > KERNEL_LIMIT or kh > KERNEL_LIMIT:
++        raise ValueError(f"3D AxConvV2 requires kD, kH <= {KERNEL_LIMIT} when stride != kernel")
++
++    # Materialize W padding (always eliminated before oW slicing), plus D/H padding when
++    # exceeding hardware PAD_LIMIT, >= kernel (to avoid empty tiled slices), or when k==1 with stride>1.
++    mat_d = _needs_materialize_padding(p_front, p_behind, kd, sd)
++    mat_h = _needs_materialize_padding(p_top, p_bottom, kh, sh)
++    mat_p_front = p_front if mat_d else 0
++    mat_p_behind = p_behind if mat_d else 0
++    mat_p_top = p_top if mat_h else 0
++    mat_p_bottom = p_bottom if mat_h else 0
++    mat_p_left = p_left
++    mat_p_right = p_right
++
++    if any((mat_p_front, mat_p_behind, mat_p_top, mat_p_bottom, mat_p_left, mat_p_right)):
++        tx_ndhwc = graph.AxPad(
+             {
+                 "value": 0,
+                 "padding": (
+-                    0,
+-                    padded_oc - output_channels,
+-                    0,
+-                    padded_ic - input_channels,
+                     0,
+                     0,
++                    mat_p_front,
++                    mat_p_behind,
++                    mat_p_top,
++                    mat_p_bottom,
++                    mat_p_left,
++                    mat_p_right,
+                     0,
+                     0,
+                 ),
+             },
+-            {"x": runtime_weight},
++            {"x": tx_ndhwc},
+         )["r"]
++        p_front -= mat_p_front
++        p_behind -= mat_p_behind
++        p_top -= mat_p_top
++        p_bottom -= mat_p_bottom
+ 
+-    encoded_oc_block = oc_block if padded_oc >= oc_block else padded_oc
+-    oc_blocks = padded_oc // encoded_oc_block
+-    ic_blocks = padded_ic // ic_block
+-    weight_layout = runtime_weight.reshape(oc_blocks, encoded_oc_block, ic_blocks, ic_block, 1, kernel)
+-    weight_layout = graph.AxTranspose({"perm": (0, 4, 5, 2, 1, 3)}, {"x": weight_layout})["r"]
+-    encoded_weight = graph.reshape(
+-        {"shape": (oc_blocks * 1 * kernel, ic_blocks * encoded_oc_block * ic_block)},
+-        {"x": weight_layout},
+-    )["r"]
+-    conv_job = conv_utils.conv_atom_builder(
+-        attrs,
+-        tx,
+-        encoded_weight,
+-        None,
+-        tr,
+-        cfg=conv_utils.ConvConfig(
+-            fetch_bk=False,
+-            add_bias=False,
+-            nmc=False,
+-            is_final_and_fp=True,
+-            fshape=tx.shape,
+-            oshape=tr.shape,
+-            post_acc_mul_en=0,
+-            groupN=0,
+-        ),
++    if kd == 1 and sd > 1:
++        tx_ndhwc = tx_ndhwc[:, : od * sd : sd, :, :, :]
++        sd = 1
++    if kh == 1 and sh > 1:
++        tx_ndhwc = tx_ndhwc[:, :, : oh * sh : sh, :, :]
++        sh = 1
++
++    if sd > STRIDE_LIMIT or sd > kd or sh > STRIDE_LIMIT or sh > kh:
++        raise ValueError(f"3D AxConvV2 requires sD <= min({STRIDE_LIMIT}, kD) and sH <= min({STRIDE_LIMIT}, kH)")
++
++    _, id_len, ih, _, _ = tx_ndhwc.shape
++    fused_ic = kw * ic
++
++    oh_slices, ow_slices, oc_slices, ic_slices = _plan_conv2d_tiling(fused_ic, oc, od, oh, kd, kh, sd, sh)
++    if kw == 1:
++        weight_4d = graph.reshape({"shape": (oc, fused_ic, kd, kh)}, {"x": tw})["r"]
++        encoded_weights, encoded_bks = _prepare_runtime_conv2d_params(graph, weight_4d, bias_fp32, oc_slices, ic_slices)
++    else:
++        encoded_weights, encoded_bks = _prepare_runtime_conv3d_folded_params(graph, tw, bias_fp32, oc_slices, ic_slices)
++
++    # Reuse the pre-encoded weights and bias across all oW slices.
++    for ow_idx in range(ow):
++        iw_slice = slice(ow_idx * sw, ow_idx * sw + (kw + (dw - 1) * (kw - 1)), dw)
++        sub_tx = graph.reshape({"shape": (n, id_len, ih, fused_ic)}, {"x": tx_ndhwc[:, :, :, iw_slice, :]})["r"]
++        sub_tr = tr_ndhwc[:, :, :, ow_idx : ow_idx + 1, :].squeeze_one(dim=-2)
++        _emit_tiled_conv2d(
++            graph,
++            attrs_ir,
++            sub_tx,
++            sub_tr,
++            kernel=(kd, kh),
++            stride=(sd, sh),
++            padding=(p_front, p_behind, p_top, p_bottom),
++            oh_slices=oh_slices,
++            ow_slices=ow_slices,
++            oc_slices=oc_slices,
++            ic_slices=ic_slices,
++            encoded_weights=encoded_weights,
++            encoded_bks=encoded_bks,
++            prefix_tag=f"w{ow_idx}",
++        )
++
++
++def _build_conv3d_depthwise_temporal(
++    attrs_ir: oprdef.Attrs,
++    tx: tensor.Tensor,
++    tw: tensor.Tensor,
++    tb: typing.Optional[tensor.Tensor],
++    tr: tensor.Tensor,
++):
++    """Lower depthwise temporal Conv3D (groups == C, kernel (kD, 1, 1)) via 1D-over-D grouped CONV."""
++    is_ncdhw = attrs_ir.layout == "NCDHW"
++    if not is_ncdhw and attrs_ir.layout != "NDHWC":
++        raise ValueError(f"Unsupported 3D AxConvV2 layout: {attrs_ir.layout}")
++
++    if is_ncdhw:
++        n, channels, id_len, ih, iw = tx.shape
++        _, _, od, _, _ = tr.shape
++    else:
++        n, id_len, ih, iw, channels = tx.shape
++        _, od, _, _, _ = tr.shape
++
++    oc, w_ic, kd, kh, kw = tw.shape
++    sd, sh, sw = attrs_ir.stride
++    p_front, p_behind, p_top, p_bottom, p_left, p_right = attrs_ir.padding
++    dd, dh, dw = attrs_ir.dilation
++
++    if (
++        attrs_ir.group != channels
++        or oc != channels
++        or w_ic != 1
++        or (kh, kw) != (1, 1)
++        or (sh, sw) != (1, 1)
++        or (p_top, p_bottom, p_left, p_right) != (0, 0, 0, 0)
++        or (dd, dh, dw) != (1, 1, 1)
++        or kd > KERNEL_LIMIT
++    ):
++        raise ValueError(
++            "3D depthwise AxConvV2 supports temporal kernel (kD, 1, 1), stride (sD, 1, 1), dilation=1 only"
++        )
++
++    graph = graph_builder.GraphBuilder(attrs_ir.prefix)
++    if _needs_materialize_padding(p_front, p_behind, kd, sd) and (p_front > 0 or p_behind > 0):
++        pad_spec = (
++            (0, 0, 0, 0, p_front, p_behind, 0, 0, 0, 0) if is_ncdhw else (0, 0, p_front, p_behind, 0, 0, 0, 0, 0, 0)
++        )
++        tx = graph.AxPad({"value": 0, "padding": pad_spec}, {"x": tx})["r"]
++        id_len += p_front + p_behind
++        p_front, p_behind = 0, 0
++    if kd == 1 and sd > 1:
++        tx = tx[:, :, : od * sd : sd, :, :] if is_ncdhw else tx[:, : od * sd : sd, :, :, :]
++        id_len = od
++        sd = 1
++    if sd > STRIDE_LIMIT or sd > kd:
++        raise ValueError(f"3D depthwise AxConvV2 requires sD <= min({STRIDE_LIMIT}, kD)")
++
++    hw_total = n * ih * iw
++    if is_ncdhw:
++        tx_4d = graph.reshape({"shape": (n, channels, id_len, ih * iw)}, {"x": tx})["r"]
++        tx_4d = graph.AxTranspose({"perm": (0, 3, 2, 1)}, {"x": tx_4d})["r"]
++    else:
++        tx_4d = graph.reshape({"shape": (n, id_len, ih * iw, channels)}, {"x": tx})["r"]
++        tx_4d = graph.AxTranspose({"perm": (0, 2, 1, 3)}, {"x": tx_4d})["r"]
++    tx_conv = graph.reshape({"shape": (1, hw_total, id_len, channels)}, {"x": tx_4d})["r"]
++
++    bias_fp32 = graph.AxCast({"to": "FP32"}, {"x": tb})["r"] if tb is not None else None
++
++    bf16_dtype = utils.DType(tw.dtype)
++    ic_block, oc_block, max_oc = get_iocb_size(bf16_dtype)
++    oc_alignment = max(AXI_WIDTH_BIT // tr.num_bits, oc_block)
++    macs = conv_utils.get_macs(tw.num_bits, tx.num_bits, tx.dtype.is_float, bf16_dtype.type)
++    min_ic = utils.align(tr.num_bits * macs // (256 * kd), ic_block)
++    min_oc = utils.align(sd * tx.num_bits * macs // (256 * kd), oc_alignment)
++    group_channels = min(max(min_ic, min_oc), channels, max_oc)
++    if group_channels < channels:
++        group_channels = max(oc_alignment, (group_channels // oc_alignment) * oc_alignment)
++    max_ic_oc_elems = WEIGHT_BUFFER_SIZE // (kd * bf16_dtype.num_bits)
++    while (
++        utils.a_align(group_channels, oc_block) * utils.align(group_channels, ic_block) > max_ic_oc_elems
++        and group_channels > oc_alignment
++    ):
++        group_channels -= oc_alignment
++
++    padded_ic = utils.align(group_channels, ic_block)
++    padded_oc = utils.a_align(group_channels, oc_block)
++    tile_count = utils.ceil_div(channels, group_channels)
++    padded_output_channels = tile_count * padded_oc
++
++    icb_act = padded_ic // ic_block
++
++    def _fits_ifm(cand_od: int) -> bool:
++        if kd == 1:
++            return icb_act <= IFM_LIMIT
++        ifm_w = (cand_od - 1) * sd + kd
++        if sd == 1:
++            block_size = utils.ceil_div(ifm_w, PIXEL_PER_CYCLE) * icb_act
++        else:
++            block_size = utils.ceil_div(utils.ceil_div(ifm_w, sd), PIXEL_PER_CYCLE) * icb_act * sd
++        return block_size <= IFM_LIMIT
++
++    max_od = min(od, WIDTH_LIMIT)
++    if _fits_ifm(max_od):
++        od_tile = max_od
++    else:
++        od_tile = 1
++        for cand in range((max_od // PIXEL_PER_CYCLE) * PIXEL_PER_CYCLE, 0, -PIXEL_PER_CYCLE):
++            if _fits_ifm(cand):
++                od_tile = cand
++                break
++        else:
++            for cand in range(min(max_od, PIXEL_PER_CYCLE - 1), 0, -1):
++                if _fits_ifm(cand):
++                    od_tile = cand
++                    break
++
++    hw_slices = _make_slices(hw_total, HEIGHT_LIMIT)
++    od_slices = _make_slices(od, od_tile)
++
++    diagonal_mask = np.zeros((padded_oc, padded_ic, 1, kd), dtype=datatype.bf16)
++    for channel in range(group_channels):
++        diagonal_mask[channel, channel, 0, :] = 1
++    mask_tensor = graph.from_numpy(diagonal_mask)
++
++    tw_4d = graph.reshape({"shape": (channels, 1, 1, kd)}, {"x": tw})["r"]
++    encoded_weights = []
++    encoded_bks = []
++    channel_ranges = []
++    for channel_start in range(0, channels, group_channels):
++        channel_end = min(channel_start + group_channels, channels)
++        tile_channels = channel_end - channel_start
++        channel_ranges.append((channel_start, channel_end, tile_channels))
++        sub_weight = tw_4d[channel_start:channel_end, :, :, :]
++        if tile_channels < padded_oc:
++            sub_weight = graph.AxPad(
++                {"value": 0, "padding": (0, padded_oc - tile_channels, 0, 0, 0, 0, 0, 0)},
++                {"x": sub_weight},
++            )["r"]
++        runtime_weight = graph.AxMul(
++            {"output_dtype": datatype.bf16},
++            {"x": sub_weight, "y": mask_tensor},
++        )["r"]
++        encoded_weights.append(_encode_bf16_weight(graph, runtime_weight))
++        encoded_bks.append(
++            _build_bf16_bk(graph, bias_fp32, slice(channel_start, channel_end), target_oc=padded_oc)
++            if bias_fp32 is not None
++            else None
++        )
++
++    tr_conv_storage, tr_conv = utils.align_tensor(
++        tensor.Tensor(attrs_ir.addprefix("r_dw3d"), (1, hw_total, od, padded_output_channels), tr.dtype)
+     )
+-    graph.append_job(conv_job)
++    graph.append_extra_tensor(tr_conv_storage)
++
++    for hw_idx, hw_slice in enumerate(hw_slices):
++        for od_idx, od_slice in enumerate(od_slices):
++            d_slice, sub_p_front, sub_p_behind = _slice_1d_conv_input(
++                od_slice.start, od_slice.stop, sd, kd, p_front, p_behind, id_len
++            )
++            for tile_index, (channel_start, channel_end, tile_channels) in enumerate(channel_ranges):
++                sub_tx = tx_conv[:, hw_slice, d_slice, channel_start:channel_end]
++                if tile_channels < padded_ic:
++                    sub_tx = graph.AxPad(
++                        {"value": 0, "padding": (0, 0, 0, 0, 0, 0, 0, padded_ic - tile_channels)},
++                        {"x": sub_tx},
++                    )["r"]
++                sub_tr = tr_conv[:, hw_slice, od_slice, tile_index * padded_oc : (tile_index + 1) * padded_oc]
++                sub_attrs = attrs_ir.copy_update(
++                    prefix=attrs_ir.addprefix(f"dw3d_hw{hw_idx}_d{od_idx}_c{tile_index}"),
++                    group=1,
++                    layout="NHWC",
++                    kernel=(1, kd),
++                    stride=(1, sd),
++                    padding=(0, 0, sub_p_front, sub_p_behind),
++                    dilation=(1, 1),
++                    const_inputs={},
++                )
++                sub_tbk = encoded_bks[tile_index]
++                conv_job = conv_utils.conv_atom_builder(
++                    sub_attrs,
++                    sub_tx,
++                    encoded_weights[tile_index],
++                    sub_tbk,
++                    sub_tr,
++                    cfg=conv_utils.ConvConfig(
++                        fetch_bk=sub_tbk is not None,
++                        add_bias=sub_tbk is not None,
++                        nmc=False,
++                        is_final_and_fp=True,
++                        fshape=sub_tx.shape,
++                        oshape=sub_tr.shape,
++                        post_acc_mul_en=0,
++                        groupN=0,
++                    ),
++                )
++                graph.append_job(conv_job)
++
++    tr_valid = graph.reshape({"shape": (n, ih * iw, od, channels)}, {"x": tr_conv[..., :channels]})["r"]
++    if is_ncdhw:
++        if utils.can_reshape_for_free(tr, (n, channels, od, ih * iw)):
++            graph.AxTranspose({"perm": (0, 3, 2, 1)}, {"x": tr_valid}, {"r": tr.reshape(n, channels, od, ih * iw)})
++        else:
++            tr_out = graph.AxTranspose({"perm": (0, 3, 2, 1)}, {"x": tr_valid})["r"]
++            graph.mv({}, {"x": tr_out.reshape(n, channels, od, ih, iw)}, {"r": tr})
++    else:
++        if utils.can_reshape_for_free(tr, (n, od, ih * iw, channels)):
++            graph.AxTranspose({"perm": (0, 2, 1, 3)}, {"x": tr_valid}, {"r": tr.reshape(n, od, ih * iw, channels)})
++        else:
++            tr_out = graph.AxTranspose({"perm": (0, 2, 1, 3)}, {"x": tr_valid})["r"]
++            graph.mv({}, {"x": tr_out.reshape(n, od, ih, iw, channels)}, {"r": tr})
++
+     return graph.results()
+ 
+ 
+@@ -112,6 +1156,7 @@ def _build_depthwise_ncl(
+     attrs_ir: oprdef.Attrs,
+     tx: tensor.Tensor,
+     tw: tensor.Tensor,
++    tb: typing.Optional[tensor.Tensor],
+     tr: tensor.Tensor,
+ ):
+     if tuple(attrs_ir.dilation) != (1,):
+@@ -125,6 +1170,7 @@ def _build_depthwise_ncl(
+     graph = graph_builder.GraphBuilder(attrs_ir.prefix)
+     tx_nlc = tx if is_nlc else graph.AxTranspose({"perm": (0, 2, 1)}, {"x": tx})["r"]
+     tx_conv = tx_nlc.explode(1, (1, tx_nlc.shape[1]))
++    bias_fp32 = graph.AxCast({"to": "FP32"}, {"x": tb})["r"] if tb is not None else None
+     internal_attrs = attrs_ir.copy_update(
+         group=1,
+         layout="NHWC",
+@@ -207,15 +1253,20 @@ def _build_depthwise_ncl(
+             {"shape": (oc_blocks * kernel, ic_blocks * encoded_oc_block * ic_block)},
+             {"x": weight_layout},
+         )["r"]
++        sub_tbk = (
++            _build_bf16_bk(graph, bias_fp32, slice(channel_start, channel_end), target_oc=padded_oc)
++            if bias_fp32 is not None
++            else None
++        )
+         conv_job = conv_utils.conv_atom_builder(
+             internal_attrs,
+             sub_tx,
+             encoded_weight,
+-            None,
++            sub_tbk,
+             sub_tr,
+             cfg=conv_utils.ConvConfig(
+-                fetch_bk=False,
+-                add_bias=False,
++                fetch_bk=sub_tbk is not None,
++                add_bias=sub_tbk is not None,
+                 nmc=False,
+                 is_final_and_fp=True,
+                 fshape=sub_tx.shape,
+diff --git a/axnn/axnn/backend/ax8860/temppytest/conv_v2_test.py b/axnn/axnn/backend/ax8860/temppytest/conv_v2_test.py
+index 5c84c4f2..21f37839 100644
+--- a/axnn/axnn/backend/ax8860/temppytest/conv_v2_test.py
++++ b/axnn/axnn/backend/ax8860/temppytest/conv_v2_test.py
+@@ -188,3 +188,561 @@ def test_conv_v2_depthwise_ncl_crun_matches_torch_and_runtime_weight_changes():
+         outputs_spec["r"].shape
+     )
+     assert not np.array_equal(output, changed_output)
++
++
++def _conv3d_attrs(
++    prefix="conv_v2_3d",
++    layout="NDHWC",
++    stride=(1, 1, 1),
++    padding=(0, 0, 0, 0, 0, 0),
++    dilation=(1, 1, 1),
++    group=1,
++):
++    return oprdef.Attrs(
++        prefix=prefix,
++        stride=stride,
++        padding=padding,
++        dilation=dilation,
++        group=group,
++        layout=layout,
++        output_dtype="BF16",
++    )
++
++
++def _torch_conv3d_ref(x, weight, bias, layout, stride, padding, dilation=(1, 1, 1), group=1):
++    p_front, p_behind, p_top, p_bottom, p_left, p_right = padding
++    tx = torch.from_numpy(x.astype(np.float32)).to(torch.bfloat16)
++    if layout == "NDHWC":
++        tx = tx.permute(0, 4, 1, 2, 3)
++    tx = torch.nn.functional.pad(tx, (p_left, p_right, p_top, p_bottom, p_front, p_behind))
++    tw = torch.from_numpy(weight.astype(np.float32)).to(torch.bfloat16)
++    tb = torch.from_numpy(bias.astype(np.float32)).to(torch.bfloat16) if bias is not None else None
++    out = torch.nn.functional.conv3d(tx, tw, bias=tb, stride=stride, padding=0, dilation=dilation, groups=group)
++    if layout == "NDHWC":
++        out = out.permute(0, 2, 3, 4, 1)
++    return out.float().numpy()
++
++
++@pytest.mark.parametrize(
++    ("layout", "x_shape", "w_shape", "stride", "padding", "dilation", "with_bias"),
++    [
++        ("NDHWC", (1, 4, 5, 6, 3), (5, 3, 2, 3, 3), (1, 1, 1), (0, 1, 1, 1, 1, 0), (1, 1, 1), False),
++        ("NDHWC", (2, 5, 6, 6, 8), (16, 8, 3, 3, 3), (2, 2, 2), (1, 1, 1, 1, 1, 1), (1, 1, 1), True),
++        ("NCDHW", (1, 5, 4, 5, 5), (9, 5, 2, 3, 2), (1, 1, 1), (0, 0, 1, 1, 0, 1), (1, 1, 1), False),
++        ("NCDHW", (1, 17, 3, 4, 4), (11, 17, 2, 2, 2), (1, 2, 1), (1, 0, 0, 1, 1, 1), (1, 1, 1), True),
++        ("NDHWC", (1, 5, 4, 4, 6), (8, 6, 1, 3, 3), (2, 1, 1), (0, 0, 1, 1, 1, 1), (1, 1, 1), True),
++        ("NDHWC", (1, 3, 4, 6, 4), (7, 4, 2, 2, 2), (1, 1, 1), (0, 0, 0, 0, 1, 1), (1, 1, 2), True),
++    ],
++)
++def test_conv_v2_conv3d_crun(layout, x_shape, w_shape, stride, padding, dilation, with_bias):
++    rng = np.random.default_rng(sum(x_shape) + sum(w_shape))
++    x = datatype.f32_to_bf16((rng.normal(size=x_shape) * 0.25).astype(np.float32))
++    weight = datatype.f32_to_bf16((rng.normal(size=w_shape) * 0.25).astype(np.float32))
++    inputs = {"x": x, "w": weight}
++    bias = None
++    if with_bias:
++        bias = datatype.f32_to_bf16((rng.normal(size=(w_shape[0],)) * 0.25).astype(np.float32))
++        inputs["b"] = bias
++
++    attrs = _conv3d_attrs(
++        prefix=f"conv_v2_3d_{layout}_{w_shape[0]}_{w_shape[1]}_{int(with_bias)}",
++        layout=layout,
++        stride=stride,
++        padding=padding,
++        dilation=dilation,
++    )
++    output, _, _, _, _ = _run_model(attrs, inputs)
++    expected = _torch_conv3d_ref(x, weight, bias, layout, stride, padding, dilation=dilation)
++    assert output.shape == expected.shape
++    np.testing.assert_allclose(output.astype(np.float32), expected, rtol=2e-2, atol=2e-2)
++
++
++@pytest.mark.parametrize(
++    ("layout", "x_shape", "w_shape", "padding"),
++    [
++        ("NCDHW", (1, 3, 4, 28, 28), (131, 3, 2, 14, 14), (0, 0, 0, 0, 0, 0)),
++        ("NDHWC", (1, 2, 16, 16, 3), (16, 3, 2, 16, 16), (0, 0, 0, 0, 0, 0)),
++        ("NDHWC", (1, 2, 28, 28, 3), (24, 3, 2, 14, 14), (0, 0, 0, 0, 0, 0)),
++        ("NDHWC", (2, 3, 6, 7, 4), (10, 4, 2, 3, 4), (1, 0, 0, 0, 1, 0)),
++    ],
++)
++def test_conv_v2_conv3d_patch_embed_crun(layout, x_shape, w_shape, padding):
++    rng = np.random.default_rng(8860 + w_shape[0] + w_shape[3])
++    x = datatype.f32_to_bf16((rng.normal(size=x_shape) * 0.2).astype(np.float32))
++    weight = datatype.f32_to_bf16((rng.normal(size=w_shape) * 0.2).astype(np.float32))
++    bias = datatype.f32_to_bf16((rng.normal(size=(w_shape[0],)) * 0.2).astype(np.float32))
++    stride = w_shape[2:]
++    attrs = _conv3d_attrs(
++        prefix=f"conv_v2_3d_patch_{layout}_{w_shape[0]}_{w_shape[3]}",
++        layout=layout,
++        stride=stride,
++        padding=padding,
++    )
++    output, _, _, _, _ = _run_model(attrs, {"x": x, "w": weight, "b": bias})
++    expected = _torch_conv3d_ref(x, weight, bias, layout, stride, padding)
++    assert output.shape == expected.shape
++    np.testing.assert_allclose(output.astype(np.float32), expected, rtol=2e-2, atol=3e-2)
++
++
++def test_conv_v2_conv3d_tiling_oc_and_ic_presum_with_bias():
++    rng = np.random.default_rng(8861)
++    # OC=131 splits across 2 OC tiles (128 + 3) and fused IC=2*101=202 splits across
++    # 3 IC reduction tiles (presum + NMC + final RDMA1 presum add).
++    x = datatype.f32_to_bf16((rng.normal(size=(1, 2, 3, 3, 101)) * 0.1).astype(np.float32))
++    weight = datatype.f32_to_bf16((rng.normal(size=(131, 101, 2, 2, 2)) * 0.1).astype(np.float32))
++    bias = datatype.f32_to_bf16((rng.normal(size=(131,)) * 0.25).astype(np.float32))
++    attrs = _conv3d_attrs(prefix="conv_v2_3d_tiling", layout="NDHWC")
++
++    output, _, _, _, _ = _run_model(attrs, {"x": x, "w": weight, "b": bias})
++    expected = _torch_conv3d_ref(x, weight, bias, "NDHWC", (1, 1, 1), (0, 0, 0, 0, 0, 0))
++    assert output.shape == expected.shape
++    np.testing.assert_allclose(output.astype(np.float32), expected, rtol=3e-2, atol=3e-2)
++
++
++def test_conv_v2_conv3d_reuses_compiled_model_with_new_runtime_weight_and_bias():
++    rng = np.random.default_rng(8862)
++    x = datatype.f32_to_bf16((rng.normal(size=(1, 3, 4, 4, 5)) * 0.25).astype(np.float32))
++    w1 = datatype.f32_to_bf16((rng.normal(size=(9, 5, 2, 2, 2)) * 0.25).astype(np.float32))
++    w2 = datatype.f32_to_bf16((rng.normal(size=(9, 5, 2, 2, 2)) * 0.25).astype(np.float32))
++    b1 = datatype.f32_to_bf16((rng.normal(size=(9,)) * 0.25).astype(np.float32))
++    b2 = datatype.f32_to_bf16((rng.normal(size=(9,)) * 0.25).astype(np.float32))
++    attrs = _conv3d_attrs(prefix="conv_v2_3d_reuse", layout="NDHWC", padding=(0, 1, 1, 0, 0, 1))
++
++    out1, model, inputs_spec, outputs_spec, env = _run_model(attrs, {"x": x, "w": w1, "b": b1})
++    ref1 = _torch_conv3d_ref(x, w1, b1, "NDHWC", (1, 1, 1), (0, 1, 1, 0, 0, 1))
++    np.testing.assert_allclose(out1.astype(np.float32), ref1, rtol=2e-2, atol=2e-2)
++
++    def _run_with(weight, bias):
++        raw = simulator.simulate_model(
++            model,
++            {
++                inputs_spec["x"].name: utils.tobytes(x),
++                inputs_spec["w"].name: utils.tobytes(weight),
++                inputs_spec["b"].name: utils.tobytes(bias),
++            },
++            opt=SimulateOption(env=env),
++        ).outputs
++        return utils.frombytes(raw[outputs_spec["r"].name], outputs_spec["r"].dtype).reshape(outputs_spec["r"].shape)
++
++    out2 = _run_with(w2, b1)
++    ref2 = _torch_conv3d_ref(x, w2, b1, "NDHWC", (1, 1, 1), (0, 1, 1, 0, 0, 1))
++    np.testing.assert_allclose(out2.astype(np.float32), ref2, rtol=2e-2, atol=2e-2)
++    assert not np.array_equal(out1, out2)
++
++    out3 = _run_with(w1, b2)
++    ref3 = _torch_conv3d_ref(x, w1, b2, "NDHWC", (1, 1, 1), (0, 1, 1, 0, 0, 1))
++    np.testing.assert_allclose(out3.astype(np.float32), ref3, rtol=2e-2, atol=2e-2)
++    assert not np.array_equal(out1, out3)
++
++
++def test_conv_v2_1d_with_runtime_bias_crun():
++    be = backend.get_backend("AX8860")
++    rng = np.random.default_rng(8863)
++    x = datatype.f32_to_bf16((rng.normal(size=(1, 8, 5)) * 0.25).astype(np.float32))
++    w = datatype.f32_to_bf16((rng.normal(size=(9, 5, 3)) * 0.25).astype(np.float32))
++    b = datatype.f32_to_bf16((rng.normal(size=(9,)) * 0.25).astype(np.float32))
++    be.verify("AxConvV2", _attrs(prefix="conv_v2_1d_bias"), {"x": x, "w": w, "b": b}, case_name="conv_v2_1d_bias")
++
++
++def test_conv_v2_conv3d_backend_checker():
++    backend.get_backend("AX8860")
++    x = tensor.Tensor("x", (1, 4, 28, 28, 3), dtype=datatype.bf16)
++    w_patch = tensor.Tensor("w", (16, 3, 2, 14, 14), dtype=datatype.bf16)
++    b = tensor.Tensor("b", (16,), dtype=datatype.bf16)
++    r_patch = tensor.Tensor("r", (1, 2, 2, 2, 16), dtype=datatype.bf16)
++    patch_attrs = _conv3d_attrs(stride=(2, 14, 14))
++    op = oprdef.GetOpr("AxConvV2", patch_attrs)
++    assert op.npu_backend_check(patch_attrs, {"name": "AX8860"}, {"x": x, "w": w_patch, "b": b}, {"r": r_patch})[0]
++
++    bad_b = tensor.Tensor("b", (16,), dtype=np.float32)
++    assert not op.npu_backend_check(
++        patch_attrs, {"name": "AX8860"}, {"x": x, "w": w_patch, "b": bad_b}, {"r": r_patch}
++    )[0]
++
++    # Large kernel without stride == kernel should be rejected by backend checker.
++    bad_stride_attrs = _conv3d_attrs(stride=(1, 1, 1))
++    op_bad = oprdef.GetOpr("AxConvV2", bad_stride_attrs)
++    assert not op_bad.npu_backend_check(bad_stride_attrs, {"name": "AX8860"}, {"x": x, "w": w_patch}, {"r": r_patch})[0]
++
++    # Depthwise temporal Conv3D should be accepted.
++    dw_x = tensor.Tensor("x", (1, 64, 17, 4, 4), dtype=datatype.bf16)
++    dw_w = tensor.Tensor("w", (64, 1, 3, 1, 1), dtype=datatype.bf16)
++    dw_b = tensor.Tensor("b", (64,), dtype=datatype.bf16)
++    dw_r = tensor.Tensor("r", (1, 64, 17, 4, 4), dtype=datatype.bf16)
++    dw_attrs = _conv3d_attrs(layout="NCDHW", padding=(1, 1, 0, 0, 0, 0), group=64)
++    op_dw = oprdef.GetOpr("AxConvV2", dw_attrs)
++    assert op_dw.npu_backend_check(dw_attrs, {"name": "AX8860"}, {"x": dw_x, "w": dw_w, "b": dw_b}, {"r": dw_r})[0]
++
++
++@pytest.mark.parametrize(
++    ("layout", "x_shape", "w_shape", "padding", "with_bias"),
++    [
++        ("NCDHW", (1, 40, 17, 2, 4), (40, 1, 3, 1, 1), (1, 1, 0, 0, 0, 0), True),
++        ("NDHWC", (1, 42, 2, 3, 24), (24, 1, 5, 1, 1), (2, 2, 0, 0, 0, 0), False),
++    ],
++)
++def test_conv_v2_conv3d_depthwise_temporal_crun(layout, x_shape, w_shape, padding, with_bias):
++    rng = np.random.default_rng(8864 + w_shape[0])
++    x = datatype.f32_to_bf16((rng.normal(size=x_shape) * 0.25).astype(np.float32))
++    weight = datatype.f32_to_bf16((rng.normal(size=w_shape) * 0.25).astype(np.float32))
++    inputs = {"x": x, "w": weight}
++    bias = None
++    if with_bias:
++        bias = datatype.f32_to_bf16((rng.normal(size=(w_shape[0],)) * 0.25).astype(np.float32))
++        inputs["b"] = bias
++    attrs = _conv3d_attrs(
++        prefix=f"conv_v2_3d_dw_{layout}_{w_shape[0]}",
++        layout=layout,
++        padding=padding,
++        group=w_shape[0],
++    )
++    output, _, _, _, _ = _run_model(attrs, inputs)
++    expected = _torch_conv3d_ref(x, weight, bias, layout, (1, 1, 1), padding, group=w_shape[0])
++    assert output.shape == expected.shape
++    np.testing.assert_allclose(output.astype(np.float32), expected, rtol=2e-2, atol=2e-2)
++
++
++def test_conv_v2_tiled_pad_ge_kernel_regression_crun():
++    rng = np.random.default_rng(8865)
++    # 3D sliding window: H is tiled (oh=17, ow_tile=16) with p_bottom=3 >= kH=3.
++    x3d = datatype.f32_to_bf16((rng.normal(size=(1, 3, 16, 3, 128)) * 0.1).astype(np.float32))
++    w3d = datatype.f32_to_bf16((rng.normal(size=(16, 128, 3, 3, 3)) * 0.1).astype(np.float32))
++    attrs3d = _conv3d_attrs(prefix="conv_v2_3d_pad_ge_k", layout="NDHWC", padding=(0, 0, 0, 3, 0, 0))
++    out3d, _, _, _, _ = _run_model(attrs3d, {"x": x3d, "w": w3d})
++    ref3d = _torch_conv3d_ref(x3d, w3d, None, "NDHWC", (1, 1, 1), (0, 0, 0, 3, 0, 0))
++    assert out3d.shape == ref3d.shape
++    np.testing.assert_allclose(out3d.astype(np.float32), ref3d, rtol=3e-2, atol=3e-2)
++
++    # 1D NLC: L is tiled (ow=113, ow_tile=56) with pad_right=3 >= k=3.
++    x1d = datatype.f32_to_bf16((rng.normal(size=(1, 112, 256)) * 0.1).astype(np.float32))
++    w1d = datatype.f32_to_bf16((rng.normal(size=(16, 256, 3)) * 0.1).astype(np.float32))
++    attrs1d = oprdef.Attrs(
++        prefix="conv_v2_1d_pad_ge_k",
++        stride=(1,),
++        padding=(0, 3),
++        dilation=(1,),
++        group=1,
++        layout="NLC",
++        output_dtype="BF16",
++    )
++    out1d, _, _, _, _ = _run_model(attrs1d, {"x": x1d, "w": w1d})
++    ref1d = (
++        torch.nn.functional.conv1d(
++            torch.nn.functional.pad(
++                torch.from_numpy(x1d.astype(np.float32)).to(torch.bfloat16).transpose(1, 2), (0, 3)
++            ),
++            torch.from_numpy(w1d.astype(np.float32)).to(torch.bfloat16),
++        )
++        .transpose(1, 2)
++        .float()
++        .numpy()
++    )
++    assert out1d.shape == ref1d.shape
++    np.testing.assert_allclose(out1d.astype(np.float32), ref1d, rtol=3e-2, atol=3e-2)
++
++    # 3D depthwise temporal: D is tiled (od=1009, od_tile=504) with p_behind=3 >= kD=3 (build check).
++    backend.get_backend("AX8860")
++    dw_attrs = _conv3d_attrs(prefix="conv_v2_dw3d_pad_ge_k", layout="NDHWC", padding=(0, 3, 0, 0, 0, 0), group=64)
++    dw_op = oprdef.GetOpr("AxConvV2", dw_attrs)
++    dw_in = {
++        "x": tensor.Tensor("x", (1, 1008, 1, 1, 64), datatype.bf16),
++        "w": tensor.Tensor("w", (64, 1, 3, 1, 1), datatype.bf16),
++    }
++    dw_out = dw_op.shapefn(dw_in)
++    env = assembler.get_env("OP_VERIFY")
++    sizes = {t.name: t.size for t in itertools.chain(dw_in.values(), dw_out.values())}
++    backend_impl._build_model(dw_op.name, dw_attrs, dw_in, dw_out, sizes, env)
++
++
++def test_conv_v2_height_limit_and_oc_slice_alignment():
++    from axnn.backend.ax8860.oprimpl.conv_v2 import _plan_conv2d_tiling
++
++    backend.get_backend("AX8860")
++    env = assembler.get_env("OP_VERIFY")
++
++    # D-axis maps to Conv2D H-axis: (od - 1) * sd + kd must stay <= 4096 per tile.
++    for prefix, stride, x_shape, w_shape in [
++        ("conv_v2_h_lim_kd3", (1, 1, 1), (1, 4098, 1, 1, 16), (16, 16, 3, 1, 1)),
++        ("conv_v2_h_lim_sd2", (2, 1, 1), (1, 4098, 1, 3, 16), (16, 16, 2, 1, 3)),
++    ]:
++        attrs = _conv3d_attrs(prefix=prefix, layout="NDHWC", stride=stride)
++        op = oprdef.GetOpr("AxConvV2", attrs)
++        inp = {
++            "x": tensor.Tensor(attrs.addprefix("x"), x_shape, datatype.bf16),
++            "w": tensor.Tensor(attrs.addprefix("w"), w_shape, datatype.bf16),
++        }
++        out = op.shapefn(inp)
++        assert op.npu_backend_check(attrs, {"name": "AX8860"}, inp, out)[0]
++        sizes = {t.name: t.size for t in itertools.chain(inp.values(), out.values())}
++        backend_impl._build_model(op.name, attrs, inp, out, sizes, env)
++
++    # Multi-tile OC slices must stay 16-element aligned even when oc <= max_oc exceeds WBUF.
++    _, _, oc_slices, _ = _plan_conv2d_tiling(16, 50, 2, 2, 8, 8, 1, 1)
++    assert len(oc_slices) > 1
++    assert all(s.start % 16 == 0 for s in oc_slices)
++
++
++def test_conv_v2_1d_k1_stride2_crun_and_checker_validation():
++    rng = np.random.default_rng(8866)
++    for ic in (8, 32):
++        x = datatype.f32_to_bf16((rng.normal(size=(1, 11, ic)) * 0.25).astype(np.float32))
++        w = datatype.f32_to_bf16((rng.normal(size=(16, ic, 1)) * 0.25).astype(np.float32))
++        b = datatype.f32_to_bf16((rng.normal(size=(16,)) * 0.25).astype(np.float32))
++        attrs = oprdef.Attrs(
++            prefix=f"conv_v2_1d_k1_s2_{ic}",
++            stride=(2,),
++            padding=(1, 1),
++            dilation=(1,),
++            group=1,
++            layout="NLC",
++            output_dtype="BF16",
++        )
++        out, _, _, _, _ = _run_model(attrs, {"x": x, "w": w, "b": b})
++        ref = (
++            torch.nn.functional.conv1d(
++                torch.nn.functional.pad(
++                    torch.from_numpy(x.astype(np.float32)).to(torch.bfloat16).transpose(1, 2), (1, 1)
++                ),
++                torch.from_numpy(w.astype(np.float32)).to(torch.bfloat16),
++                bias=torch.from_numpy(b.astype(np.float32)).to(torch.bfloat16),
++                stride=2,
++            )
++            .transpose(1, 2)
++            .float()
++            .numpy()
++        )
++        assert out.shape == ref.shape
++        np.testing.assert_allclose(out.astype(np.float32), ref, rtol=2e-2, atol=2e-2)
++
++    backend.get_backend("AX8860")
++    # 1D kernel > KERNEL_LIMIT must be rejected.
++    bad_k_attrs = _attrs(prefix="bad_1d_k9")
++    op_k = oprdef.GetOpr("AxConvV2", bad_k_attrs)
++    assert not op_k.npu_backend_check(
++        bad_k_attrs,
++        {"name": "AX8860"},
++        {"x": tensor.Tensor("x", (1, 16, 16), datatype.bf16), "w": tensor.Tensor("w", (16, 16, 9), datatype.bf16)},
++        {"r": tensor.Tensor("r", (1, 10, 16), datatype.bf16)},
++    )[0]
++
++    # 1D depthwise stride > kernel must be rejected.
++    bad_dw_attrs = oprdef.Attrs(
++        prefix="bad_1d_dw_s",
++        stride=(2,),
++        padding=(0, 0),
++        dilation=(1,),
++        group=16,
++        layout="NCL",
++        output_dtype="BF16",
++    )
++    op_dw = oprdef.GetOpr("AxConvV2", bad_dw_attrs)
++    assert not op_dw.npu_backend_check(
++        bad_dw_attrs,
++        {"name": "AX8860"},
++        {"x": tensor.Tensor("x", (1, 16, 16), datatype.bf16), "w": tensor.Tensor("w", (16, 1, 1), datatype.bf16)},
++        {"r": tensor.Tensor("r", (1, 16, 8), datatype.bf16)},
++    )[0]
++
++    # 3D group < 1 must be rejected by checker.
++    bad_g_attrs = _conv3d_attrs(prefix="bad_3d_g0", group=0)
++    op_g = oprdef.GetOpr("AxConvV2", bad_g_attrs)
++    assert not op_g.npu_backend_check(
++        bad_g_attrs,
++        {"name": "AX8860"},
++        {
++            "x": tensor.Tensor("x", (1, 4, 4, 4, 8), datatype.bf16),
++            "w": tensor.Tensor("w", (8, 8, 3, 3, 3), datatype.bf16),
++        },
++        {"r": tensor.Tensor("r", (1, 2, 2, 2, 8), datatype.bf16)},
++    )[0]
++
++    # 1D shape inference must reject mismatched padding/stride lengths.
++    bad_1d_pad_attrs = oprdef.Attrs(
++        prefix="bad_1d_pad",
++        stride=(1,),
++        padding=(0, 0, 0, 0, 0, 0),
++        dilation=(1,),
++        group=1,
++        layout="NLC",
++        output_dtype="BF16",
++    )
++    with pytest.raises(ValueError, match="expects stride"):
++        oprdef.GetOpr("AxConvV2", bad_1d_pad_attrs).shapefn(
++            {"x": tensor.Tensor("x", (1, 8, 4), datatype.bf16), "w": tensor.Tensor("w", (4, 4, 3), datatype.bf16)}
++        )
++
++
++@pytest.mark.parametrize(
++    ("layout", "x_shape", "w_shape", "padding", "with_bias"),
++    [
++        ("NDHWC", (1, 3, 4, 8, 64), (32, 64, 3, 3, 3), (1, 1, 1, 1, 1, 1), False),
++        ("NDHWC", (1, 3, 4, 7, 64), (24, 64, 3, 3, 3), (1, 0, 1, 1, 1, 1), True),
++        ("NDHWC", (1, 2, 4, 9, 64), (94, 64, 1, 3, 3), (0, 0, 1, 1, 1, 1), True),
++        ("NDHWC", (1, 2, 3, 5, 64), (131, 64, 2, 2, 2), (0, 1, 0, 1, 1, 0), True),
++        ("NDHWC", (1, 3, 4, 6, 128), (64, 128, 3, 3, 1), (1, 1, 1, 1, 0, 0), True),
++        ("NCDHW", (1, 64, 3, 4, 6), (32, 64, 3, 3, 3), (1, 1, 1, 1, 1, 1), True),
++        ("NDHWC", (2, 2, 3, 5, 64), (16, 64, 2, 3, 3), (0, 1, 1, 1, 1, 1), True),
++        ("NDHWC", (1, 3, 2, 5, 64), (3, 64, 3, 3, 3), (0, 0, 1, 1, 1, 1), True),
++    ],
++)
++def test_conv_v2_conv3d_matmul_taps_crun(layout, x_shape, w_shape, padding, with_bias):
++    from axnn.backend.ax8860.oprimpl.conv_v2 import _plan_conv3d_matmul_taps
++
++    rng = np.random.default_rng(8870 + sum(x_shape) + sum(w_shape))
++    x = datatype.f32_to_bf16((rng.normal(size=x_shape) * 0.1).astype(np.float32))
++    weight = datatype.f32_to_bf16((rng.normal(size=w_shape) * 0.1).astype(np.float32))
++    inputs = {"x": x, "w": weight}
++    bias = None
++    if with_bias:
++        bias = datatype.f32_to_bf16((rng.normal(size=(w_shape[0],)) * 0.2).astype(np.float32))
++        inputs["b"] = bias
++
++    attrs = _conv3d_attrs(
++        prefix=f"conv_v2_3d_mm_{layout}_{w_shape[0]}_{w_shape[1]}_{int(with_bias)}",
++        layout=layout,
++        padding=padding,
++    )
++    op = oprdef.GetOpr("AxConvV2", attrs)
++    in_spec = {name: tensor.Tensor(attrs.addprefix(name), val.shape, val.dtype) for name, val in inputs.items()}
++    out_spec = op.shapefn(in_spec)
++    tx_ndhwc = (
++        tensor.Tensor("tx_ndhwc", (x_shape[0], x_shape[2], x_shape[3], x_shape[4], x_shape[1]), datatype.bf16)
++        if layout == "NCDHW"
++        else in_spec["x"]
++    )
++    tr_ndhwc = (
++        tensor.Tensor(
++            "tr_ndhwc",
++            (
++                out_spec["r"].shape[0],
++                out_spec["r"].shape[2],
++                out_spec["r"].shape[3],
++                out_spec["r"].shape[4],
++                out_spec["r"].shape[1],
++            ),
++            datatype.bf16,
++        )
++        if layout == "NCDHW"
++        else out_spec["r"]
++    )
++    assert _plan_conv3d_matmul_taps(tx_ndhwc, in_spec["w"], None, tr_ndhwc, (1, 1, 1), padding, (1, 1, 1)) is not None
++
++    output, _, _, _, _ = _run_model(attrs, inputs)
++    expected = _torch_conv3d_ref(x, weight, bias, layout, (1, 1, 1), padding)
++    assert output.shape == expected.shape
++    np.testing.assert_allclose(output.astype(np.float32), expected, rtol=3e-2, atol=3e-2)
++
++
++def test_conv_v2_conv3d_matmul_taps_job_reduction_and_runtime_weight_reuse():
++    rng = np.random.default_rng(8871)
++    x = datatype.f32_to_bf16((rng.normal(size=(1, 3, 4, 42, 128)) * 0.05).astype(np.float32))
++    w1 = datatype.f32_to_bf16((rng.normal(size=(64, 128, 3, 3, 3)) * 0.05).astype(np.float32))
++    w2 = datatype.f32_to_bf16((rng.normal(size=(64, 128, 3, 3, 3)) * 0.05).astype(np.float32))
++    b1 = datatype.f32_to_bf16((rng.normal(size=(64,)) * 0.1).astype(np.float32))
++    b2 = datatype.f32_to_bf16((rng.normal(size=(64,)) * 0.1).astype(np.float32))
++    padding = (0, 0, 1, 1, 1, 1)
++    attrs = _conv3d_attrs(prefix="conv_v2_3d_mm_reuse", layout="NDHWC", padding=padding)
++
++    backend.get_backend("AX8860")
++    op = oprdef.GetOpr("AxConvV2", attrs)
++    in_spec = {
++        name: tensor.Tensor(attrs.addprefix(name), val.shape, val.dtype)
++        for name, val in {"x": x, "w": w1, "b": b1}.items()
++    }
++    out_spec = op.shapefn(in_spec)
++    graph = conv_v2_builder(attrs, in_spec, out_spec)
++    conv_jobs = [job for job in graph["jobs"] if isinstance(job, cmd_base.MetaCmd)]
++    # 3x3x3 = 27 MatMul taps (1 CONV job per tap vs 210 in per-oW sliding_window).
++    assert len(conv_jobs) == 27
++
++    out1, model, inputs_spec, outputs_spec, env = _run_model(attrs, {"x": x, "w": w1, "b": b1})
++    ref1 = _torch_conv3d_ref(x, w1, b1, "NDHWC", (1, 1, 1), padding)
++    np.testing.assert_allclose(out1.astype(np.float32), ref1, rtol=3e-2, atol=3e-2)
++
++    def _run_with(weight, bias):
++        raw = simulator.simulate_model(
++            model,
++            {
++                inputs_spec["x"].name: utils.tobytes(x),
++                inputs_spec["w"].name: utils.tobytes(weight),
++                inputs_spec["b"].name: utils.tobytes(bias),
++            },
++            opt=SimulateOption(env=env),
++        ).outputs
++        return utils.frombytes(raw[outputs_spec["r"].name], outputs_spec["r"].dtype).reshape(outputs_spec["r"].shape)
++
++    out2 = _run_with(w2, b1)
++    ref2 = _torch_conv3d_ref(x, w2, b1, "NDHWC", (1, 1, 1), padding)
++    np.testing.assert_allclose(out2.astype(np.float32), ref2, rtol=3e-2, atol=3e-2)
++    assert not np.array_equal(out1, out2)
++
++    out3 = _run_with(w1, b2)
++    ref3 = _torch_conv3d_ref(x, w1, b2, "NDHWC", (1, 1, 1), padding)
++    np.testing.assert_allclose(out3.astype(np.float32), ref3, rtol=3e-2, atol=3e-2)
++    assert not np.array_equal(out1, out3)
++
++
++def test_conv_v2_conv3d_matmul_taps_ocm_budget_subtiling_and_guards():
++    from axnn.backend.ax8860.oprimpl.conv_v2 import _plan_conv3d_matmul_taps
++
++    backend.get_backend("AX8860")
++
++    # Eligibility guards: small IC, non-16-aligned IC, non-unit stride/dilation, ow < kw.
++    for x_s, w_s, r_s, st, dil in [
++        ((1, 3, 4, 8, 32), (32, 32, 3, 3, 3), (1, 1, 2, 6, 32), (1, 1, 1), (1, 1, 1)),
++        ((1, 3, 4, 8, 72), (32, 72, 3, 3, 3), (1, 1, 2, 6, 32), (1, 1, 1), (1, 1, 1)),
++        ((1, 3, 4, 8, 64), (32, 64, 3, 3, 3), (1, 1, 2, 3, 32), (1, 1, 2), (1, 1, 1)),
++        ((1, 3, 4, 8, 64), (32, 64, 3, 3, 3), (1, 1, 2, 4, 32), (1, 1, 1), (1, 1, 2)),
++        ((1, 3, 4, 4, 64), (32, 64, 3, 3, 3), (1, 1, 2, 2, 32), (1, 1, 1), (1, 1, 1)),
++    ]:
++        tx = tensor.Tensor("tx", x_s, datatype.bf16)
++        tw = tensor.Tensor("tw", w_s, datatype.bf16)
++        tr = tensor.Tensor("tr", r_s, datatype.bf16)
++        assert _plan_conv3d_matmul_taps(tx, tw, None, tr, st, (0, 0, 0, 0, 0, 0), dil) is None
++
++    # Tight OCM budget forces OC and H sub-tiling, and an insufficient budget falls back cleanly.
++    tx = tensor.Tensor("tx", (1, 3, 12, 32, 128), datatype.bf16)
++    tw = tensor.Tensor("tw", (64, 128, 3, 3, 3), datatype.bf16)
++    tr = tensor.Tensor("tr", (1, 1, 10, 30, 64), datatype.bf16)
++    base_bytes = int(tx.stride_size + tw.stride_size + tr.stride_size)
++    full_plan = _plan_conv3d_matmul_taps(tx, tw, None, tr, (1, 1, 1), (0, 0, 0, 0, 0, 0), (1, 1, 1))
++    assert full_plan is not None
++    assert len(full_plan[0]) == 1 and len(full_plan[1]) == 1
++
++    # Give enough workspace for oc_tile=32 (2 * 27 * 32 * 128 * 2 = 442368 B) but not oc_tile=64 (884736 B).
++    tight_hints = oprdef.BuilderHints(ocm_size=int((base_bytes + 520_000) / 0.85))
++    tight_plan = _plan_conv3d_matmul_taps(
++        tx, tw, None, tr, (1, 1, 1), (0, 0, 0, 0, 0, 0), (1, 1, 1), builder_hints=tight_hints
++    )
++    assert tight_plan is not None
++    oc_slices, oh_slices = tight_plan
++    assert len(oc_slices) > 1 and all(s.start % 16 == 0 for s in oc_slices)
++    assert len(oh_slices) >= 1
++
++    # Budget too small even for oc_tile=16 falls back to None (sliding_window).
++    tiny_hints = oprdef.BuilderHints(ocm_size=base_bytes + 16_384)
++    assert (
++        _plan_conv3d_matmul_taps(tx, tw, None, tr, (1, 1, 1), (0, 0, 0, 0, 0, 0), (1, 1, 1), builder_hints=tiny_hints)
++        is None
++    )
++
++    # Large oh * ow exceeds WIDTH_LIMIT (1024), so oh is split and still matches PyTorch in CRUN.
++    rng = np.random.default_rng(8872)
++    x_wide = datatype.f32_to_bf16((rng.normal(size=(1, 1, 20, 64, 64)) * 0.1).astype(np.float32))
++    w_wide = datatype.f32_to_bf16((rng.normal(size=(32, 64, 1, 3, 3)) * 0.1).astype(np.float32))
++    b_wide = datatype.f32_to_bf16((rng.normal(size=(32,)) * 0.2).astype(np.float32))
++    pad_wide = (0, 0, 1, 1, 1, 1)
++    attrs_wide = _conv3d_attrs(prefix="conv_v2_3d_mm_hsplit", layout="NDHWC", padding=pad_wide)
++    plan_wide = _plan_conv3d_matmul_taps(
++        tensor.Tensor("xw", x_wide.shape, datatype.bf16),
++        tensor.Tensor("ww", w_wide.shape, datatype.bf16),
++        None,
++        tensor.Tensor("rw", (1, 1, 20, 64, 32), datatype.bf16),
++        (1, 1, 1),
++        pad_wide,
++        (1, 1, 1),
++    )
++    assert plan_wide is not None and len(plan_wide[1]) > 1
++    out_wide, _, _, _, _ = _run_model(attrs_wide, {"x": x_wide, "w": w_wide, "b": b_wide})
++    ref_wide = _torch_conv3d_ref(x_wide, w_wide, b_wide, "NDHWC", (1, 1, 1), pad_wide)
++    np.testing.assert_allclose(out_wide.astype(np.float32), ref_wide, rtol=3e-2, atol=3e-2)
+diff --git a/axnn/axnn/dsl/api/lang/conv.py b/axnn/axnn/dsl/api/lang/conv.py
+index cbaafa3a..0eba6f35 100644
+--- a/axnn/axnn/dsl/api/lang/conv.py
++++ b/axnn/axnn/dsl/api/lang/conv.py
+@@ -21,10 +21,14 @@ def _default_sequence(value: Optional[Sequence[int]], default: Sequence[int]) ->
+     return list(default) if value is None else list(value)
+ 
+ 
++def _is_default_scale(scale: Union[float, np.ndarray]) -> bool:
++    return not isinstance(scale, (np.ndarray, Tensor)) and scale == 1.0
++
++
+ def conv(
+     x: Tensor,
+     w: Union[np.ndarray, Tensor],
+-    b: Optional[np.ndarray] = None,
++    b: Optional[Union[np.ndarray, Tensor]] = None,
+     *,
+     stride: Optional[Sequence[int]] = None,
+     padding: Optional[Sequence[int]] = None,
+@@ -39,15 +43,18 @@ def conv(
+     """Record a convolution with constant or runtime-provided weights.
+ 
+     Equivalent to ``torch.nn.functional.conv1d``, ``conv2d``, or ``conv3d``,
+-    selected by ``layout`` and the rank of ``w``. ``NLC`` and ``NCL`` use
+-    ``AxConvV2`` when ``w`` is a runtime tensor; all other cases use ``AxConv``
+-    with compile-time constants.
++    selected by ``layout`` and the rank of ``w``. ``NLC``, ``NCL``, ``NDHWC``,
++    and ``NCDHW`` use ``AxConvV2`` when ``w`` is a runtime tensor (with optional
++    runtime bias ``b``); all other cases use ``AxConv`` with compile-time constants.
+ 
+     Args:
+         x: Input tensor.
+         w: Convolution weight shaped ``(OC, IC/group, *kernel_shape)``. NumPy weights are
+-            compile-time constants. A DSL tensor weight is supported for ``NLC`` and ``NCL``.
+-        b: Optional constant bias shaped ``(OC,)``; defaults to zeros.
++            compile-time constants. A DSL tensor weight is supported for ``NLC``, ``NCL``,
++            ``NDHWC``, and ``NCDHW``.
++        b: Optional bias shaped ``(OC,)``; NumPy array for constant weights or DSL tensor
++            for runtime weights. Defaults to zeros for constant weights and no bias for
++            runtime weights.
+         stride: Spatial stride. Defaults to ones.
+         padding: Spatial padding. Use ``[left, right]`` for 1D, four values for 2D, and six values
+             for 3D.
+@@ -63,30 +70,40 @@ def conv(
+         Convolution output tensor.
+     """
+     spatial_dims = _spatial_dims_for_layout(layout)
++    expected_weight_rank = spatial_dims + 2
+ 
+-    if layout in ("NLC", "NCL") and isinstance(w, Tensor):
+-        if len(w.shape) != 3:
+-            raise ValueError(f"runtime Conv1D weight must be rank 3, got {w.shape}")
++    if isinstance(w, Tensor):
++        if layout not in ("NLC", "NCL", "NDHWC", "NCDHW"):
++            raise ValueError("runtime convolution weights are only supported for NLC, NCL, NDHWC, and NCDHW layouts")
++        if len(w.shape) != expected_weight_rank:
++            raise ValueError(f"runtime Conv{spatial_dims}D weight must be rank {expected_weight_rank}, got {w.shape}")
+         if b is not None:
+-            raise ValueError("bias is only supported for constant convolution weights")
++            if not isinstance(b, Tensor):
++                raise ValueError("bias must be a DSL Tensor when convolution weight is a DSL Tensor")
++            if len(b.shape) != 1 or b.shape[0] != w.shape[0]:
++                raise ValueError(f"bias shape must be ({w.shape[0]},), got {b.shape}")
++        if not _is_default_scale(w_scale) or not _is_default_scale(w_scale2):
++            raise ValueError("w_scale and w_scale2 are only supported for constant convolution weights")
+         if output_dtype is None:
+             output_dtype = x.dtype
+ 
+         attrs = {
+-            "stride": _default_sequence(stride, [1]),
+-            "padding": _default_sequence(padding, [0, 0]),
+-            "dilation": _default_sequence(dilation, [1]),
++            "stride": _default_sequence(stride, [1] * spatial_dims),
++            "padding": _default_sequence(padding, [0] * (2 * spatial_dims)),
++            "dilation": _default_sequence(dilation, [1] * spatial_dims),
+             "group": group,
+             "layout": layout,
+             "output_dtype": output_dtype,
+         }
+-        return util.op_convert("AxConvV2", attrs, {"x": x, "w": w}, {"r": r})
++        inputs = {"x": x, "w": w}
++        if b is not None:
++            inputs["b"] = b
++        return util.op_convert("AxConvV2", attrs, inputs, {"r": r})
+ 
+-    if isinstance(w, Tensor):
+-        raise ValueError("runtime convolution weights are only supported for NLC and NCL layouts")
++    if isinstance(b, Tensor):
++        raise ValueError("runtime convolution bias requires a runtime DSL Tensor weight")
+ 
+     w = np.asarray(w)
+-    expected_weight_rank = spatial_dims + 2
+     if w.ndim != expected_weight_rank:
+         raise ValueError(f"weight rank must be {expected_weight_rank} for layout {layout}, got {w.ndim}")
+ 
+diff --git a/axnn/axnn/dsl/tests/test_convolution.py b/axnn/axnn/dsl/tests/test_convolution.py
+index c027d524..6c8ac196 100644
+--- a/axnn/axnn/dsl/tests/test_convolution.py
++++ b/axnn/axnn/dsl/tests/test_convolution.py
+@@ -203,3 +203,365 @@ def test_mxfp8_conv1d_routes_to_conv1d_backend():
+     _mxfp8_conv1d_kernel[1](x, weight, weight_scale, output)
+ 
+     torch.testing.assert_close(output, torch.zeros_like(output))
++
++
++@ax.builder(run_mode=ax.RunMode.PYRUN, enable_cache=False)
++def _conv3d_runtime_weight_bias_pyrun_kernel(x, weight, bias, output):
++    value = ax.dsl.conv(
++        ax.dsl.load(x),
++        ax.dsl.load(weight),
++        ax.dsl.load(bias),
++        stride=[1, 1, 1],
++        padding=[0, 1, 1, 1, 0, 1],
++        layout="NCDHW",
++        output_dtype=ax.bf16,
++    )
++    ax.dsl.store(value, r=output)
++    return output
++
++
++@ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False)
++def _conv3d_runtime_weight_bias_ndhwc_crun_kernel(x, weight, bias, output):
++    value = ax.dsl.conv(
++        ax.dsl.load(x),
++        ax.dsl.load(weight),
++        ax.dsl.load(bias),
++        stride=[1, 2, 1],
++        padding=[0, 1, 1, 0, 1, 1],
++        layout="NDHWC",
++        output_dtype=ax.bf16,
++    )
++    ax.dsl.store(value, r=output)
++    return output
++
++
++@ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False)
++def _conv3d_runtime_patch_embed_ncdhw_crun_kernel(x, weight, bias, output):
++    value = ax.dsl.conv(
++        ax.dsl.load(x),
++        ax.dsl.load(weight),
++        ax.dsl.load(bias),
++        stride=[2, 14, 14],
++        padding=[0, 0, 0, 0, 0, 0],
++        layout="NCDHW",
++        output_dtype=ax.bf16,
++    )
++    ax.dsl.store(value, r=output)
++    return output
++
++
++def test_conv3d_pyrun_uses_runtime_weight_and_bias():
++    _init()
++    generator = torch.Generator().manual_seed(53090)
++    x = (torch.randn((1, 5, 3, 4, 4), generator=generator) * 0.25).bfloat16()
++    weight = (torch.randn((7, 5, 2, 3, 2), generator=generator) * 0.25).bfloat16()
++    bias = (torch.randn((7,), generator=generator) * 0.25).bfloat16()
++    output = torch.empty((1, 7, 3, 4, 4), dtype=torch.bfloat16)
++
++    _conv3d_runtime_weight_bias_pyrun_kernel[1](x, weight, bias, output)
++
++    expected = torch.nn.functional.conv3d(
++        torch.nn.functional.pad(x, (0, 1, 1, 1, 0, 1)),
++        weight,
++        bias=bias,
++        stride=(1, 1, 1),
++    )
++    torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
++
++
++def test_conv3d_ndhwc_crun_uses_runtime_weight_and_bias_changes():
++    _init()
++    generator = torch.Generator().manual_seed(53091)
++    x = (torch.randn((1, 3, 5, 4, 6), generator=generator) * 0.25).bfloat16()
++    weight = (torch.randn((9, 6, 2, 3, 3), generator=generator) * 0.25).bfloat16()
++    bias = (torch.randn((9,), generator=generator) * 0.25).bfloat16()
++    output = torch.empty((1, 3, 2, 4, 9), dtype=torch.bfloat16)
++
++    _conv3d_runtime_weight_bias_ndhwc_crun_kernel[1](x, weight, bias, output)
++
++    expected = torch.nn.functional.conv3d(
++        torch.nn.functional.pad(x.permute(0, 4, 1, 2, 3), (1, 1, 1, 0, 0, 1)),
++        weight,
++        bias=bias,
++        stride=(1, 2, 1),
++    ).permute(0, 2, 3, 4, 1)
++    torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
++
++    changed_weight = (torch.randn((9, 6, 2, 3, 3), generator=generator) * 0.25).bfloat16()
++    changed_bias = (torch.randn((9,), generator=generator) * 0.25).bfloat16()
++    _conv3d_runtime_weight_bias_ndhwc_crun_kernel[1](x, changed_weight, changed_bias, output)
++    changed_expected = torch.nn.functional.conv3d(
++        torch.nn.functional.pad(x.permute(0, 4, 1, 2, 3), (1, 1, 1, 0, 0, 1)),
++        changed_weight,
++        bias=changed_bias,
++        stride=(1, 2, 1),
++    ).permute(0, 2, 3, 4, 1)
++    torch.testing.assert_close(output, changed_expected, rtol=2e-2, atol=2e-2)
++    assert not torch.equal(output, expected)
++
++
++def test_conv3d_patch_embed_ncdhw_crun_matches_torch():
++    _init()
++    generator = torch.Generator().manual_seed(53092)
++    x = (torch.randn((1, 3, 2, 28, 28), generator=generator) * 0.2).bfloat16()
++    weight = (torch.randn((24, 3, 2, 14, 14), generator=generator) * 0.2).bfloat16()
++    bias = (torch.randn((24,), generator=generator) * 0.2).bfloat16()
++    output = torch.empty((1, 24, 1, 2, 2), dtype=torch.bfloat16)
++
++    _conv3d_runtime_patch_embed_ncdhw_crun_kernel[1](x, weight, bias, output)
++
++    expected = torch.nn.functional.conv3d(x, weight, bias=bias, stride=(2, 14, 14))
++    torch.testing.assert_close(output, expected, rtol=2e-2, atol=3e-2)
++
++
++# Representative Conv3D channel/kernel configurations extracted from Sol-H3-Spark.
++# Note: these operator tests use reduced D/H/W extents, explicit per-oc_tile loops
++# in the test kernel (to keep runtime weights within OCM), and zero padding:
++# - Stage 0 Qwen3-VL-32B visual patch_embed: Conv3d(3, 1152, k=(2,16,16), s=(2,16,16))
++# - Stage 2a H3 x2 LatentResizer3D (full model uses T=42/20 chunks, HxW=24x42 -> 48x84):
++#     conv_in 24->512 k=3, ResBlockEmb3D 512->512 k=3, TemporalConv.dwconv C=512 k=(5,1,1) dw,
++#     TemporalConv.pwconv 512->512 k=1, conv_out 512->24 k=3
++# - Stage 2b H3-to-LTX H3ToLTXConvAdapter (full model uses T=17, HxW=24x42):
++#     skip 384->128 k=1, stem 384->752 k=3, block.spatial 752->752 k=(1,3,3),
++#     block.temporal C=752 k=(3,1,1) dw, in_proj 752->3008 k=1, out_proj 1504->752 k=1, head 752->128 k=1
++# - Stage 4 LTX-2.5 ConvVideoDecoder:
++#     source CausalConv3d replicates temporal boundary frames and defaults to
++#     spatial_padding_mode="reflect"; these cases validate the zero-padded AxConvV2 kernel
++#     (reflect/replicate boundary padding must be materialized before calling ax.dsl.conv):
++#     conv_in 128->1024 k=3, res_x 128->128 / 256->256 / 512->512 k=3,
++#     compress_all 256->1024 k=3, conv_out 128->48 k=3
++SOL_H3_SPARK_CONV3D_CASES = [
++    pytest.param(
++        (1, 3, 2, 32, 32),
++        (1152, 3, 2, 16, 16),
++        (2, 16, 16),
++        (0, 0, 0, 0, 0, 0),
++        1,
++        256,
++        id="qwen3vl_patch_embed_3_to_1152_k2x16x16",
++    ),
++    pytest.param(
++        (1, 24, 4, 4, 4),
++        (512, 24, 3, 3, 3),
++        (1, 1, 1),
++        (1, 1, 1, 1, 1, 1),
++        1,
++        256,
++        id="h3_upscaler_conv_in_24_to_512_k3",
++    ),
++    pytest.param(
++        (1, 512, 3, 3, 3),
++        (512, 512, 3, 3, 3),
++        (1, 1, 1),
++        (1, 1, 1, 1, 1, 1),
++        1,
++        128,
++        id="h3_upscaler_resblock_512_to_512_k3",
++    ),
++    pytest.param(
++        (1, 512, 42, 2, 4),
++        (512, 1, 5, 1, 1),
++        (1, 1, 1),
++        (2, 2, 0, 0, 0, 0),
++        512,
++        None,
++        id="h3_upscaler_temporal_dwconv_512_t42_k5x1x1",
++    ),
++    pytest.param(
++        (1, 512, 4, 4, 4),
++        (512, 512, 1, 1, 1),
++        (1, 1, 1),
++        (0, 0, 0, 0, 0, 0),
++        1,
++        256,
++        id="h3_upscaler_temporal_pwconv_512_to_512_k1",
++    ),
++    pytest.param(
++        (1, 512, 3, 4, 4),
++        (24, 512, 3, 3, 3),
++        (1, 1, 1),
++        (1, 1, 1, 1, 1, 1),
++        1,
++        None,
++        id="h3_upscaler_conv_out_512_to_24_k3",
++    ),
++    pytest.param(
++        (1, 384, 17, 4, 4),
++        (128, 384, 1, 1, 1),
++        (1, 1, 1),
++        (0, 0, 0, 0, 0, 0),
++        1,
++        None,
++        id="h3_to_ltx_adapter_skip_384_to_128_t17_k1",
++    ),
++    pytest.param(
++        (1, 384, 3, 3, 3),
++        (752, 384, 3, 3, 3),
++        (1, 1, 1),
++        (1, 1, 1, 1, 1, 1),
++        1,
++        128,
++        id="h3_to_ltx_adapter_stem_384_to_752_k3",
++    ),
++    pytest.param(
++        (1, 752, 2, 4, 4),
++        (752, 752, 1, 3, 3),
++        (1, 1, 1),
++        (0, 0, 1, 1, 1, 1),
++        1,
++        128,
++        id="h3_to_ltx_adapter_spatial_752_to_752_k1x3x3",
++    ),
++    pytest.param(
++        (1, 752, 17, 2, 4),
++        (752, 1, 3, 1, 1),
++        (1, 1, 1),
++        (1, 1, 0, 0, 0, 0),
++        752,
++        None,
++        id="h3_to_ltx_adapter_temporal_dwconv_752_t17_k3x1x1",
++    ),
++    pytest.param(
++        (1, 752, 2, 4, 4),
++        (3008, 752, 1, 1, 1),
++        (1, 1, 1),
++        (0, 0, 0, 0, 0, 0),
++        1,
++        376,
++        id="h3_to_ltx_adapter_in_proj_752_to_3008_k1",
++    ),
++    pytest.param(
++        (1, 1504, 2, 4, 4),
++        (752, 1504, 1, 1, 1),
++        (1, 1, 1),
++        (0, 0, 0, 0, 0, 0),
++        1,
++        256,
++        id="h3_to_ltx_adapter_out_proj_1504_to_752_k1",
++    ),
++    pytest.param(
++        (1, 752, 17, 4, 4),
++        (128, 752, 1, 1, 1),
++        (1, 1, 1),
++        (0, 0, 0, 0, 0, 0),
++        1,
++        None,
++        id="h3_to_ltx_adapter_head_752_to_128_t17_k1",
++    ),
++    pytest.param(
++        (1, 128, 4, 4, 4),
++        (1024, 128, 3, 3, 3),
++        (1, 1, 1),
++        (0, 0, 1, 1, 1, 1),
++        1,
++        256,
++        id="ltx_vae_conv_in_128_to_1024_k3",
++    ),
++    pytest.param(
++        (1, 256, 4, 4, 4),
++        (1024, 256, 3, 3, 3),
++        (1, 1, 1),
++        (0, 0, 1, 1, 1, 1),
++        1,
++        128,
++        id="ltx_vae_compress_all_256_to_1024_k3",
++    ),
++    pytest.param(
++        (1, 128, 4, 6, 6),
++        (48, 128, 3, 3, 3),
++        (1, 1, 1),
++        (0, 0, 1, 1, 1, 1),
++        1,
++        None,
++        id="ltx_vae_conv_out_128_to_48_k3",
++    ),
++]
++
++
++@pytest.mark.parametrize(
++    ("x_shape", "w_shape", "stride", "padding", "group", "oc_tile"),
++    SOL_H3_SPARK_CONV3D_CASES,
++)
++def test_sol_h3_spark_conv3d_crun_matches_torch(x_shape, w_shape, stride, padding, group, oc_tile):
++    _init()
++    n, _, id_len, ih, iw = x_shape
++    oc, _, kd, kh, kw = w_shape
++    sd, sh, sw = stride
++    p_front, p_behind, p_top, p_bottom, p_left, p_right = padding
++    od = (id_len + p_front + p_behind - kd) // sd + 1
++    oh = (ih + p_top + p_bottom - kh) // sh + 1
++    ow = (iw + p_left + p_right - kw) // sw + 1
++
++    @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False)
++    def _kernel(x, weight, bias, output):
++        x_ocm = ax.dsl.load(x)
++        if oc_tile is None:
++            value = ax.dsl.conv(
++                x_ocm,
++                ax.dsl.load(weight),
++                ax.dsl.load(bias),
++                stride=list(stride),
++                padding=list(padding),
++                group=group,
++                layout="NCDHW",
++                output_dtype=ax.bf16,
++            )
++            ax.dsl.store(value, r=output)
++        else:
++            for oc_start in range(0, oc, oc_tile):
++                oc_end = min(oc_start + oc_tile, oc)
++                value = ax.dsl.conv(
++                    x_ocm,
++                    ax.dsl.load(weight[oc_start:oc_end]),
++                    ax.dsl.load(bias[oc_start:oc_end]),
++                    stride=list(stride),
++                    padding=list(padding),
++                    group=group,
++                    layout="NCDHW",
++                    output_dtype=ax.bf16,
++                )
++                ax.dsl.store(value, r=output[:, oc_start:oc_end, :, :, :])
++        return output
++
++    generator = torch.Generator().manual_seed(53100 + sum(x_shape) + sum(w_shape))
++    scale = 1.0 / max(np.sqrt(w_shape[1] * kd * kh * kw), 1.0)
++    x = (torch.randn(x_shape, generator=generator) * 0.5).bfloat16()
++    weight = (torch.randn(w_shape, generator=generator) * scale).bfloat16()
++    bias = (torch.randn((oc,), generator=generator) * 0.25).bfloat16()
++    output = torch.empty((n, oc, od, oh, ow), dtype=torch.bfloat16)
++
++    _kernel[1](x, weight, bias, output)
++
++    expected = torch.nn.functional.conv3d(
++        torch.nn.functional.pad(x, (p_left, p_right, p_top, p_bottom, p_front, p_behind)),
++        weight,
++        bias=bias,
++        stride=stride,
++        groups=group,
++    )
++    torch.testing.assert_close(output, expected, rtol=2e-2, atol=3e-2)
++
++
++@pytest.mark.parametrize("scale_kwargs", [{"w_scale": 2.0}, {"w_scale2": np.array([2.0], dtype=np.float32)}])
++def test_conv3d_runtime_weight_rejects_non_default_scale(scale_kwargs):
++    _init()
++
++    @ax.builder(run_mode=ax.RunMode.PYRUN, enable_cache=False)
++    def _kernel(x, weight, output):
++        value = ax.dsl.conv(
++            ax.dsl.load(x),
++            ax.dsl.load(weight),
++            stride=[1, 1, 1],
++            padding=[0, 0, 0, 0, 0, 0],
++            layout="NCDHW",
++            output_dtype=ax.bf16,
++            **scale_kwargs,
++        )
++        ax.dsl.store(value, r=output)
++        return output
++
++    x = torch.ones((1, 4, 2, 2, 2), dtype=torch.bfloat16)
++    weight = torch.ones((4, 4, 2, 2, 2), dtype=torch.bfloat16)
++    output = torch.empty((1, 4, 1, 1, 1), dtype=torch.bfloat16)
++    with pytest.raises(ValueError, match="w_scale"):
++        _kernel[1](x, weight, output)
+diff --git a/axnn/axnn/opset/ops.py b/axnn/axnn/opset/ops.py
+index 6fe18cc9..c41fe61d 100644
+--- a/axnn/axnn/opset/ops.py
++++ b/axnn/axnn/opset/ops.py
+@@ -78,9 +78,10 @@ Tag = oprdef.Tag
+     oprdef.OprDef("AxConvV2")
+     .input("x")
+     .input("w")
++    .input("b")
+     .output("r")
+     .attr("stride", default=(1,), types="Tuple[Int]")
+-    .attr("padding", default=(0, 0), types="Tuple[Int, Int]")
++    .attr("padding", default=(0, 0), types="Tuple[Int]")
+     .attr("dilation", default=(1,), types="Tuple[Int]")
+     .attr("group", default=1, types="Int")
+     .attr("layout", default="NLC", types="Str")
+diff --git a/axnn/axnn/opset/reference/conv_v2.py b/axnn/axnn/opset/reference/conv_v2.py
+index 3b7cae48..85e25803 100644
+--- a/axnn/axnn/opset/reference/conv_v2.py
++++ b/axnn/axnn/opset/reference/conv_v2.py
+@@ -8,22 +8,51 @@ from axnn.opset.numpy_helper import safe_cast
+ def AxConvV2_pyfn(attrs, inputs):
+     x = inputs["x"]
+     w = inputs["w"]
+-    stride = attrs.stride[0]
+-    pad_left, pad_right = attrs.padding
+-    if attrs.layout == "NLC":
+-        x = np.pad(x, ((0, 0), (pad_left, pad_right), (0, 0)))
+-        x = torch.from_numpy(x.astype(np.float32)).transpose(1, 2)
+-        groups = attrs.group
+-    else:
+-        x = torch.from_numpy(x.astype(np.float32))
+-        x = torch.nn.functional.pad(x, (pad_left, pad_right))
+-        groups = attrs.group
++    b = inputs.get("b")
++    bias = torch.from_numpy(b.astype(np.float32)) if b is not None else None
+     weight = torch.from_numpy(w.astype(np.float32))
+-    result = torch.nn.functional.conv1d(x, weight, stride=stride, groups=groups)
+-    if attrs.layout == "NLC":
+-        result = result.transpose(1, 2)
+-    result = result.numpy()
+-    return {"r": safe_cast(result, utils.DType(attrs.output_dtype))}
++    groups = attrs.group
++
++    if attrs.layout in ("NLC", "NCL"):
++        stride = attrs.stride[0]
++        pad_left, pad_right = attrs.padding
++        if attrs.layout == "NLC":
++            x = np.pad(x, ((0, 0), (pad_left, pad_right), (0, 0)))
++            x = torch.from_numpy(x.astype(np.float32)).transpose(1, 2)
++        else:
++            x = torch.from_numpy(x.astype(np.float32))
++            x = torch.nn.functional.pad(x, (pad_left, pad_right))
++        result = torch.nn.functional.conv1d(x, weight, bias=bias, stride=stride, groups=groups)
++        if attrs.layout == "NLC":
++            result = result.transpose(1, 2)
++        result = result.numpy()
++        return {"r": safe_cast(result, utils.DType(attrs.output_dtype))}
++
++    if attrs.layout in ("NDHWC", "NCDHW"):
++        p_front, p_behind, p_top, p_bottom, p_left, p_right = attrs.padding
++        if attrs.layout == "NDHWC":
++            x = x.transpose(0, 4, 1, 2, 3)
++        x = np.pad(
++            x,
++            ((0, 0), (0, 0), (p_front, p_behind), (p_top, p_bottom), (p_left, p_right)),
++            constant_values=0,
++        )
++        x_tensor = torch.from_numpy(x.astype(np.float32))
++        result = torch.nn.functional.conv3d(
++            x_tensor,
++            weight,
++            bias=bias,
++            stride=tuple(attrs.stride),
++            padding=0,
++            dilation=tuple(attrs.dilation),
++            groups=groups,
++        )
++        if attrs.layout == "NDHWC":
++            result = result.permute(0, 2, 3, 4, 1)
++        result = result.numpy()
++        return {"r": safe_cast(result, utils.DType(attrs.output_dtype))}
++
++    raise ValueError(f"Unsupported AxConvV2 layout: {attrs.layout}")
+ 
+ 
+ oprdef.Opr("AxConvV2").setPyfn(AxConvV2_pyfn)
+diff --git a/axnn/axnn/opset/shape_inference.py b/axnn/axnn/opset/shape_inference.py
+index baeda16f..dbbadc8a 100644
+--- a/axnn/axnn/opset/shape_inference.py
++++ b/axnn/axnn/opset/shape_inference.py
+@@ -308,37 +308,78 @@ def AxConv_shape_inference(attrs, inputs):
+ def AxConvV2_shape_inference(attrs, inputs):
+     x = inputs["x"]
+     w = inputs["w"]
+-    if len(x.shape) != 3 or len(w.shape) != 3:
+-        raise ValueError(f"AxConvV2 expects rank-3 x and w, got {x.shape} and {w.shape}")
+-    if attrs.layout == "NLC":
+-        n, input_length, input_channels = x.shape
+-        output_channels, weight_channels, kernel = w.shape
+-        if attrs.group == 1:
+-            if input_channels != weight_channels:
+-                raise ValueError("NLC AxConvV2 group=1 requires matching x/w channels")
+-        elif attrs.group != input_channels or output_channels != input_channels or weight_channels != 1:
+-            raise ValueError("NLC AxConvV2 supports group=1 or depthwise weights [C, 1, K]")
+-    elif attrs.layout == "NCL":
+-        n, input_channels, input_length = x.shape
+-        output_channels, weight_channels, kernel = w.shape
+-        if attrs.group != input_channels or output_channels != input_channels or weight_channels != 1:
+-            raise ValueError("NCL AxConvV2 supports depthwise weights [C, 1, K] only")
+-        output_shape = (n, output_channels, None)
+-    else:
+-        raise ValueError("AxConvV2 supports NLC and NCL layouts only")
+-    if tuple(attrs.dilation) != (1,):
+-        raise ValueError("AxConvV2 currently supports dilation=1")
+-    output_length = shape_inference_1d(
+-        input_length,
+-        attrs.padding[0],
+-        attrs.padding[1],
+-        1,
+-        kernel,
+-        attrs.stride[0],
+-        False,
+-    )
+-    output_shape = (n, output_length, output_channels) if attrs.layout == "NLC" else (n, output_channels, output_length)
+-    return {"r": (attrs.output_dtype, output_shape)}
++    b = inputs.get("b")
++    layout = attrs.layout
++
++    if layout in ("NLC", "NCL"):
++        if len(x.shape) != 3 or len(w.shape) != 3:
++            raise ValueError(f"AxConvV2 expects rank-3 x and w for {layout}, got {x.shape} and {w.shape}")
++        if layout == "NLC":
++            n, input_length, input_channels = x.shape
++            output_channels, weight_channels, kernel = w.shape
++            if attrs.group == 1:
++                if input_channels != weight_channels:
++                    raise ValueError("NLC AxConvV2 group=1 requires matching x/w channels")
++            elif attrs.group != input_channels or output_channels != input_channels or weight_channels != 1:
++                raise ValueError("NLC AxConvV2 supports group=1 or depthwise weights [C, 1, K]")
++        else:
++            n, input_channels, input_length = x.shape
++            output_channels, weight_channels, kernel = w.shape
++            if attrs.group != input_channels or output_channels != input_channels or weight_channels != 1:
++                raise ValueError("NCL AxConvV2 supports depthwise weights [C, 1, K] only")
++        if b is not None and (len(b.shape) != 1 or b.shape[0] != output_channels):
++            raise ValueError(f"AxConvV2 bias shape must be ({output_channels},), got {b.shape}")
++        if len(attrs.stride) != 1 or len(attrs.padding) != 2 or len(attrs.dilation) != 1:
++            raise ValueError(
++                f"AxConvV2 1D expects stride(1), padding(2), dilation(1), got "
++                f"{attrs.stride}, {attrs.padding}, {attrs.dilation}"
++            )
++        if tuple(attrs.dilation) != (1,):
++            raise ValueError("AxConvV2 currently supports dilation=1 for 1D")
++        output_length = shape_inference_1d(
++            input_length,
++            attrs.padding[0],
++            attrs.padding[1],
++            1,
++            kernel,
++            attrs.stride[0],
++            False,
++        )
++        output_shape = (n, output_length, output_channels) if layout == "NLC" else (n, output_channels, output_length)
++        return {"r": (attrs.output_dtype, output_shape)}
++
++    if layout in ("NDHWC", "NCDHW"):
++        if len(x.shape) != 5 or len(w.shape) != 5:
++            raise ValueError(f"AxConvV2 expects rank-5 x and w for {layout}, got {x.shape} and {w.shape}")
++        if layout == "NDHWC":
++            n, iD, iH, iW, input_channels = x.shape
++        else:
++            n, input_channels, iD, iH, iW = x.shape
++        output_channels, weight_channels, kD, kH, kW = w.shape
++        if (
++            attrs.group < 1
++            or input_channels % attrs.group != 0
++            or output_channels % attrs.group != 0
++            or weight_channels != input_channels // attrs.group
++        ):
++            raise ValueError(f"AxConvV2 3D invalid channels/group: x={x.shape}, w={w.shape}, group={attrs.group}")
++        if b is not None and (len(b.shape) != 1 or b.shape[0] != output_channels):
++            raise ValueError(f"AxConvV2 bias shape must be ({output_channels},), got {b.shape}")
++        if len(attrs.stride) != 3 or len(attrs.padding) != 6 or len(attrs.dilation) != 3:
++            raise ValueError(
++                f"AxConvV2 3D expects stride(3), padding(6), dilation(3), got "
++                f"{attrs.stride}, {attrs.padding}, {attrs.dilation}"
++            )
++        pFront, pBehind, pTop, pBottom, pLeft, pRight = attrs.padding
++        sD, sH, sW = attrs.stride
++        dD, dH, dW = attrs.dilation
++        oD = shape_inference_1d(iD, pFront, pBehind, dD, kD, sD, False)
++        oH = shape_inference_1d(iH, pTop, pBottom, dH, kH, sH, False)
++        oW = shape_inference_1d(iW, pLeft, pRight, dW, kW, sW, False)
++        output_shape = (n, oD, oH, oW, output_channels) if layout == "NDHWC" else (n, output_channels, oD, oH, oW)
++        return {"r": (attrs.output_dtype, output_shape)}
++
++    raise ValueError("AxConvV2 supports NLC, NCL, NDHWC, and NCDHW layouts only")
+ 
+ 
+ def AxQuantizedActWeightConv_shape_inference(input, w, attrs):
+diff --git a/axnn/docs/developer/opset/REGISTERED_OPERATORS.md b/axnn/docs/developer/opset/REGISTERED_OPERATORS.md
+index 7b360d2a..7c68f98e 100644
+--- a/axnn/docs/developer/opset/REGISTERED_OPERATORS.md
++++ b/axnn/docs/developer/opset/REGISTERED_OPERATORS.md
+@@ -663,21 +663,22 @@ Tiler:
+ Definition: `axnn/axnn/opset/ops.py:78`
+ Inputs:
+ 
+-- `x`: runtime BF16 input feature map in NLC or NCL layout
+-- `w`: runtime BF16 weight with shape `[OC, IC/group, K]`; depthwise uses `[C, 1, K]`
++- `x`: runtime input in NLC/NCL (1D) or NDHWC/NCDHW (3D) layout; AX8860 requires BF16
++- `w`: runtime weight `[OC, IC/group, K]` (1D) or `[OC, IC/group, KD, KH, KW]` (3D)
++- `b`: optional runtime bias `[OC]`; AX8860 requires BF16 when present
+ 
+ Const Inputs:
+ 
+-- None; this operator does not support bias.
++- None; weights and optional bias remain runtime inputs and may change without rebuilding a fixed-shape model.
+ 
+ Attributes:
+ 
+-- `stride`
+-- `padding`
+-- `dilation`
+-- `group`
+-- `layout`
+-- `output_dtype`
++- `stride`: `(1,)` by default; 3D callers provide `(SD, SH, SW)`
++- `padding`: `(0, 0)` by default; 3D uses `(front, back, top, bottom, left, right)` zero padding
++- `dilation`: `(1,)` by default; 3D callers provide `(DD, DH, DW)`
++- `group`: defaults to `1`
++- `layout`: defaults to `NLC`; also accepts `NCL`, `NDHWC`, and `NCDHW`
++- `output_dtype`: defaults to `BF16`
+ 
+ Implementation Hooks:
+ 
+@@ -692,9 +693,26 @@ Backend Builders:
+ 
+ Backend Policy:
+ 
+-- AX8860 supports BF16 `x`, `w`, and `r`, static shapes, and unit dilation.
+-  NLC supports `group=1` and depthwise `group=C`; NCL is limited to depthwise
+-  `group=C`. Both depthwise layouts require weights `[C, 1, K]`.
++- AX8860 requires BF16 `x`, `w`, optional `b`, and `r`, with static shapes and bias `[OC]`.
++- 1D supports unit dilation: NLC accepts `group=1` or depthwise `group=C`; NCL accepts
++  depthwise only. Depthwise weights must be `[C, 1, K]`.
++- 3D supports NDHWC and NCDHW with `group=1`, including non-overlapping patch embedding
++  (`stride == kernel`, unit dilation). General 3D requires unit D/H dilation; W dilation
++  is handled by per-tap lowering. D/H kernels and non-unit-kernel strides obey the backend
++  `KERNEL_LIMIT` and `STRIDE_LIMIT` checks.
++- Grouped 3D is limited to depthwise temporal convolution: `group=IC=OC`, weights
++  `[C, 1, KD, 1, 1]`, spatial stride `(1, 1)`, no spatial padding, and unit dilation.
++  Temporal kernel/stride obey the same backend limits, with the KD=1 subsampling path.
++- Backend lowering includes runtime-weight Conv2D decomposition, patch-embedding GEMM,
++  and a guarded multi-tap GEMM path with OCM-aware subtiles. Input layout is not a promise
++  that all internal reshapes are metadata-only.
++
++Focused Coverage:
++
++- `axnn/axnn/dsl/tests/test_convolution.py`: runtime weight/bias changes, NDHWC CRUN,
++  NCDHW patch embedding, and Sol-H3-Spark Conv3D shapes.
++- `axnn/axnn/backend/ax8860/temppytest/conv_v2_test.py`: layouts, depthwise temporal
++  convolution, runtime reuse, padding/stride limits, multi-tap GEMM, and OCM guards.
+ 
+ ### `::AxConvTranspose`
+ 
