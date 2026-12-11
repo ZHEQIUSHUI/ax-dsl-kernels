@@ -20,6 +20,7 @@
       "int8": "82.42 s warm / 42.43 dB (AX8860P .155, 2026-11-11; QAT convrot line, kept as validated fallback and acceptance reference)",
       "note": "mxfp8 is the designated production path (Sol-H3-VAE-NPU移植结论.md §7); board MX load needs driver >= V0.6.0_20261111020145 and revalidation after the 2026-11-19 driver cold reset"
     },
+    "quantize_entry": "quantize_sol_vae_mxfp8.py",
     "build_entry": "compile_sol_vae_host.py",
     "board_runner": "run_sol_decode_brun.py"
   },
