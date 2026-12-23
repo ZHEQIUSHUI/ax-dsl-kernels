@@ -606,7 +606,13 @@ def _verify_routed_experts_ep4(
     last_valid = ax.dsl.sub(active_i32, one, output_dtype=ax.int32)
     n_waves = ax.dsl.cast(
         ax.dsl.floor(
-            ax.dsl.div(
+            ax.dsl.mul(
+                ax.dsl.add(active_count, ax.dsl.full((1,), ax.fp32, fill_value=3.0), output_dtype=ax.fp32),
+                ax.dsl.full((1,), ax.fp32, fill_value=0.25),
+                output_dtype=ax.fp32,
+            )
+            if tokens > 8
+            else ax.dsl.div(
                 ax.dsl.add(active_count, ax.dsl.full((1,), ax.fp32, fill_value=3.0), output_dtype=ax.fp32),
                 four_f32,
                 output_dtype=ax.fp32,
@@ -695,7 +701,17 @@ def _verify_routed_experts_ep4(
 
     pairs = ax.dsl.cast(
         ax.dsl.floor(
-            ax.dsl.div(ax.dsl.cast(ax.dsl.sub(n_waves, two, output_dtype=ax.int32), dtype=ax.fp32), two_f32, output_dtype=ax.fp32)
+            ax.dsl.mul(
+                ax.dsl.cast(ax.dsl.sub(n_waves, two, output_dtype=ax.int32), dtype=ax.fp32),
+                ax.dsl.full((1,), ax.fp32, fill_value=0.5),
+                output_dtype=ax.fp32,
+            )
+            if tokens > 8
+            else ax.dsl.div(
+                ax.dsl.cast(ax.dsl.sub(n_waves, two, output_dtype=ax.int32), dtype=ax.fp32),
+                two_f32,
+                output_dtype=ax.fp32,
+            )
         ),
         dtype=ax.int32,
     )
@@ -714,6 +730,8 @@ def _verify_routed_experts_ep4(
 
     w_rem = ax.dsl.add(ax.dsl.mul(pairs, two, output_dtype=ax.int32), one, output_dtype=ax.int32)
     has_two = ax.dsl.sub(ax.dsl.sub(n_waves, w_rem, output_dtype=ax.int32), one, output_dtype=ax.int32)
+    if tokens > 8:
+        has_two = ax.dsl.clip(has_two, min=0, max=1)
     w_last = ax.dsl.add(w_rem, one, output_dtype=ax.int32)
     local_acc = run_wave(w_rem, local_acc, gw_b, gs_b, w_last, gw_a, gs_a)
 
