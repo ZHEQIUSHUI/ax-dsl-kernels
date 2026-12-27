@@ -123,7 +123,6 @@ def mixed_step_qwen38_27b_blocks(
         else:
             stages.append((kv, attn, mlp))
 
-    zero = ax.dsl.zeros((1,), ax.int32)
     block = ax.dsl.load(block_index)
     for phase in range(4):
         (_, attn, mlp), layer_banks = block_layer(stages[phase], block, input_banks)
@@ -134,7 +133,7 @@ def mixed_step_qwen38_27b_blocks(
                 qo_indptr=qo_indptr,
                 request_count=request_count,
                 mamba_slots=mamba_slots,
-                query_offset=zero,
+                query_offset=ax.dsl.zeros((1,), ax.int32),
                 stage=stages[phase],
                 block_index=block,
                 input_banks=input_banks,

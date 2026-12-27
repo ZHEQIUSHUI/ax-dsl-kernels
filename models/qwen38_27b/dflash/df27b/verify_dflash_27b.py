@@ -119,10 +119,7 @@ def mixed_step_qwen38_27b_dflash_blocks(
         else:
             stages.append((kv, attn, mlp))
 
-    zero = ax.dsl.zeros((1,), ax.int32)
-    four = ax.dsl.full((1,), ax.int32, 4)
     block = ax.dsl.load(block_index)
-    tap_slots_ocm = load_tile(dflash_tap_slot)
 
     for phase in range(4):
         (_, attn, mlp), layer_banks = block_layer(stages[phase], block, input_banks)
@@ -133,7 +130,7 @@ def mixed_step_qwen38_27b_dflash_blocks(
                 qo_indptr=qo_indptr,
                 request_count=request_count,
                 mamba_slots=mamba_slots,
-                query_offset=zero,
+                query_offset=ax.dsl.zeros((1,), ax.int32),
                 stage=stages[phase],
                 block_index=block,
                 input_banks=input_banks,
@@ -168,17 +165,38 @@ def mixed_step_qwen38_27b_dflash_blocks(
         axd.pub(x)
         axd.sub(x)
 
-        il = ax.dsl.add(ax.dsl.mul(block, four), ax.dsl.full((1,), ax.int32, phase))
-        slot = ax.dsl.index_select(tap_slots_ocm, il, dim=0)
-        # Store in 32-row chunks to keep OCM footprint tiny (32 * 1280 * 2B = 80 KiB).
-        for r0 in range(0, rows, 32):
-            hidden_shard = ax.dsl.load(x[r0 : r0 + 32, owned])
-            ax.dsl.select_scatter(
-                hidden_shard.reshape(1, 32, width),
-                slot,
-                dim=0,
-                r=dflash_taps[:, r0 : r0 + 32, owned],
-            )
+        # Keep tap scalars local to the top-level post-MLP region so they are never live
+        # across gdn_mixed / flash_attn control flow, and guard non-tap layers via dynamic_st.
+        blk_cur = ax.dsl.load(block_index)
+        il = ax.dsl.add(
+            ax.dsl.mul(blk_cur, ax.dsl.full((1,), ax.int32, 4), output_dtype=ax.int32),
+            ax.dsl.full((1,), ax.int32, phase),
+            output_dtype=ax.int32,
+        )
+        slot = ax.dsl.index_select(load_tile(dflash_tap_slot), il, dim=0)
+        tap_zero = ax.dsl.zeros((1,), ax.int32)
+        tap_one = ax.dsl.full((1,), ax.int32, 1)
+        tap_limit = ax.dsl.full((1,), ax.int32, dflash_taps.shape[0] - 1)
+        ge_zero = ax.dsl.minimum(ax.dsl.maximum(ax.dsl.add(slot, tap_one, output_dtype=ax.int32), tap_zero), tap_one)
+        lt_limit = ax.dsl.minimum(ax.dsl.maximum(ax.dsl.sub(tap_limit, slot, output_dtype=ax.int32), tap_zero), tap_one)
+        is_tap = ax.dsl.mul(ge_zero, lt_limit, output_dtype=ax.int32)
+
+        def _write_dflash_tap(_cond, _slot, _x, _taps):
+            safe_slot = ax.dsl.clip(_slot, min=0, max=dflash_taps.shape[0] - 2)
+            # Store in 32-row chunks to keep OCM footprint tiny (32 * 1280 * 2B = 80 KiB).
+            for r0 in range(0, rows, 32):
+                shard = ax.dsl.load(_x[r0 : r0 + 32, owned])
+                ax.dsl.dynamic_st(
+                    shard.reshape(1, 32, width),
+                    ax.dsl.zeros((1,), ax.int32),
+                    safe_slot,
+                    ax.dsl.full((1,), ax.int32, 1),
+                    dim=(0,),
+                    r=_taps[:, r0 : r0 + 32, owned],
+                )
+            return (_taps,)
+
+        ax.dsl.if_op(is_tap, None, _write_dflash_tap, None, is_tap, slot, x, dflash_taps)
 
     ax.dsl.move(x[:, owned], r=output[:, owned])
     axd.pub(output)
