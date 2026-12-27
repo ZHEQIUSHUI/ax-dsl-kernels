@@ -944,12 +944,7 @@ def paged_flash_attention(
         )
 
     if query_len >= 256:
-        shared_ws = ax.dsl.create_tensor(
-            (query_len, 1 + _KV_PAGE_SIZE + 1),
-            dtype=q.dtype,
-            name="paged_attn_state_scores_shared",
-        )
-        packed_attention_workspaces = [shared_ws] * q_head_count
+        packed_attention_workspaces = None
     else:
         packed_attention_workspaces = []
         for local_q_head in range(q_head_count):
@@ -989,6 +984,15 @@ def paged_flash_attention(
             q_head = q[:, local_q_head : local_q_head + 1, :].reshape(query_len, head_dim)
             k_page, v_page = kv_page_heads[local_kv_head]
             max_state, normalizer_state, accumulator_state = head_states[local_q_head * 3 : local_q_head * 3 + 3]
+            ws = (
+                ax.dsl.create_tensor(
+                    (query_len, 1 + _KV_PAGE_SIZE + 1),
+                    dtype=q.dtype,
+                    name=f"paged_attn_loop_scores_h{local_q_head}",
+                )
+                if packed_attention_workspaces is None
+                else packed_attention_workspaces[local_q_head]
+            )
             paged_attn_update(
                 q_head,
                 (k_page,),
@@ -996,7 +1000,7 @@ def paged_flash_attention(
                 max_state,
                 normalizer_state,
                 accumulator_state,
-                packed_attention_workspaces[local_q_head],
+                ws,
                 tail_mask=tail_mask,
             )
 
@@ -1025,6 +1029,15 @@ def paged_flash_attention(
     for local_q_head in range(q_head_count):
         local_kv_head = local_q_head // kv_repeat
         max_state, normalizer, accumulator = final_states[local_q_head * 3 : local_q_head * 3 + 3]
+        ws_causal = (
+            ax.dsl.create_tensor(
+                (query_len, 1 + query_len),
+                dtype=q.dtype,
+                name=f"paged_attn_causal_scores_h{local_q_head}",
+            )
+            if packed_attention_workspaces is None
+            else packed_attention_workspaces[local_q_head][:, : 1 + query_len]
+        )
         paged_attn_update(
             q[:, local_q_head : local_q_head + 1, :].reshape(query_len, head_dim),
             (k[:, local_kv_head : local_kv_head + 1, :].reshape(query_len, head_dim),),
@@ -1032,7 +1045,7 @@ def paged_flash_attention(
             max_state,
             normalizer,
             accumulator,
-            packed_attention_workspaces[local_q_head][:, : 1 + query_len],
+            ws_causal,
             active_mask,
         )
     attention = ax.dsl.create_tensor((query_len, q_head_count * head_dim), dtype=q.dtype, name="prefill_attention")
