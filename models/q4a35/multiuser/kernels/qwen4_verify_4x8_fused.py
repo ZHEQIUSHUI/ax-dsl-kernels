@@ -58,6 +58,9 @@ def _run_gdn_moe_4x8(
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
     tap_fc_w=None, tap_blk=None, ctx_acc_c=None,
+    hc_attn_down_s2=None, hc_attn_up_s2=None,
+    hc_ffn_down_s2=None, hc_ffn_up_s2=None,
+    moe_sh_gp_s2=None, moe_sh_up_s2=None, moe_sh_dn_s2=None,
 ):
     use_pf = os.environ.get("AXDSL_V4X8_PREFETCH", "1") != "0"
     v_sl = slice(core * 1024, (core + 1) * 1024)
@@ -76,6 +79,16 @@ def _run_gdn_moe_4x8(
         )
 
     def _pf_moe():
+        if moe_sh_gp_s2 is not None or moe_sh_up_s2 is not None:
+            return (
+                ld_dyn0(moe_route[:, e_sl, :], li),
+                ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_gp_s2, li) if moe_sh_gp_s2 is not None else None,
+                ld_dyn0(moe_sh_up[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_up_s2, li) if moe_sh_up_s2 is not None else None,
+            )
         return (
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
@@ -89,6 +102,7 @@ def _run_gdn_moe_4x8(
     mixed_a, w_inj_a, pf_g = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         li, core, f"{tag}_ha", rows=ROWS_4X8, prefetch_fn=_pf_gdn if do_gdn_pf else None,
+        w_down_s2_bank=hc_attn_down_s2, w_up_s2_bank=hc_attn_up_s2,
     )
     if tap_fc_w is not None and tap_blk is not None and ctx_acc_c is not None:
         tap_active = ax.dsl.clip(ax.dsl.sub(tap_blk, ax.dsl.full((1,), ax.int32, 4), output_dtype=ax.int32), min=0, max=1)
@@ -128,6 +142,7 @@ def _run_gdn_moe_4x8(
     mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=ROWS_4X8, prefetch_fn=_pf_moe if use_pf else None,
+        w_down_s2_bank=hc_ffn_down_s2, w_up_s2_bank=hc_ffn_up_s2,
     )
     ffn_out = moe_4x8_layer(
         mixed_f, li, row_active_i,
@@ -137,6 +152,7 @@ def _run_gdn_moe_4x8(
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
         core, f"{tag}_moe", prefetched=pf_m,
+        w_sh_gp_s2=moe_sh_gp_s2, w_sh_up_s2=moe_sh_up_s2, w_sh_dn_s2=moe_sh_dn_s2,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f), ctx_acc_c
 
@@ -157,6 +173,10 @@ def _run_qsa_moe_4x8(
     moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
+    hc_attn_down_s2=None, hc_attn_up_s2=None,
+    hc_ffn_down_s2=None, hc_ffn_up_s2=None,
+    qsa_w_q_s2=None, qsa_w_k_s2=None, qsa_w_v_s2=None, qsa_w_o_s2=None,
+    moe_sh_gp_s2=None, moe_sh_up_s2=None, moe_sh_dn_s2=None,
 ):
     use_pf = os.environ.get("AXDSL_V4X8_PREFETCH", "1") != "0"
     sl0 = slice(core * 2048, core * 2048 + 1024)
@@ -165,9 +185,21 @@ def _run_qsa_moe_4x8(
     sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
 
     def _pf_qsa():
+        if qsa_w_q_s2 is not None:
+            return (ld_dyn0(qsa_w_q[:, sl0, :], qi), ld_dyn0(qsa_w_q_s[:, sl0, :], qi), ld_dyn0(qsa_w_q_s2, qi))
         return (ld_dyn0(qsa_w_q[:, sl0, :], qi), ld_dyn0(qsa_w_q_s[:, sl0, :], qi))
 
     def _pf_moe():
+        if moe_sh_gp_s2 is not None or moe_sh_up_s2 is not None:
+            return (
+                ld_dyn0(moe_route[:, e_sl, :], li),
+                ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_gp_s2, li) if moe_sh_gp_s2 is not None else None,
+                ld_dyn0(moe_sh_up[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_up_s2, li) if moe_sh_up_s2 is not None else None,
+            )
         return (
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
@@ -179,6 +211,7 @@ def _run_qsa_moe_4x8(
     mixed_a, w_inj_a, pf_q = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         li, core, f"{tag}_ha", rows=ROWS_4X8, prefetch_fn=_pf_qsa if use_pf else None,
+        w_down_s2_bank=hc_attn_down_s2, w_up_s2_bank=hc_attn_up_s2,
     )
     attn_out = qsa_4x8_layer(
         mixed_a, qi, active_slots, positions, kv_lengths, verify_rows, cache_locations, pages_ocm,
@@ -188,12 +221,14 @@ def _run_qsa_moe_4x8(
         qsa_w_index_qk, qsa_w_index_qk_s,
         qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
         core, f"{tag}_qsa", prefetched=pf_q,
+        w_q_s2=qsa_w_q_s2, w_k_s2=qsa_w_k_s2, w_v_s2=qsa_w_v_s2, w_o_s2=qsa_w_o_s2,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
     mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=ROWS_4X8, prefetch_fn=_pf_moe if use_pf else None,
+        w_down_s2_bank=hc_ffn_down_s2, w_up_s2_bank=hc_ffn_up_s2,
     )
     ffn_out = moe_4x8_layer(
         mixed_f, li, row_active_i,
@@ -203,11 +238,12 @@ def _run_qsa_moe_4x8(
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
         core, f"{tag}_moe", prefetched=pf_m,
+        w_sh_gp_s2=moe_sh_gp_s2, w_sh_up_s2=moe_sh_up_s2, w_sh_dn_s2=moe_sh_dn_s2,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f)
 
 
-@ax.builder(run_mode="CRUN")
+@ax.builder(run_mode="CRUN", enable_cache=False, prefer_older_ocm=True)
 def qwen4_verify_4x8_fused(
     # --- Runtime dynamic inputs (S=1..4 slots x T=8 rows = 32 rows) ---
     tok_embd_in,       # [4, 8, 2048] BF16
@@ -273,6 +309,13 @@ def qwen4_verify_4x8_fused(
     h_final_out,       # [4, 8, 2048] BF16
     ple_norm_out,      # [4, 8, 8192] BF16
     qsa_tail_rows_out, # [4, 8, 10, 4, 128] BF16
+    *,
+    # --- Optional NVFP4 scale2 inputs (omitted from .axmodel IO when None) ---
+    hc_attn_down_s2=None, hc_attn_up_s2=None,
+    hc_ffn_down_s2=None, hc_ffn_up_s2=None,
+    final_hc_down_s2=None, final_hc_up_s2=None,
+    qsa_w_q_s2=None, qsa_w_k_s2=None, qsa_w_v_s2=None, qsa_w_o_s2=None,
+    moe_sh_gp_s2=None, moe_sh_up_s2=None, moe_sh_dn_s2=None,
 ):
     core = ax.program_id(0)
     col_sl = slice(core * (HIDDEN // CORES), (core + 1) * (HIDDEN // CORES))
@@ -335,11 +378,21 @@ def qwen4_verify_4x8_fused(
     )
     gdn_pools = (gdn_state_pool, gdn_conv_pool, delta_k_pool, delta_u_pool, delta_g_pool, delta_conv_pool)
     gdn_meta = (as_ocm, sids_ocm, nprev_ocm, sa_ocm, pdel_ocm, odel_ocm, row_active_i)
+    gdn_s2_kw = dict(
+        hc_attn_down_s2=hc_attn_down_s2, hc_attn_up_s2=hc_attn_up_s2,
+        hc_ffn_down_s2=hc_ffn_down_s2, hc_ffn_up_s2=hc_ffn_up_s2,
+        moe_sh_gp_s2=moe_sh_gp_s2, moe_sh_up_s2=moe_sh_up_s2, moe_sh_dn_s2=moe_sh_dn_s2,
+    )
+    qsa_s2_kw = dict(
+        **gdn_s2_kw,
+        qsa_w_q_s2=qsa_w_q_s2, qsa_w_k_s2=qsa_w_k_s2, qsa_w_v_s2=qsa_w_v_s2, qsa_w_o_s2=qsa_w_o_s2,
+    )
 
     # --- Block 0 (Explicit: Layer 0 -> PLE 4x8 -> Layer 1 -> Layer 2 -> Layer 3) ---
     x_c, _ = _run_gdn_moe_4x8(
         x_c, ax.dsl.full((1,), ax.int32, 0), ax.dsl.full((1,), ax.int32, 0),
         *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "b0_l0",
+        **gdn_s2_kw,
     )
     x_c = ple_4x8_bp(
         x_c, ple_embd, as_ocm, sids_ocm, sa_ocm,
@@ -350,10 +403,12 @@ def qwen4_verify_4x8_fused(
     x_c, _ = _run_gdn_moe_4x8(
         x_c, ax.dsl.full((1,), ax.int32, 1), ax.dsl.full((1,), ax.int32, 1),
         *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "b0_l1",
+        **gdn_s2_kw,
     )
     x_c, _ = _run_gdn_moe_4x8(
         x_c, ax.dsl.full((1,), ax.int32, 2), ax.dsl.full((1,), ax.int32, 2),
         *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "b0_l2",
+        **gdn_s2_kw,
     )
     x_c = _run_qsa_moe_4x8(
         x_c, ax.dsl.full((1,), ax.int32, 3), ax.dsl.full((1,), ax.int32, 0),
@@ -361,6 +416,7 @@ def qwen4_verify_4x8_fused(
         qcos_ocm, qsin_ocm, icos_ocm, isin_ocm, cbb_ocm, row_active_i,
         qsa_cache, qsa_index_cache, qsa_raw_tail, qsa_tail_rows_out,
         *common_weights, *qsa_weights, *moe_weights, core, "b0_l3",
+        **qsa_s2_kw,
     )
 
     # --- Blocks 1..9 (Dynamic compact Range -> Layers 4..39, taps at blk=5..9!) ---
@@ -374,22 +430,22 @@ def qwen4_verify_4x8_fused(
         g0 = ax.dsl.mul(blk, three_i, output_dtype=ax.int32)
         xc_cur, ca_cur = _run_gdn_moe_4x8(
             xc_in, l0, g0, *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights,
-            core, "r_s0", tap_fc_w=dflash_fc_w, tap_blk=blk, ctx_acc_c=ca_in,
+            core, "r_s0", tap_fc_w=dflash_fc_w, tap_blk=blk, ctx_acc_c=ca_in, **gdn_s2_kw,
         )
         xc_cur, _ = _run_gdn_moe_4x8(
             xc_cur, ax.dsl.add(l0, one_i, output_dtype=ax.int32), ax.dsl.add(g0, one_i, output_dtype=ax.int32),
-            *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "r_s1",
+            *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "r_s1", **gdn_s2_kw,
         )
         xc_cur, _ = _run_gdn_moe_4x8(
             xc_cur, ax.dsl.add(l0, two_i, output_dtype=ax.int32), ax.dsl.add(g0, two_i, output_dtype=ax.int32),
-            *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "r_s2",
+            *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "r_s2", **gdn_s2_kw,
         )
         xc_cur = _run_qsa_moe_4x8(
             xc_cur, ax.dsl.add(l0, three_i, output_dtype=ax.int32), blk,
             as_ocm, pos_ocm, kvl_ocm, vr_ocm, cloc_ocm, pages_ocm,
             qcos_ocm, qsin_ocm, icos_ocm, isin_ocm, cbb_ocm, row_active_i,
             qsa_cache, qsa_index_cache, qsa_raw_tail, qsa_tail_rows_out,
-            *common_weights, *qsa_weights, *moe_weights, core, "r_s3",
+            *common_weights, *qsa_weights, *moe_weights, core, "r_s3", **qsa_s2_kw,
         )
         return xc_cur, ca_cur
 
@@ -403,6 +459,7 @@ def qwen4_verify_4x8_fused(
     h_final, _ = hc_read_bp(
         x_c, final_hc_norm, final_hc_down, final_hc_down_s, final_hc_up, final_hc_up_s, None,
         None, core, "fin", rows=ROWS_4X8,
+        w_down_s2_bank=final_hc_down_s2, w_up_s2_bank=final_hc_up_s2,
     )
     ax.dsl.store(h_final[:, col_sl].reshape(S_MAX, T, HIDDEN // CORES), r=h_final_out[:, :, col_sl])
 
@@ -422,7 +479,7 @@ def qwen4_verify_4x8_fused(
     )
 
 
-@ax.builder(run_mode="CRUN")
+@ax.builder(run_mode="CRUN", enable_cache=False, prefer_older_ocm=True)
 def qwen4_lm_head32(
     h_final_in,    # [32, 2048] BF16
     lm_head_w,     # [248320, 1024] NVFP4 packed

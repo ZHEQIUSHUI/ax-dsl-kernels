@@ -94,36 +94,68 @@ def _env_flag(name: str, default: str = "1") -> bool:
     return os.environ.get(name, default) != "0"
 
 
+def _mm_q(x, w, ws, ws2=None, out_dtype=ax.bf16):
+    """Unified quantized matmul supporting MXFP8 (ws2 is None) and NVFP4 (ws2 is not None)."""
+    if ws2 is not None:
+        return ax.dsl.matmul(x, w, w_scale=ws, w_scale2=ws2, transposed=True, output_dtype=out_dtype)
+    return ax.dsl.matmul(x, w, w_scale=ws, transposed=True, output_dtype=out_dtype)
+
+
 # ---------------------------------------------------------------------------
 # 1. Branch-Parallel HC Read with Optional Next-Block DMA Prefetch (rows=1)
 # ---------------------------------------------------------------------------
 
+def _load_hc_down(
+    w_norm_bank,
+    w_down_bank,
+    w_down_s_bank,
+    w_down_s2_bank,
+    w_inject_bank,
+    layer_idx,
+    core,
+):
+    """Load this core's HC branch norm/down/inject weights (supports MXFP8 grp=32 and NVFP4 grp=16)."""
+    hc_grp = 16 if w_down_s2_bank is not None else 32
+    col_sl = slice(core * HIDDEN, (core + 1) * HIDDEN)
+    s_sl = slice(core * (HIDDEN // hc_grp), (core + 1) * (HIDDEN // hc_grp))
+    wn_c = ld_dyn0(w_norm_bank[:, col_sl], layer_idx)
+    wd_c = ld_dyn0(w_down_bank[:, :, col_sl], layer_idx)
+    wds_c = ld_dyn0(w_down_s_bank[:, :, s_sl], layer_idx)
+    wds2 = ld_dyn0(w_down_s2_bank, layer_idx) if w_down_s2_bank is not None else None
+    wi_c = ld_dyn0(w_inject_bank[:, :, col_sl], layer_idx)
+    return (wn_c, wd_c, wds_c, wds2, wi_c)
+
+
 def hc_read_dec1(
     x_branch,        # [1, 2048] FP32 in core-private OCM
     w_norm_bank,     # [40, 8192] FP32
-    w_down_bank,     # [40, 256, 8192] FP8
-    w_down_s_bank,   # [40, 256, 256] E8M0
-    w_up_bank,       # [40, 8192, 256] FP8
-    w_up_s_bank,     # [40, 8192, 8] E8M0
+    w_down_bank,     # [40, 256, 8192] FP8 or NVFP4
+    w_down_s_bank,   # [40, 256, 256] E8M0 or [40, 256, 512] FP8
+    w_up_bank,       # [40, 8192, 256] FP8 or NVFP4
+    w_up_s_bank,     # [40, 8192, 8] E8M0 or [40, 8192, 16] FP8
     w_inject_bank,   # [40, 4, 8192] BF16
     layer_idx,       # [1] INT32 OCM
     core,
     tag,
+    w_down_s2_bank=None,
+    w_up_s2_bank=None,
+    preloaded_hc=None,
     prefetch_fn=None,
 ):
-    """Branch-parallel HC read (T=1) with optional DMA prefetch overlapped across barrier 2."""
+    """Branch-parallel HC read (T=1) with optional preloaded down weights & next-block prefetch."""
     col_sl = slice(core * HIDDEN, (core + 1) * HIDDEN)
-    s_sl = slice(core * (HIDDEN // 32), (core + 1) * (HIDDEN // 32))
 
-    wn_c = ld_dyn0(w_norm_bank[:, col_sl], layer_idx)
-    wd_c = ld_dyn0(w_down_bank[:, :, col_sl], layer_idx)
-    wds_c = ld_dyn0(w_down_s_bank[:, :, s_sl], layer_idx)
-    wi_c = ld_dyn0(w_inject_bank[:, :, col_sl], layer_idx)
+    if preloaded_hc is not None:
+        wn_c, wd_c, wds_c, wds2, wi_c = preloaded_hc
+    else:
+        wn_c, wd_c, wds_c, wds2, wi_c = _load_hc_down(
+            w_norm_bank, w_down_bank, w_down_s_bank, w_down_s2_bank, w_inject_bank, layer_idx, core
+        )
 
     gain_c = ax.dsl.add(wn_c, ax.dsl.full((1,), ax.fp32, 1.0), output_dtype=ax.fp32).reshape(1, HIDDEN)
     xn_c = rmsnorm_fp32(x_branch, gain_c, eps=1e-6, out_dtype=ax.bf16)
 
-    lo_c = _mm_mxfp8(xn_c, wd_c, wds_c, out_dtype=ax.fp32)
+    lo_c = _mm_q(xn_c, wd_c, wds_c, wds2, out_dtype=ax.fp32)
     inj_c = ax.dsl.matmul(xn_c, wi_c, transposed=True, output_dtype=ax.fp32)
     pack_c = ax.dsl.concat(lo_c, inj_c, dim=-1)  # [1, 260] FP32
     pack_w = HC_LOWRANK + HC_BRANCHES
@@ -131,9 +163,10 @@ def hc_read_dec1(
     red1_sh = ax.dsl.create_tensor((CORES, 1, pack_w), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"d1_hcr1_{tag}")
     ax.dsl.move(pack_c.reshape(1, 1, pack_w), r=red1_sh[core : core + 1, :, :])
     axd.pub(red1_sh)
-    # Overlap 512 KB wu_c DMA with red1_sh cross-core sync!
+    # Overlap wu_c DMA with red1_sh cross-core sync!
     wu_c = ld_dyn0(w_up_bank[:, col_sl, :], layer_idx)
     wus_c = ld_dyn0(w_up_s_bank[:, col_sl, :], layer_idx)
+    wus2 = ld_dyn0(w_up_s2_bank, layer_idx) if w_up_s2_bank is not None else None
     red1_sh = axd.sub(red1_sh)
     red1_loc = ax.dsl.create_tensor((CORES, 1, pack_w), ax.fp32)
     ax.dsl.move(red1_sh, r=red1_loc)
@@ -148,7 +181,7 @@ def hc_read_dec1(
         output_dtype=ax.fp32,
     )
 
-    gate_logits_c = _mm_mxfp8(lo_full, wu_c, wus_c, out_dtype=ax.fp32)
+    gate_logits_c = _mm_q(lo_full, wu_c, wus_c, wus2, out_dtype=ax.fp32)
     gate_c = sigmoid_exp(gate_logits_c, dtype=ax.bf16)
     gated_c = ax.dsl.mul(xn_c, gate_c, output_dtype=ax.bf16)
 
@@ -265,6 +298,7 @@ def gdn_dec1_layer(
     core,
     tag,
     prefetched=None,
+    next_prefetch_fn=None,
 ):
     q_sl = slice(core * 512, (core + 1) * 512)
     v_sl = slice(core * 1024, (core + 1) * 1024)
@@ -384,10 +418,14 @@ def gdn_dec1_layer(
 
     wo_sh = ax.dsl.create_tensor((CORES, 1, HIDDEN), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"d1_gdn_o_{tag}")
     ax.dsl.move(wo_c.reshape(1, 1, HIDDEN), r=wo_sh[core : core + 1, :, :])
-    wo_sh = pub_sub(wo_sh)
+    axd.pub(wo_sh)
+    # Overlap hc_ffn_* down-phase weights with GDN wo_sh cross-core reduction barrier!
+    pf_next = next_prefetch_fn() if next_prefetch_fn is not None else None
+    wo_sh = axd.sub(wo_sh)
     wo_all = ax.dsl.create_tensor((CORES, 1, HIDDEN), ax.fp32)
     ax.dsl.move(wo_sh, r=wo_all)
-    return ax.dsl.cast(ax.dsl.sum(wo_all, dim=0, keepdim=False, output_dtype=ax.fp32), dtype=ax.bf16)
+    gdn_out = ax.dsl.cast(ax.dsl.sum(wo_all, dim=0, keepdim=False, output_dtype=ax.fp32), dtype=ax.bf16)
+    return gdn_out, pf_next
 
 
 # ---------------------------------------------------------------------------
@@ -472,12 +510,16 @@ def qsa_dec1_layer(
     qsa_cache,         # [P_max, 2, 256, 2, 256] BF16 DDR
     qsa_index_cache,   # [P_max, 64, 128] BF16 DDR
     qsa_raw_tail,      # [P_max, 4, 128] BF16 DDR
-    w_q, w_q_s, w_k, w_k_s, w_v, w_v_s, w_o, w_o_s,
+    w_q, w_q_s, w_q_s2,
+    w_k, w_k_s, w_k_s2,
+    w_v, w_v_s, w_v_s2,
+    w_o, w_o_s, w_o_s2,
     w_index_qk, w_index_qk_s,
     q_norm, k_norm, index_q_norm, index_k_norm,
     core,
     tag,
     prefetched=None,
+    next_prefetch_fn=None,
 ):
     kv_head = core // 2
     kv_sl = slice(kv_head * QSA_D, (kv_head + 1) * QSA_D)
@@ -499,14 +541,21 @@ def qsa_dec1_layer(
     sl0 = slice(core * 2048, core * 2048 + 1024)
     sl1 = slice(core * 2048 + 1024, (core + 1) * 2048)
     if prefetched is not None:
-        wq0, wqs0 = prefetched
+        wq0, wqs0, wqs2 = prefetched
     else:
         wq0 = ld_dyn0(w_q[:, sl0, :], qsa_idx)
         wqs0 = ld_dyn0(w_q_s[:, sl0, :], qsa_idx)
-    qg0 = _mm_mxfp8(x_mixed, wq0, wqs0, out_dtype=ax.bf16)
-    wq1 = ld_dyn0(w_q[:, sl1, :], qsa_idx)
-    wqs1 = ld_dyn0(w_q_s[:, sl1, :], qsa_idx)
-    qg1 = _mm_mxfp8(x_mixed, wq1, wqs1, out_dtype=ax.bf16)
+        wqs2 = ld_dyn0(w_q_s2, qsa_idx) if w_q_s2 is not None else None
+    if w_q_s2 is not None:
+        # NVFP4 tile 1 is only 1.125 MiB -> overlap its DMA with tile 0 CONV!
+        wq1 = ld_dyn0(w_q[:, sl1, :], qsa_idx)
+        wqs1 = ld_dyn0(w_q_s[:, sl1, :], qsa_idx)
+        qg0 = _mm_q(x_mixed, wq0, wqs0, wqs2, out_dtype=ax.bf16)
+    else:
+        qg0 = _mm_q(x_mixed, wq0, wqs0, None, out_dtype=ax.bf16)
+        wq1 = ld_dyn0(w_q[:, sl1, :], qsa_idx)
+        wqs1 = ld_dyn0(w_q_s[:, sl1, :], qsa_idx)
+    qg1 = _mm_q(x_mixed, wq1, wqs1, wqs2, out_dtype=ax.bf16)
     qg_loc = ax.dsl.concat(qg0, qg1, dim=-1).reshape(1, QSA_HQ_PER_CORE, 2, QSA_D)
     q_raw = qg_loc[:, :, 0:1, :].reshape(1, QSA_HQ_PER_CORE, QSA_D)
     gate_raw = ax.dsl.create_tensor((1, QSA_HQ_PER_CORE, QSA_D), ax.bf16)
@@ -517,13 +566,18 @@ def qsa_dec1_layer(
 
     # 2) K & V projections (current 1 token in OCM!)
     kn_g = ax.dsl.add(ld_dyn0(k_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, 1, QSA_D)
+    wks2 = ld_dyn0(w_k_s2, qsa_idx) if w_k_s2 is not None else None
+    wvs2 = ld_dyn0(w_v_s2, qsa_idx) if w_v_s2 is not None else None
     k_cur = apply_partial_rope_neox(
-        rmsnorm_fp32(_mm_mxfp8(x_mixed, ld_dyn0(w_k[:, kv_sl, :], qsa_idx), ld_dyn0(w_k_s[:, kv_sl, :], qsa_idx), out_dtype=ax.bf16).reshape(1, 1, QSA_D), kn_g, eps=1e-6, out_dtype=ax.bf16),
+        rmsnorm_fp32(
+            _mm_q(x_mixed, ld_dyn0(w_k[:, kv_sl, :], qsa_idx), ld_dyn0(w_k_s[:, kv_sl, :], qsa_idx), wks2, out_dtype=ax.bf16).reshape(1, 1, QSA_D),
+            kn_g, eps=1e-6, out_dtype=ax.bf16,
+        ),
         q_cos_3d, q_sin_3d,
     ).reshape(1, QSA_D)
-    v_cur = _mm_mxfp8(x_mixed, ld_dyn0(w_v[:, kv_sl, :], qsa_idx), ld_dyn0(w_v_s[:, kv_sl, :], qsa_idx), out_dtype=ax.bf16).reshape(1, QSA_D)
+    v_cur = _mm_q(x_mixed, ld_dyn0(w_v[:, kv_sl, :], qsa_idx), ld_dyn0(w_v_s[:, kv_sl, :], qsa_idx), wvs2, out_dtype=ax.bf16).reshape(1, QSA_D)
 
-    # 3) Core 0 projects index Q/K & updates qsa_raw_tail / qsa_index_cache in-place
+    # 3) Core 0 projects index Q/K & updates qsa_raw_tail / qsa_index_cache in-place (Index QK stays MXFP8)
     iq_sh = ax.dsl.create_tensor((QSA_IDX_H, QSA_IDX_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"d1_qsa_iq_{tag}")
     if core == 0:
         iqn_g = ax.dsl.add(ld_dyn0(index_q_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, 1, QSA_IDX_D)
@@ -593,9 +647,9 @@ def qsa_dec1_layer(
         _dense_body, m_init, l_init, o_init, unroll_factor=1,
     )
 
-    # Branch 1: 4-Core Window-Sharded Indexer + 4-Core Split 4 KB Block KV Gather (0 trips when dense!)
+    # Branch 1: 4-Core Window-Sharded Indexer (hardware lut_relu_sum shift=11 + topk indices_only=True)
     hist_blocks = ax.dsl.floor(ax.dsl.mul(c0_pos, ax.dsl.full((1,), ax.fp32, 0.25), output_dtype=ax.fp32))
-    idx_scale = ax.dsl.full((1,), ax.fp32, QSA_IDX_D ** -0.5)
+    max_hist_blk = ax.dsl.maximum(ax.dsl.sub(hist_blocks, one_i, output_dtype=ax.int32), zero_i)
     win_pages = QSA_INDEX_WIN_PAGES
     win_blocks = win_pages * QSA_BLOCKS_PER_PAGE
     n_wins = ax.dsl.floor(
@@ -619,8 +673,9 @@ def qsa_dec1_layer(
         ),
         output_dtype=ax.int32,
     )
+    sentinel_blk = 1 << 28
     run_sc = ax.dsl.full((1, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
-    run_id = ax.dsl.zeros((1, QSA_TOPK_BLOCKS), ax.int32)
+    run_id = ax.dsl.full((1, QSA_TOPK_BLOCKS), ax.int32, sentinel_blk)
     p_lanes_w = ax.dsl.from_numpy(np.arange(win_pages, dtype=np.int32))
     b_lanes_w = ax.dsl.from_numpy(np.arange(win_blocks, dtype=np.int32))
     max_p = ax.dsl.maximum(ax.dsl.sub(hist_pages, one_i, output_dtype=ax.int32), zero_i)
@@ -635,8 +690,10 @@ def qsa_dec1_layer(
         p_ids = ax.dsl.minimum(ax.dsl.add(ax.dsl.mul(w_idx, win_p_i, output_dtype=ax.int32), p_lanes_w, output_dtype=ax.int32), max_p)
         phys_slots = ax.dsl.index_select(layer_pages, p_ids, dim=0)
         k_win = ax.dsl.index_select(qsa_index_cache, phys_slots, dim=0).reshape(win_blocks, QSA_IDX_D)
-        raw_s = ax.dsl.mul(ax.dsl.matmul(iq_loc, k_win, transposed=True, output_dtype=ax.fp32), idx_scale, output_dtype=ax.fp32)
-        w_sc = ax.dsl.sum(ax.dsl.maximum(raw_s, ax.dsl.zeros((1,), ax.fp32), output_dtype=ax.fp32), dim=0, keepdim=True, output_dtype=ax.fp32)
+        dots = ax.dsl.matmul(iq_loc, k_win, transposed=True, output_dtype=ax.fp32)
+        # Positive constant 1/sqrt(128) is order-preserving; pass raw dots to hardware lut_relu_sum(shift=11)
+        # for maximum 24-bit fixed-point precision (matches pre_qsa_hybrid & wenhao qsa_prefill_sparse).
+        w_sc = ax.dsl.lut_relu_sum(dots.reshape(1, QSA_IDX_H, win_blocks), shift=11)
 
         b_base = ax.dsl.mul(w_idx, win_b_i, output_dtype=ax.int32)
         b_gids = ax.dsl.add(b_base, b_lanes_w, output_dtype=ax.int32)
@@ -658,43 +715,54 @@ def qsa_dec1_layer(
         _win_body, run_sc, run_id, unroll_factor=1,
     )
 
+    # Combine sc_sh + id_sh into ONE barrier AND overlap NVFP4 qsa_w_o preload (1.125 MiB) across it + attention!
+    wo_ic_sl = slice(core * 1024, (core + 1) * 1024)
+    qsa_grp = 16 if w_o_s2 is not None else 32
+    wos_ic_sl = slice(core * (1024 // qsa_grp), (core + 1) * (1024 // qsa_grp))
+    use_wo_pf = (w_o_s2 is not None) and _env_flag("OPT_D1_QSA_WO_PF", "1")
+    wo_full = wos_full = wos2 = None
+
     sc_sh = ax.dsl.create_tensor((CORES, QSA_TOPK_BLOCKS), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"d1_qsa_sc_{tag}")
     id_sh = ax.dsl.create_tensor((CORES, QSA_TOPK_BLOCKS), ax.int32, ax.MemoryType.SHARED_OCM, name=f"d1_qsa_id_{tag}")
     ax.dsl.move(loc_sc, r=sc_sh[core : core + 1, :])
     ax.dsl.move(loc_id, r=id_sh[core : core + 1, :])
-    sc_sh = pub_sub(sc_sh)
-    id_sh = pub_sub(id_sh)
+    axd.pub(sc_sh)
+    axd.pub(id_sh)
+    if use_wo_pf:
+        wo_full = ld_dyn0(w_o[:, :, wo_ic_sl], qsa_idx)
+        wos_full = ld_dyn0(w_o_s[:, :, wos_ic_sl], qsa_idx)
+        wos2 = ld_dyn0(w_o_s2, qsa_idx)
+    sc_sh = axd.sub(sc_sh)
+    id_sh = axd.sub(id_sh)
 
-    # All 4 cores merge [1, 2048] -> [1, 512] identically (ZERO extra broadcast barrier; 0 trips when dense!)
+    # All 4 cores merge [1, 2048] -> [1, 512] identically via hardware indices_only=True (0 trips when dense!)
     m_sc_loc = ax.dsl.create_tensor((CORES, QSA_TOPK_BLOCKS), ax.fp32)
     m_id_loc = ax.dsl.create_tensor((CORES, QSA_TOPK_BLOCKS), ax.int32)
     ax.dsl.move(sc_sh, r=m_sc_loc)
     ax.dsl.move(id_sh, r=m_id_loc)
 
-    best_sc_init = ax.dsl.full((QSA_TOPK_BLOCKS,), ax.fp32, MASK_NEG_INF)
-    best_id_init = ax.dsl.zeros((QSA_TOPK_BLOCKS,), ax.int32)
+    best_id_init = ax.dsl.full((QSA_TOPK_BLOCKS,), ax.int32, sentinel_blk)
 
-    def _merge_once(_i, _bs, _bi):
-        g_sc, g_pick = ax.dsl.topk(m_sc_loc.reshape(1, CORES * QSA_TOPK_BLOCKS), k=QSA_TOPK_BLOCKS, dim=-1)
+    def _merge_once(_i, _bi):
+        g_pick = ax.dsl.topk(m_sc_loc.reshape(1, CORES * QSA_TOPK_BLOCKS), k=QSA_TOPK_BLOCKS, dim=-1, indices_only=True)
         g_id = ax.dsl.gather(m_id_loc.reshape(1, CORES * QSA_TOPK_BLOCKS), g_pick, dim=-1)
-        return g_sc.reshape(QSA_TOPK_BLOCKS), g_id.reshape(QSA_TOPK_BLOCKS)
+        return (g_id.reshape(QSA_TOPK_BLOCKS),)
 
-    best_sc, best_id = ax.dsl.range(
+    (best_id,) = ax.dsl.range(
         ax.dsl.zeros((1,), ax.int32), zero_i, sparse_sel, one_i,
-        _merge_once, best_sc_init, best_id_init, unroll_factor=1,
+        _merge_once, best_id_init, unroll_factor=1,
     )
 
-    # 4-Core Split 4 KB Contiguous Block KV Gather (8 tiles x 64 blocks = 512 blocks, 2x less KV DDR!)
-    tb_sz = QSA_DEC1_TILE_BLOCKS     # 64
-    tb_half = tb_sz // 2             # 32 blocks/core = 128 KB contiguous!
-    tb_tok = tb_sz * QSA_COMPRESS    # 256 tokens
+    # 4-Core Split 4 KB Contiguous Block KV Gather (4 tiles x 128 blocks = 512 blocks, 2x less KV DDR!)
+    tb_sz = QSA_DEC1_TILE_BLOCKS     # 128
+    tb_half = tb_sz // 2             # 64 blocks/core = 256 KB contiguous!
+    tb_tok = tb_sz * QSA_COMPRESS    # 512 tokens
     n_btiles = ax.dsl.mul(sparse_sel, ax.dsl.full((1,), ax.int32, QSA_TOPK_BLOCKS // tb_sz), output_dtype=ax.int32)
     tb_i = ax.dsl.full((1,), ax.int32, tb_sz)
     tb_lanes = ax.dsl.from_numpy(np.arange(tb_sz, dtype=np.int32))
     bpg_i = ax.dsl.full((1,), ax.int32, QSA_BLOCKS_PER_PAGE)
     bpg2_i = ax.dsl.full((1,), ax.int32, 2 * QSA_BLOCKS_PER_PAGE)
     inv_bpg_f = ax.dsl.full((1,), ax.fp32, 1.0 / QSA_BLOCKS_PER_PAGE)
-    thresh_f = ax.dsl.full((1,), ax.fp32, 1.0e20)
 
     kv_sh = ax.dsl.create_tensor((2, tb_sz, QSA_COMPRESS, QSA_HKV, QSA_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"d1_qsa_kv_{tag}")
     kv_plane_own = core // 2
@@ -704,12 +772,12 @@ def qsa_dec1_layer(
     def _btile_body(bt_idx, m_c, l_c, o_c):
         offs = ax.dsl.add(ax.dsl.mul(bt_idx, tb_i, output_dtype=ax.int32), tb_lanes, output_dtype=ax.int32)
         b_ids = ax.dsl.index_select(best_id, offs, dim=0)
-        b_scs = ax.dsl.index_select(best_sc, offs, dim=0)
-        v_64 = ax.dsl.clip(ax.dsl.add(b_scs, thresh_f, output_dtype=ax.fp32), min=0.0, max=1.0)
-        v_256 = ax.dsl.expand(v_64.reshape(1, tb_sz, 1), shape=(1, tb_sz, QSA_COMPRESS)).reshape(1, tb_tok)
+        v_64_i = ax.dsl.clip(ax.dsl.sub(hist_blocks, b_ids, output_dtype=ax.int32), min=0, max=1)
+        v_256 = ax.dsl.expand(ax.dsl.cast(v_64_i, dtype=ax.fp32).reshape(1, tb_sz, 1), shape=(1, tb_sz, QSA_COMPRESS)).reshape(1, tb_tok)
         mask_1d = ax.dsl.mul(ax.dsl.sub(one_f, v_256, output_dtype=ax.fp32), neg_inf, output_dtype=ax.fp32)
 
-        b_own = b_ids[blk_sl_own]
+        b_safe = ax.dsl.minimum(ax.dsl.maximum(b_ids, zero_i), max_hist_blk)
+        b_own = b_safe[blk_sl_own]
         l_pg = ax.dsl.floor(ax.dsl.mul(b_own, inv_bpg_f, output_dtype=ax.fp32))
         in_pg_b = ax.dsl.sub(b_own, ax.dsl.mul(l_pg, bpg_i, output_dtype=ax.int32), output_dtype=ax.int32)
         p_slot = ax.dsl.index_select(layer_pages, l_pg, dim=0)
@@ -768,18 +836,25 @@ def qsa_dec1_layer(
     attn_loc = ax.dsl.div(o_acc, safe_l, output_dtype=ax.bf16).reshape(1, QSA_HQ_PER_CORE, QSA_D)
     gated = ax.dsl.mul(attn_loc, sigmoid_exp(gate_raw, dtype=ax.bf16), output_dtype=ax.bf16).reshape(1, 1024)
 
-    # 6) Row-parallel MXFP8 W_o
-    wo_ic_sl = slice(core * 1024, (core + 1) * 1024)
-    wos_ic_sl = slice(core * 32, (core + 1) * 32)
-    wo_tiles = []
-    for t_oc in range(2):
-        oc_sl = slice(t_oc * 1024, (t_oc + 1) * 1024)
-        wo_tiles.append(_mm_mxfp8(gated, ld_dyn0(w_o[:, oc_sl, wo_ic_sl], qsa_idx), ld_dyn0(w_o_s[:, oc_sl, wos_ic_sl], qsa_idx), out_dtype=ax.fp32))
-    wo_c = ax.dsl.concat(wo_tiles[0], wo_tiles[1], dim=-1)
+    # 6) Row-parallel W_o (single-shot NVFP4 preloaded over attention, or 2x1024-OC MXFP8)
+    if use_wo_pf:
+        wo_c = _mm_q(gated, wo_full, wos_full, wos2, out_dtype=ax.fp32)
+    elif w_o_s2 is not None:
+        wos2 = ld_dyn0(w_o_s2, qsa_idx)
+        wo_c = _mm_q(gated, ld_dyn0(w_o[:, :, wo_ic_sl], qsa_idx), ld_dyn0(w_o_s[:, :, wos_ic_sl], qsa_idx), wos2, out_dtype=ax.fp32)
+    else:
+        wo_tiles = []
+        for t_oc in range(2):
+            oc_sl = slice(t_oc * 1024, (t_oc + 1) * 1024)
+            wo_tiles.append(_mm_q(gated, ld_dyn0(w_o[:, oc_sl, wo_ic_sl], qsa_idx), ld_dyn0(w_o_s[:, oc_sl, wos_ic_sl], qsa_idx), None, out_dtype=ax.fp32))
+        wo_c = ax.dsl.concat(wo_tiles[0], wo_tiles[1], dim=-1)
 
     wo_sh = ax.dsl.create_tensor((CORES, 1, HIDDEN), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"d1_qsa_o_{tag}")
     ax.dsl.move(wo_c.reshape(1, 1, HIDDEN), r=wo_sh[core : core + 1, :, :])
-    wo_sh = pub_sub(wo_sh)
+    axd.pub(wo_sh)
+    # Overlap hc_ffn_* down-phase weights with QSA wo_sh cross-core reduction barrier!
+    pf_next = next_prefetch_fn() if next_prefetch_fn is not None else None
+    wo_sh = axd.sub(wo_sh)
     wo_all = ax.dsl.create_tensor((CORES, 1, HIDDEN), ax.fp32)
     ax.dsl.move(wo_sh, r=wo_all)
     qsa_out = ax.dsl.cast(ax.dsl.sum(wo_all, dim=0, keepdim=False, output_dtype=ax.fp32), dtype=ax.bf16)
@@ -799,7 +874,7 @@ def qsa_dec1_layer(
         ax.dsl.select_scatter(ks_w, k_idx, dim=0, r=flat_cache)
         ax.dsl.select_scatter(vs_w, ax.dsl.add(k_idx, val_off_i, output_dtype=ax.int32), dim=0, r=flat_cache)
 
-    return qsa_out
+    return qsa_out, pf_next
 
 
 # ---------------------------------------------------------------------------
@@ -811,12 +886,15 @@ def moe_dec1_layer(
     layer_idx,        # [1] INT32 OCM (0..39)
     w_route, w_route_s, w_route_s2,
     w_sh_gate,
-    w_sh_gp, w_sh_gp_s, w_sh_up, w_sh_up_s, w_sh_dn, w_sh_dn_s,
+    w_sh_gp, w_sh_gp_s, w_sh_gp_s2,
+    w_sh_up, w_sh_up_s, w_sh_up_s2,
+    w_sh_dn, w_sh_dn_s, w_sh_dn_s2,
     w_exp_gu, w_exp_gu_s, w_exp_gu_s2,
     w_exp_dn, w_exp_dn_s, w_exp_dn_s2,
     core,
     tag,
     prefetched=None,
+    next_prefetch_fn=None,
 ):
     """T=1 MoE: Combined Router+SharedGateUp barrier, ZERO nonzero/loop, 2-expert ping-pong prefetch!"""
     e_per_core = MOE_EXPERTS // CORES  # 64
@@ -826,20 +904,22 @@ def moe_dec1_layer(
 
     # 1) Compute BOTH Router [1, 64] AND Shared Gate/Up [1, 128] before ONE combined sync!
     if prefetched is not None:
-        wr_c, sh_gp_w, sh_gp_s, sh_up_w, sh_up_s = prefetched
+        wr_c, sh_gp_w, sh_gp_s, sh_gp_s2, sh_up_w, sh_up_s, sh_up_s2 = prefetched
     else:
         wr_c = ld_dyn0(w_route[:, e_sl, :], layer_idx)
         sh_gp_w = ld_dyn0(w_sh_gp[:, sh_sl, :], layer_idx)
         sh_gp_s = ld_dyn0(w_sh_gp_s[:, sh_sl, :], layer_idx)
+        sh_gp_s2 = ld_dyn0(w_sh_gp_s2, layer_idx) if w_sh_gp_s2 is not None else None
         sh_up_w = ld_dyn0(w_sh_up[:, sh_sl, :], layer_idx)
         sh_up_s = ld_dyn0(w_sh_up_s[:, sh_sl, :], layer_idx)
+        sh_up_s2 = ld_dyn0(w_sh_up_s2, layer_idx) if w_sh_up_s2 is not None else None
 
     r_sc = ax.dsl.mul(ld_dyn0(w_route_s[:, e_sl], layer_idx), ld_dyn0(w_route_s2, layer_idx), output_dtype=ax.fp32).reshape(1, e_per_core)
     r_loc = ax.dsl.mul(ax.dsl.matmul(x_mixed, wr_c, transposed=True, output_dtype=ax.fp32), r_sc, output_dtype=ax.fp32)
 
     sh_act_c = ax.dsl.mul(
-        ax.dsl.silu(_mm_mxfp8(x_mixed, sh_gp_w, sh_gp_s, out_dtype=ax.bf16), output_dtype=ax.bf16),
-        _mm_mxfp8(x_mixed, sh_up_w, sh_up_s, out_dtype=ax.bf16),
+        ax.dsl.silu(_mm_q(x_mixed, sh_gp_w, sh_gp_s, sh_gp_s2, out_dtype=ax.bf16), output_dtype=ax.bf16),
+        _mm_q(x_mixed, sh_up_w, sh_up_s, sh_up_s2, out_dtype=ax.bf16),
         output_dtype=ax.bf16,
     )
 
@@ -847,9 +927,13 @@ def moe_dec1_layer(
     sh_act_sh = ax.dsl.create_tensor((1, MOE_SH_INTER), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"d1_moe_sha_{tag}")
     ax.dsl.move(r_loc, r=r_sh[:, e_sl])
     ax.dsl.move(sh_act_c, r=sh_act_sh[:, sh_sl])
-    # Single dual-tensor pub/sub instead of two sequential barriers!
+    # Single dual-tensor pub/sub overlapping Shared Down + Shared Gate weights!
     axd.pub(r_sh)
     axd.pub(sh_act_sh)
+    sh_dn_w = ld_dyn0(w_sh_dn[:, h_sl, :], layer_idx)
+    sh_dn_s = ld_dyn0(w_sh_dn_s[:, h_sl, :], layer_idx)
+    sh_dn_s2 = ld_dyn0(w_sh_dn_s2, layer_idx) if w_sh_dn_s2 is not None else None
+    sh_g_w = ld_dyn0(w_sh_gate, layer_idx)
     r_sh = axd.sub(r_sh)
     sh_act_sh = axd.sub(sh_act_sh)
 
@@ -889,11 +973,8 @@ def moe_dec1_layer(
     s_dn0 = ax.dsl.index_select(dns_flat, le0, dim=0).reshape(HIDDEN, MOE_INTER // 16)
     s2_dn0 = ax.dsl.index_select(dns2_flat, le0, dim=0).reshape(1)
 
-    # Shared Expert Down (256 KB) + Zero-Barrier SSA concat acc_init
-    sh_dn_w = ld_dyn0(w_sh_dn[:, h_sl, :], layer_idx)
-    sh_dn_s = ld_dyn0(w_sh_dn_s[:, h_sl, :], layer_idx)
-    sh_g_w = ld_dyn0(w_sh_gate, layer_idx)
-    sh_out_c = _mm_mxfp8(sh_act_full, sh_dn_w, sh_dn_s, out_dtype=ax.fp32)
+    # Shared Expert Down + Zero-Barrier SSA concat acc_init
+    sh_out_c = _mm_q(sh_act_full, sh_dn_w, sh_dn_s, sh_dn_s2, out_dtype=ax.fp32)
     sh_gate = sigmoid_exp(ax.dsl.matmul(x_mixed, sh_g_w, transposed=False, output_dtype=ax.fp32), dtype=ax.fp32)
     sh_out_c = ax.dsl.mul(sh_out_c, sh_gate, output_dtype=ax.fp32)
     z_slice = ax.dsl.zeros((1, HIDDEN // CORES), ax.fp32)
@@ -923,13 +1004,16 @@ def moe_dec1_layer(
     dn1 = _mm_nvfp4(act1, w_dn1, s_dn1, s2_dn1, out_dtype=ax.fp32)
     acc_c = ax.dsl.add(acc_c, ax.dsl.mul(dn1, w1, output_dtype=ax.fp32), output_dtype=ax.fp32)
 
-    # 6) Single 4-core sum -> ffn_out [1, 2048] BF16
+    # 6) Single 4-core sum -> ffn_out [1, 2048] BF16 (overlap next-layer hc_attn_* load across out_sh barrier!)
     out_sh = ax.dsl.create_tensor((CORES, 1, HIDDEN), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"d1_moe_o_{tag}")
     ax.dsl.move(acc_c.reshape(1, 1, HIDDEN), r=out_sh[core : core + 1, :, :])
-    out_sh = pub_sub(out_sh)
+    axd.pub(out_sh)
+    pf_next = next_prefetch_fn() if next_prefetch_fn is not None else None
+    out_sh = axd.sub(out_sh)
     out_all = ax.dsl.create_tensor((CORES, 1, HIDDEN), ax.fp32)
     ax.dsl.move(out_sh, r=out_all)
-    return ax.dsl.cast(ax.dsl.sum(out_all, dim=0, keepdim=False, output_dtype=ax.fp32), dtype=ax.bf16)
+    moe_out = ax.dsl.cast(ax.dsl.sum(out_all, dim=0, keepdim=False, output_dtype=ax.fp32), dtype=ax.bf16)
+    return moe_out, pf_next
 
 
 # ---------------------------------------------------------------------------
@@ -939,8 +1023,10 @@ def moe_dec1_layer(
 def _run_gdn_moe(
     x_c, li, gi, sa_ocm,
     gdn_state, gdn_conv,
-    hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_up, hc_attn_up_scale, hc_attn_inject,
-    hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_up, hc_ffn_up_scale, hc_ffn_inject,
+    hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_down_scale2,
+    hc_attn_up, hc_attn_up_scale, hc_attn_up_scale2, hc_attn_inject,
+    hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_down_scale2,
+    hc_ffn_up, hc_ffn_up_scale, hc_ffn_up_scale2, hc_ffn_inject,
     gdn_w_q, gdn_w_q_scale, gdn_w_q_scale2,
     gdn_w_k, gdn_w_k_scale, gdn_w_k_scale2,
     gdn_w_v, gdn_w_v_scale, gdn_w_v_scale2,
@@ -951,12 +1037,14 @@ def _run_gdn_moe(
     gdn_w_o, gdn_w_o_scale, gdn_w_o_scale2,
     moe_route, moe_route_scale, moe_route_scale2,
     moe_shared_gate,
-    moe_shared_gate_proj, moe_shared_gate_proj_scale,
-    moe_shared_up_proj, moe_shared_up_proj_scale,
-    moe_shared_down_proj, moe_shared_down_proj_scale,
+    moe_shared_gate_proj, moe_shared_gate_proj_scale, moe_shared_gate_proj_scale2,
+    moe_shared_up_proj, moe_shared_up_proj_scale, moe_shared_up_proj_scale2,
+    moe_shared_down_proj, moe_shared_down_proj_scale, moe_shared_down_proj_scale2,
     moe_expert_gate_up, moe_expert_gate_up_scale, moe_expert_gate_up_scale2,
     moe_expert_down, moe_expert_down_scale, moe_expert_down_scale2,
     core, tag,
+    preloaded_attn_hc=None,
+    next_li=None,
 ):
     use_pf = _env_flag("OPT_D1_PREFETCH", "1")
     v_sl = slice(core * 1024, (core + 1) * 1024)
@@ -974,20 +1062,35 @@ def _run_gdn_moe(
             ld_dyn0(gdn_w_z_scale2, gi),
         )
 
+    def _pf_hc_ffn():
+        return _load_hc_down(
+            hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_down_scale2, hc_ffn_inject, li, core
+        )
+
     def _pf_moe():
         return (
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_shared_gate_proj[:, sh_sl, :], li),
             ld_dyn0(moe_shared_gate_proj_scale[:, sh_sl, :], li),
+            ld_dyn0(moe_shared_gate_proj_scale2, li) if moe_shared_gate_proj_scale2 is not None else None,
             ld_dyn0(moe_shared_up_proj[:, sh_sl, :], li),
             ld_dyn0(moe_shared_up_proj_scale[:, sh_sl, :], li),
+            ld_dyn0(moe_shared_up_proj_scale2, li) if moe_shared_up_proj_scale2 is not None else None,
+        )
+
+    def _pf_next_hc_attn():
+        return _load_hc_down(
+            hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_down_scale2, hc_attn_inject, next_li, core
         )
 
     mixed_a, w_inj_a, pf_g = hc_read_dec1(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_up, hc_attn_up_scale, hc_attn_inject,
-        li, core, f"{tag}_ha", prefetch_fn=_pf_gdn if use_pf else None,
+        li, core, f"{tag}_ha",
+        w_down_s2_bank=hc_attn_down_scale2, w_up_s2_bank=hc_attn_up_scale2,
+        preloaded_hc=preloaded_attn_hc,
+        prefetch_fn=_pf_gdn if use_pf else None,
     )
-    attn_out = gdn_dec1_layer(
+    attn_out, pf_hf = gdn_dec1_layer(
         mixed_a, gi, sa_ocm, gdn_state, gdn_conv,
         gdn_w_q, gdn_w_q_scale, gdn_w_q_scale2,
         gdn_w_k, gdn_w_k_scale, gdn_w_k_scale2,
@@ -998,44 +1101,56 @@ def _run_gdn_moe(
         gdn_a_log, gdn_dt_bias, gdn_o_norm,
         gdn_w_o, gdn_w_o_scale, gdn_w_o_scale2,
         core, f"{tag}_gdn", prefetched=pf_g,
+        next_prefetch_fn=_pf_hc_ffn if use_pf else None,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
     mixed_f, w_inj_f, pf_m = hc_read_dec1(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_up, hc_ffn_up_scale, hc_ffn_inject,
-        li, core, f"{tag}_hf", prefetch_fn=_pf_moe if use_pf else None,
+        li, core, f"{tag}_hf",
+        w_down_s2_bank=hc_ffn_down_scale2, w_up_s2_bank=hc_ffn_up_scale2,
+        preloaded_hc=pf_hf,
+        prefetch_fn=_pf_moe if use_pf else None,
     )
-    ffn_out = moe_dec1_layer(
+    ffn_out, pf_next_ha = moe_dec1_layer(
         mixed_f, li,
         moe_route, moe_route_scale, moe_route_scale2,
         moe_shared_gate,
-        moe_shared_gate_proj, moe_shared_gate_proj_scale,
-        moe_shared_up_proj, moe_shared_up_proj_scale,
-        moe_shared_down_proj, moe_shared_down_proj_scale,
+        moe_shared_gate_proj, moe_shared_gate_proj_scale, moe_shared_gate_proj_scale2,
+        moe_shared_up_proj, moe_shared_up_proj_scale, moe_shared_up_proj_scale2,
+        moe_shared_down_proj, moe_shared_down_proj_scale, moe_shared_down_proj_scale2,
         moe_expert_gate_up, moe_expert_gate_up_scale, moe_expert_gate_up_scale2,
         moe_expert_down, moe_expert_down_scale, moe_expert_down_scale2,
         core, f"{tag}_moe", prefetched=pf_m,
+        next_prefetch_fn=_pf_next_hc_attn if (use_pf and next_li is not None) else None,
     )
-    return hc_write_bp(x_c, ffn_out, w_inj_f)
+    return hc_write_bp(x_c, ffn_out, w_inj_f), pf_next_ha
 
 
 def _run_qsa_moe(
     x_c, li, qi,
     pos_ocm, kvl_ocm, cloc_ocm, pages_ocm, qcos_ocm, qsin_ocm, icos_ocm, isin_ocm, cbb_ocm,
     qsa_cache, qsa_index_cache, qsa_raw_tail,
-    hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_up, hc_attn_up_scale, hc_attn_inject,
-    hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_up, hc_ffn_up_scale, hc_ffn_inject,
-    qsa_w_q, qsa_w_q_scale, qsa_w_k, qsa_w_k_scale, qsa_w_v, qsa_w_v_scale, qsa_w_o, qsa_w_o_scale,
+    hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_down_scale2,
+    hc_attn_up, hc_attn_up_scale, hc_attn_up_scale2, hc_attn_inject,
+    hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_down_scale2,
+    hc_ffn_up, hc_ffn_up_scale, hc_ffn_up_scale2, hc_ffn_inject,
+    qsa_w_q, qsa_w_q_scale, qsa_w_q_scale2,
+    qsa_w_k, qsa_w_k_scale, qsa_w_k_scale2,
+    qsa_w_v, qsa_w_v_scale, qsa_w_v_scale2,
+    qsa_w_o, qsa_w_o_scale, qsa_w_o_scale2,
     qsa_w_index_qk, qsa_w_index_qk_scale,
     qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
     moe_route, moe_route_scale, moe_route_scale2,
     moe_shared_gate,
-    moe_shared_gate_proj, moe_shared_gate_proj_scale,
-    moe_shared_up_proj, moe_shared_up_proj_scale,
-    moe_shared_down_proj, moe_shared_down_proj_scale,
+    moe_shared_gate_proj, moe_shared_gate_proj_scale, moe_shared_gate_proj_scale2,
+    moe_shared_up_proj, moe_shared_up_proj_scale, moe_shared_up_proj_scale2,
+    moe_shared_down_proj, moe_shared_down_proj_scale, moe_shared_down_proj_scale2,
     moe_expert_gate_up, moe_expert_gate_up_scale, moe_expert_gate_up_scale2,
     moe_expert_down, moe_expert_down_scale, moe_expert_down_scale2,
     core, tag,
+    preloaded_attn_hc=None,
+    next_li=None,
 ):
     use_pf = _env_flag("OPT_D1_PREFETCH", "1")
     sl0 = slice(core * 2048, core * 2048 + 1024)
@@ -1044,301 +1159,424 @@ def _run_qsa_moe(
     sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
 
     def _pf_qsa():
-        return (ld_dyn0(qsa_w_q[:, sl0, :], qi), ld_dyn0(qsa_w_q_scale[:, sl0, :], qi))
+        return (
+            ld_dyn0(qsa_w_q[:, sl0, :], qi),
+            ld_dyn0(qsa_w_q_scale[:, sl0, :], qi),
+            ld_dyn0(qsa_w_q_scale2, qi) if qsa_w_q_scale2 is not None else None,
+        )
+
+    def _pf_hc_ffn():
+        return _load_hc_down(
+            hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_down_scale2, hc_ffn_inject, li, core
+        )
 
     def _pf_moe():
         return (
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_shared_gate_proj[:, sh_sl, :], li),
             ld_dyn0(moe_shared_gate_proj_scale[:, sh_sl, :], li),
+            ld_dyn0(moe_shared_gate_proj_scale2, li) if moe_shared_gate_proj_scale2 is not None else None,
             ld_dyn0(moe_shared_up_proj[:, sh_sl, :], li),
             ld_dyn0(moe_shared_up_proj_scale[:, sh_sl, :], li),
+            ld_dyn0(moe_shared_up_proj_scale2, li) if moe_shared_up_proj_scale2 is not None else None,
+        )
+
+    def _pf_next_hc_attn():
+        return _load_hc_down(
+            hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_down_scale2, hc_attn_inject, next_li, core
         )
 
     mixed_a, w_inj_a, pf_q = hc_read_dec1(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_up, hc_attn_up_scale, hc_attn_inject,
-        li, core, f"{tag}_ha", prefetch_fn=_pf_qsa if use_pf else None,
+        li, core, f"{tag}_ha",
+        w_down_s2_bank=hc_attn_down_scale2, w_up_s2_bank=hc_attn_up_scale2,
+        preloaded_hc=preloaded_attn_hc,
+        prefetch_fn=_pf_qsa if use_pf else None,
     )
-    attn_out = qsa_dec1_layer(
+    attn_out, pf_hf = qsa_dec1_layer(
         mixed_a, qi, pos_ocm, kvl_ocm, cloc_ocm, pages_ocm, qcos_ocm, qsin_ocm, icos_ocm, isin_ocm, cbb_ocm,
         qsa_cache, qsa_index_cache, qsa_raw_tail,
-        qsa_w_q, qsa_w_q_scale, qsa_w_k, qsa_w_k_scale, qsa_w_v, qsa_w_v_scale, qsa_w_o, qsa_w_o_scale,
+        qsa_w_q, qsa_w_q_scale, qsa_w_q_scale2,
+        qsa_w_k, qsa_w_k_scale, qsa_w_k_scale2,
+        qsa_w_v, qsa_w_v_scale, qsa_w_v_scale2,
+        qsa_w_o, qsa_w_o_scale, qsa_w_o_scale2,
         qsa_w_index_qk, qsa_w_index_qk_scale,
         qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
         core, f"{tag}_qsa", prefetched=pf_q,
+        next_prefetch_fn=_pf_hc_ffn if use_pf else None,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
     mixed_f, w_inj_f, pf_m = hc_read_dec1(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_up, hc_ffn_up_scale, hc_ffn_inject,
-        li, core, f"{tag}_hf", prefetch_fn=_pf_moe if use_pf else None,
+        li, core, f"{tag}_hf",
+        w_down_s2_bank=hc_ffn_down_scale2, w_up_s2_bank=hc_ffn_up_scale2,
+        preloaded_hc=pf_hf,
+        prefetch_fn=_pf_moe if use_pf else None,
     )
-    ffn_out = moe_dec1_layer(
+    ffn_out, pf_next_ha = moe_dec1_layer(
         mixed_f, li,
         moe_route, moe_route_scale, moe_route_scale2,
         moe_shared_gate,
-        moe_shared_gate_proj, moe_shared_gate_proj_scale,
-        moe_shared_up_proj, moe_shared_up_proj_scale,
-        moe_shared_down_proj, moe_shared_down_proj_scale,
+        moe_shared_gate_proj, moe_shared_gate_proj_scale, moe_shared_gate_proj_scale2,
+        moe_shared_up_proj, moe_shared_up_proj_scale, moe_shared_up_proj_scale2,
+        moe_shared_down_proj, moe_shared_down_proj_scale, moe_shared_down_proj_scale2,
         moe_expert_gate_up, moe_expert_gate_up_scale, moe_expert_gate_up_scale2,
         moe_expert_down, moe_expert_down_scale, moe_expert_down_scale2,
         core, f"{tag}_moe", prefetched=pf_m,
+        next_prefetch_fn=_pf_next_hc_attn if (use_pf and next_li is not None) else None,
     )
-    return hc_write_bp(x_c, ffn_out, w_inj_f)
+    return hc_write_bp(x_c, ffn_out, w_inj_f), pf_next_ha
 
 
-@ax.builder(run_mode="CRUN", enable_cache=False)
-def dec_loop40_opt(
-    # Exact 96 input names & order from kernels/manifest.json ["dec_loop40"]["in"]!
-    res_in,
-    state_active,
-    positions,
-    prefix,
-    kv_length,
-    query_count,
-    cache_location,
-    pages,
-    q_cos,
-    q_sin,
-    index_cos,
-    index_sin,
-    cos_block_base,
-    ple_embd,
-    ple_tmp,
-    gdn_state_sel,
-    gdn_conv_sel,
-    gdn_a_log,
-    gdn_conv,
-    gdn_dt_bias,
-    gdn_o_norm,
-    gdn_state,
-    gdn_w_a,
-    gdn_w_b,
-    gdn_w_k,
-    gdn_w_k_conv,
-    gdn_w_k_scale,
-    gdn_w_k_scale2,
-    gdn_w_o,
-    gdn_w_o_scale,
-    gdn_w_o_scale2,
-    gdn_w_q,
-    gdn_w_q_conv,
-    gdn_w_q_scale,
-    gdn_w_q_scale2,
-    gdn_w_v,
-    gdn_w_v_conv,
-    gdn_w_v_scale,
-    gdn_w_v_scale2,
-    gdn_w_z,
-    gdn_w_z_scale,
-    gdn_w_z_scale2,
-    hc_attn_down,
-    hc_attn_down_scale,
-    hc_attn_inject,
-    hc_attn_norm,
-    hc_attn_up,
-    hc_attn_up_scale,
-    hc_ffn_down,
-    hc_ffn_down_scale,
-    hc_ffn_inject,
-    hc_ffn_norm,
-    hc_ffn_up,
-    hc_ffn_up_scale,
-    moe_expert_down,
-    moe_expert_down_scale,
-    moe_expert_down_scale2,
-    moe_expert_gate_up,
-    moe_expert_gate_up_scale,
-    moe_expert_gate_up_scale2,
-    moe_route,
-    moe_route_scale,
-    moe_route_scale2,
-    moe_shared_down_proj,
-    moe_shared_down_proj_scale,
-    moe_shared_gate,
-    moe_shared_gate_proj,
-    moe_shared_gate_proj_scale,
-    moe_shared_up_proj,
-    moe_shared_up_proj_scale,
-    ple_conv,
-    ple_key,
-    ple_key_scale,
-    ple_norm_conv,
-    ple_norm_key,
-    ple_norm_query,
-    ple_state,
-    ple_value,
-    ple_value_scale,
-    qsa_cache,
-    qsa_index_cache,
-    qsa_index_k_norm,
-    qsa_index_q_norm,
-    qsa_k_norm,
-    qsa_q_norm,
-    qsa_raw_tail,
-    qsa_w_index_qk,
-    qsa_w_index_qk_scale,
-    qsa_w_k,
-    qsa_w_k_scale,
-    qsa_w_o,
-    qsa_w_o_scale,
-    qsa_w_q,
-    qsa_w_q_scale,
-    qsa_w_v,
-    qsa_w_v_scale,
-    # Output
-    res_out,
-):
-    core = ax.program_id(0)
-
-    # Load small runtime metadata once into OCM
-    sa_ocm = ax.dsl.load(state_active)
-    pos_ocm = ax.dsl.load(positions)
-    kvl_ocm = ax.dsl.load(kv_length)
-    cloc_ocm = ax.dsl.load(cache_location)
-    pages_ocm = ax.dsl.load(pages)
-    qcos_ocm = ax.dsl.load(q_cos)
-    qsin_ocm = ax.dsl.load(q_sin)
-    icos_ocm = ax.dsl.load(index_cos)
-    isin_ocm = ax.dsl.load(index_sin)
-    cbb_ocm = ax.dsl.load(cos_block_base)
-
-    # Branch-Parallel entry: Core c loads ONLY its own branch c ([1, 2048] FP32)!
-    x_c = ax.dsl.load(res_in[:, core : core + 1, :]).reshape(1, HIDDEN)
-
-    # Keep the 5 legacy manifest IO slots live in .axmodel ABI with zero arithmetic/latency cost (~10 ns once)
-    z0_f = ax.dsl.zeros((1,), ax.fp32)
-    keep_i = ax.dsl.add(ax.dsl.load(prefix), ax.dsl.load(query_count), output_dtype=ax.int32)
-    keep_f = ax.dsl.cast(keep_i, dtype=ax.fp32)
-    keep_f = ax.dsl.add(keep_f, ax.dsl.sum(ax.dsl.load(ple_tmp[0:1, 0:1, 0:16]).reshape(16), dim=0, output_dtype=ax.fp32).reshape(1), output_dtype=ax.fp32)
-    keep_f = ax.dsl.add(keep_f, ax.dsl.sum(ax.dsl.load(gdn_state_sel[0:1, 0:1, 0:1, 0:16]).reshape(16), dim=0, output_dtype=ax.fp32).reshape(1), output_dtype=ax.fp32)
-    keep_f = ax.dsl.add(keep_f, ax.dsl.sum(ax.dsl.cast(ax.dsl.load(gdn_conv_sel[0:1, 0:1, 0:16]).reshape(16), dtype=ax.fp32), dim=0, output_dtype=ax.fp32).reshape(1), output_dtype=ax.fp32)
-    x_c = ax.dsl.add(x_c, ax.dsl.mul(keep_f, z0_f, output_dtype=ax.fp32).reshape(1, 1), output_dtype=ax.fp32)
-
-    hc_w = (
-        hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_up, hc_attn_up_scale, hc_attn_inject,
-        hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_up, hc_ffn_up_scale, hc_ffn_inject,
-    )
-    gdn_w = (
-        gdn_w_q, gdn_w_q_scale, gdn_w_q_scale2,
-        gdn_w_k, gdn_w_k_scale, gdn_w_k_scale2,
-        gdn_w_v, gdn_w_v_scale, gdn_w_v_scale2,
-        gdn_w_z, gdn_w_z_scale, gdn_w_z_scale2,
-        gdn_w_a, gdn_w_b,
-        gdn_w_q_conv, gdn_w_k_conv, gdn_w_v_conv,
-        gdn_a_log, gdn_dt_bias, gdn_o_norm,
-        gdn_w_o, gdn_w_o_scale, gdn_w_o_scale2,
-    )
-    qsa_w = (
-        qsa_w_q, qsa_w_q_scale, qsa_w_k, qsa_w_k_scale, qsa_w_v, qsa_w_v_scale, qsa_w_o, qsa_w_o_scale,
-        qsa_w_index_qk, qsa_w_index_qk_scale,
-        qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
-    )
-    moe_w = (
-        moe_route, moe_route_scale, moe_route_scale2,
+def build_dec_loop40_opt_kernel(*, prefer_older_ocm: bool = True):
+    def _dec_loop40_opt_impl(
+        # Exact 96 input names & order from kernels/manifest.json ["dec_loop40"]["in"]!
+        res_in,
+        state_active,
+        positions,
+        prefix,
+        kv_length,
+        query_count,
+        cache_location,
+        pages,
+        q_cos,
+        q_sin,
+        index_cos,
+        index_sin,
+        cos_block_base,
+        ple_embd,
+        ple_tmp,
+        gdn_state_sel,
+        gdn_conv_sel,
+        gdn_a_log,
+        gdn_conv,
+        gdn_dt_bias,
+        gdn_o_norm,
+        gdn_state,
+        gdn_w_a,
+        gdn_w_b,
+        gdn_w_k,
+        gdn_w_k_conv,
+        gdn_w_k_scale,
+        gdn_w_k_scale2,
+        gdn_w_o,
+        gdn_w_o_scale,
+        gdn_w_o_scale2,
+        gdn_w_q,
+        gdn_w_q_conv,
+        gdn_w_q_scale,
+        gdn_w_q_scale2,
+        gdn_w_v,
+        gdn_w_v_conv,
+        gdn_w_v_scale,
+        gdn_w_v_scale2,
+        gdn_w_z,
+        gdn_w_z_scale,
+        gdn_w_z_scale2,
+        hc_attn_down,
+        hc_attn_down_scale,
+        hc_attn_inject,
+        hc_attn_norm,
+        hc_attn_up,
+        hc_attn_up_scale,
+        hc_ffn_down,
+        hc_ffn_down_scale,
+        hc_ffn_inject,
+        hc_ffn_norm,
+        hc_ffn_up,
+        hc_ffn_up_scale,
+        moe_expert_down,
+        moe_expert_down_scale,
+        moe_expert_down_scale2,
+        moe_expert_gate_up,
+        moe_expert_gate_up_scale,
+        moe_expert_gate_up_scale2,
+        moe_route,
+        moe_route_scale,
+        moe_route_scale2,
+        moe_shared_down_proj,
+        moe_shared_down_proj_scale,
         moe_shared_gate,
-        moe_shared_gate_proj, moe_shared_gate_proj_scale,
-        moe_shared_up_proj, moe_shared_up_proj_scale,
-        moe_shared_down_proj, moe_shared_down_proj_scale,
-        moe_expert_gate_up, moe_expert_gate_up_scale, moe_expert_gate_up_scale2,
-        moe_expert_down, moe_expert_down_scale, moe_expert_down_scale2,
-    )
-    qsa_ctx = (pos_ocm, kvl_ocm, cloc_ocm, pages_ocm, qcos_ocm, qsin_ocm, icos_ocm, isin_ocm, cbb_ocm)
+        moe_shared_gate_proj,
+        moe_shared_gate_proj_scale,
+        moe_shared_up_proj,
+        moe_shared_up_proj_scale,
+        ple_conv,
+        ple_key,
+        ple_key_scale,
+        ple_norm_conv,
+        ple_norm_key,
+        ple_norm_query,
+        ple_state,
+        ple_value,
+        ple_value_scale,
+        qsa_cache,
+        qsa_index_cache,
+        qsa_index_k_norm,
+        qsa_index_q_norm,
+        qsa_k_norm,
+        qsa_q_norm,
+        qsa_raw_tail,
+        qsa_w_index_qk,
+        qsa_w_index_qk_scale,
+        qsa_w_k,
+        qsa_w_k_scale,
+        qsa_w_o,
+        qsa_w_o_scale,
+        qsa_w_q,
+        qsa_w_q_scale,
+        qsa_w_v,
+        qsa_w_v_scale,
+        # Output
+        res_out,
+        *,
+        # Optional NVFP4 global scale2 banks (Wave 2: qsa + shared; Wave 3A: hc)
+        hc_attn_down_scale2=None,
+        hc_attn_up_scale2=None,
+        hc_ffn_down_scale2=None,
+        hc_ffn_up_scale2=None,
+        moe_shared_down_proj_scale2=None,
+        moe_shared_gate_proj_scale2=None,
+        moe_shared_up_proj_scale2=None,
+        qsa_w_k_scale2=None,
+        qsa_w_o_scale2=None,
+        qsa_w_q_scale2=None,
+        qsa_w_v_scale2=None,
+    ):
+        core = ax.program_id(0)
 
-    # --- Block 0 (Explicit: Layer 0 -> PLE -> Layer 1 -> Layer 2 -> Layer 3) ---
-    x_c = _run_gdn_moe(
-        x_c, ax.dsl.full((1,), ax.int32, 0), ax.dsl.full((1,), ax.int32, 0), sa_ocm,
-        gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "b0_l0",
-    )
-    x_c = ple_dec1_bp(
-        x_c, ple_embd, sa_ocm,
-        ple_key, ple_key_scale, ple_value, ple_value_scale,
-        ple_norm_key, ple_norm_query, ple_norm_conv,
-        ple_conv, ple_state, core,
-    )
-    x_c = _run_gdn_moe(
-        x_c, ax.dsl.full((1,), ax.int32, 1), ax.dsl.full((1,), ax.int32, 1), sa_ocm,
-        gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "b0_l1",
-    )
-    x_c = _run_gdn_moe(
-        x_c, ax.dsl.full((1,), ax.int32, 2), ax.dsl.full((1,), ax.int32, 2), sa_ocm,
-        gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "b0_l2",
-    )
-    x_c = _run_qsa_moe(
-        x_c, ax.dsl.full((1,), ax.int32, 3), ax.dsl.full((1,), ax.int32, 0),
-        *qsa_ctx, qsa_cache, qsa_index_cache, qsa_raw_tail, *hc_w, *qsa_w, *moe_w, core, "b0_l3",
-    )
+        # Load small runtime metadata once into OCM
+        sa_ocm = ax.dsl.load(state_active)
+        pos_ocm = ax.dsl.load(positions)
+        kvl_ocm = ax.dsl.load(kv_length)
+        cloc_ocm = ax.dsl.load(cache_location)
+        pages_ocm = ax.dsl.load(pages)
+        qcos_ocm = ax.dsl.load(q_cos)
+        qsin_ocm = ax.dsl.load(q_sin)
+        icos_ocm = ax.dsl.load(index_cos)
+        isin_ocm = ax.dsl.load(index_sin)
+        cbb_ocm = ax.dsl.load(cos_block_base)
 
-    # --- Blocks 1..9 (Layers 4..39 in ONE compact dynamic range loop!) ---
-    one_i = ax.dsl.full((1,), ax.int32, 1)
-    three_i = ax.dsl.full((1,), ax.int32, 3)
-    four_i = ax.dsl.full((1,), ax.int32, 4)
+        # Branch-Parallel entry: Core c loads ONLY its own branch c ([1, 2048] FP32)!
+        x_c = ax.dsl.load(res_in[:, core : core + 1, :]).reshape(1, HIDDEN)
 
-    def _block_body(blk, x_in):
-        l_base = ax.dsl.mul(blk, four_i, output_dtype=ax.int32)
-        g_base = ax.dsl.mul(blk, three_i, output_dtype=ax.int32)
-        x0 = _run_gdn_moe(
-            x_in, l_base, g_base, sa_ocm,
-            gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "lp_p0",
+        # Keep the 5 legacy manifest IO slots live in .axmodel ABI with zero arithmetic/latency cost (~10 ns once)
+        z0_f = ax.dsl.zeros((1,), ax.fp32)
+        keep_i = ax.dsl.add(ax.dsl.load(prefix), ax.dsl.load(query_count), output_dtype=ax.int32)
+        keep_f = ax.dsl.cast(keep_i, dtype=ax.fp32)
+        keep_f = ax.dsl.add(keep_f, ax.dsl.sum(ax.dsl.load(ple_tmp[0:1, 0:1, 0:16]).reshape(16), dim=0, output_dtype=ax.fp32).reshape(1), output_dtype=ax.fp32)
+        keep_f = ax.dsl.add(keep_f, ax.dsl.sum(ax.dsl.load(gdn_state_sel[0:1, 0:1, 0:1, 0:16]).reshape(16), dim=0, output_dtype=ax.fp32).reshape(1), output_dtype=ax.fp32)
+        keep_f = ax.dsl.add(keep_f, ax.dsl.sum(ax.dsl.cast(ax.dsl.load(gdn_conv_sel[0:1, 0:1, 0:16]).reshape(16), dtype=ax.fp32), dim=0, output_dtype=ax.fp32).reshape(1), output_dtype=ax.fp32)
+        x_c = ax.dsl.add(x_c, ax.dsl.mul(keep_f, z0_f, output_dtype=ax.fp32).reshape(1, 1), output_dtype=ax.fp32)
+
+        hc_w = (
+            hc_attn_norm, hc_attn_down, hc_attn_down_scale, hc_attn_down_scale2,
+            hc_attn_up, hc_attn_up_scale, hc_attn_up_scale2, hc_attn_inject,
+            hc_ffn_norm, hc_ffn_down, hc_ffn_down_scale, hc_ffn_down_scale2,
+            hc_ffn_up, hc_ffn_up_scale, hc_ffn_up_scale2, hc_ffn_inject,
         )
-        x1 = _run_gdn_moe(
-            x0, ax.dsl.add(l_base, one_i, output_dtype=ax.int32), ax.dsl.add(g_base, one_i, output_dtype=ax.int32), sa_ocm,
-            gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "lp_p1",
+        gdn_w = (
+            gdn_w_q, gdn_w_q_scale, gdn_w_q_scale2,
+            gdn_w_k, gdn_w_k_scale, gdn_w_k_scale2,
+            gdn_w_v, gdn_w_v_scale, gdn_w_v_scale2,
+            gdn_w_z, gdn_w_z_scale, gdn_w_z_scale2,
+            gdn_w_a, gdn_w_b,
+            gdn_w_q_conv, gdn_w_k_conv, gdn_w_v_conv,
+            gdn_a_log, gdn_dt_bias, gdn_o_norm,
+            gdn_w_o, gdn_w_o_scale, gdn_w_o_scale2,
         )
-        x2 = _run_gdn_moe(
-            x1, ax.dsl.add(l_base, ax.dsl.full((1,), ax.int32, 2), output_dtype=ax.int32),
-            ax.dsl.add(g_base, ax.dsl.full((1,), ax.int32, 2), output_dtype=ax.int32), sa_ocm,
-            gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "lp_p2",
+        qsa_w = (
+            qsa_w_q, qsa_w_q_scale, qsa_w_q_scale2,
+            qsa_w_k, qsa_w_k_scale, qsa_w_k_scale2,
+            qsa_w_v, qsa_w_v_scale, qsa_w_v_scale2,
+            qsa_w_o, qsa_w_o_scale, qsa_w_o_scale2,
+            qsa_w_index_qk, qsa_w_index_qk_scale,
+            qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
         )
-        x3 = _run_qsa_moe(
-            x2, ax.dsl.add(l_base, three_i, output_dtype=ax.int32), blk,
-            *qsa_ctx, qsa_cache, qsa_index_cache, qsa_raw_tail, *hc_w, *qsa_w, *moe_w, core, "lp_p3",
+        moe_w = (
+            moe_route, moe_route_scale, moe_route_scale2,
+            moe_shared_gate,
+            moe_shared_gate_proj, moe_shared_gate_proj_scale, moe_shared_gate_proj_scale2,
+            moe_shared_up_proj, moe_shared_up_proj_scale, moe_shared_up_proj_scale2,
+            moe_shared_down_proj, moe_shared_down_proj_scale, moe_shared_down_proj_scale2,
+            moe_expert_gate_up, moe_expert_gate_up_scale, moe_expert_gate_up_scale2,
+            moe_expert_down, moe_expert_down_scale, moe_expert_down_scale2,
         )
-        return (x3,)
+        qsa_ctx = (pos_ocm, kvl_ocm, cloc_ocm, pages_ocm, qcos_ocm, qsin_ocm, icos_ocm, isin_ocm, cbb_ocm)
 
-    (x_c,) = ax.dsl.range(
-        ax.dsl.zeros((1,), ax.int32),
-        ax.dsl.full((1,), ax.int32, 1),
-        ax.dsl.full((1,), ax.int32, 10),
-        one_i,
-        _block_body,
-        x_c,
-        unroll_factor=1,
-    )
+        # --- Block 0 (Explicit: Layer 0 -> PLE -> Layer 1 -> Layer 2 -> Layer 3) ---
+        l0_i = ax.dsl.full((1,), ax.int32, 0)
+        l1_i = ax.dsl.full((1,), ax.int32, 1)
+        l2_i = ax.dsl.full((1,), ax.int32, 2)
+        l3_i = ax.dsl.full((1,), ax.int32, 3)
 
-    ax.dsl.store(x_c.reshape(1, 1, HIDDEN), r=res_out[:, core : core + 1, :])
-    return res_out
+        x_c, _ = _run_gdn_moe(
+            x_c, l0_i, l0_i, sa_ocm,
+            gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "b0_l0",
+            preloaded_attn_hc=None, next_li=None,
+        )
+        x_c = ple_dec1_bp(
+            x_c, ple_embd, sa_ocm,
+            ple_key, ple_key_scale, ple_value, ple_value_scale,
+            ple_norm_key, ple_norm_query, ple_norm_conv,
+            ple_conv, ple_state, core,
+        )
+        x_c, pf_ha_l2 = _run_gdn_moe(
+            x_c, l1_i, l1_i, sa_ocm,
+            gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "b0_l1",
+            preloaded_attn_hc=None, next_li=l2_i,
+        )
+        x_c, pf_ha_l3 = _run_gdn_moe(
+            x_c, l2_i, l2_i, sa_ocm,
+            gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "b0_l2",
+            preloaded_attn_hc=pf_ha_l2, next_li=l3_i,
+        )
+        x_c, _ = _run_qsa_moe(
+            x_c, l3_i, l0_i,
+            *qsa_ctx, qsa_cache, qsa_index_cache, qsa_raw_tail, *hc_w, *qsa_w, *moe_w, core, "b0_l3",
+            preloaded_attn_hc=pf_ha_l3, next_li=None,
+        )
+
+        # --- Blocks 1..9 (Layers 4..39 in ONE compact dynamic range loop!) ---
+        one_i = ax.dsl.full((1,), ax.int32, 1)
+        two_i = ax.dsl.full((1,), ax.int32, 2)
+        three_i = ax.dsl.full((1,), ax.int32, 3)
+        four_i = ax.dsl.full((1,), ax.int32, 4)
+
+        def _block_body(blk, x_in):
+            l_base = ax.dsl.mul(blk, four_i, output_dtype=ax.int32)
+            g_base = ax.dsl.mul(blk, three_i, output_dtype=ax.int32)
+            li0 = l_base
+            li1 = ax.dsl.add(l_base, one_i, output_dtype=ax.int32)
+            li2 = ax.dsl.add(l_base, two_i, output_dtype=ax.int32)
+            li3 = ax.dsl.add(l_base, three_i, output_dtype=ax.int32)
+
+            x0, pf_ha1 = _run_gdn_moe(
+                x_in, li0, g_base, sa_ocm,
+                gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "lp_p0",
+                preloaded_attn_hc=None, next_li=li1,
+            )
+            x1, pf_ha2 = _run_gdn_moe(
+                x0, li1, ax.dsl.add(g_base, one_i, output_dtype=ax.int32), sa_ocm,
+                gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "lp_p1",
+                preloaded_attn_hc=pf_ha1, next_li=li2,
+            )
+            x2, pf_ha3 = _run_gdn_moe(
+                x1, li2, ax.dsl.add(g_base, two_i, output_dtype=ax.int32), sa_ocm,
+                gdn_state, gdn_conv, *hc_w, *gdn_w, *moe_w, core, "lp_p2",
+                preloaded_attn_hc=pf_ha2, next_li=li3,
+            )
+            x3, _ = _run_qsa_moe(
+                x2, li3, blk,
+                *qsa_ctx, qsa_cache, qsa_index_cache, qsa_raw_tail, *hc_w, *qsa_w, *moe_w, core, "lp_p3",
+                preloaded_attn_hc=pf_ha3, next_li=None,
+            )
+            return (x3,)
+
+        (x_c,) = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32),
+            ax.dsl.full((1,), ax.int32, 1),
+            ax.dsl.full((1,), ax.int32, 10),
+            one_i,
+            _block_body,
+            x_c,
+            unroll_factor=1,
+        )
+
+        ax.dsl.store(x_c.reshape(1, 1, HIDDEN), r=res_out[:, core : core + 1, :])
+        return res_out
+
+    return ax.builder(run_mode="CRUN", enable_cache=False, prefer_older_ocm=prefer_older_ocm)(_dec_loop40_opt_impl)
+
+
+# Backward-compatible module-level symbol
+dec_loop40_opt = build_dec_loop40_opt_kernel(prefer_older_ocm=True)
 
 
 def main() -> int:
+    import hashlib
     import torch
     torch.set_grad_enabled(False)
     from build_q4a35 import make_tensor
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument(
-        "--manifest",
-        type=Path,
-        default=Path("/data/qtang/modelzoo-ax8860/models/Qwen4-35B-A3B-AX8860-llama.cpp/kernels/manifest.json"),
-    )
+    ap.add_argument("--manifest", type=Path, default=_Q4A35_DIR / "manifest.json")
+    ap.add_argument("--qsa-nvfp4", action="store_true", help="Tier-2 NVFP4 qsa_w_{q,k,v,o}")
+    ap.add_argument("--shared-nvfp4", action="store_true", help="Tier-2 NVFP4 moe_shared_{gate,up,down}_proj")
+    ap.add_argument("--hc-nvfp4", action="store_true", help="Tier-3 NVFP4 hc_{attn,ffn}_{down,up}")
+    ap.add_argument("--prefer-older-ocm", type=int, default=1)
     args = ap.parse_args()
 
     ax.init(chip_num=1)
     manifest = json.loads(args.manifest.read_text())["kernels"]["dec_loop40"]
-    descs = {d["name"]: d for d in manifest["in"] + manifest["out"]}
-    sig = inspect.signature(dec_loop40_opt.func)
-    pos_args = []
-    for pname in sig.parameters:
-        assert pname in descs, f"Parameter {pname!r} missing from manifest dec_loop40!"
-        pos_args.append(make_tensor(descs[pname], torch))
+    descs = {d["name"]: dict(d) for d in manifest["in"] + manifest["out"]}
+    if args.qsa_nvfp4:
+        descs["qsa_w_q"] = {"name": "qsa_w_q", "shape": [10, 8192, 1024], "dtype": 15}
+        descs["qsa_w_q_scale"] = {"name": "qsa_w_q_scale", "shape": [10, 8192, 128], "dtype": 11}
+        descs["qsa_w_q_scale2"] = {"name": "qsa_w_q_scale2", "shape": [10, 1], "dtype": 3}
+        descs["qsa_w_k"] = {"name": "qsa_w_k", "shape": [10, 512, 1024], "dtype": 15}
+        descs["qsa_w_k_scale"] = {"name": "qsa_w_k_scale", "shape": [10, 512, 128], "dtype": 11}
+        descs["qsa_w_k_scale2"] = {"name": "qsa_w_k_scale2", "shape": [10, 1], "dtype": 3}
+        descs["qsa_w_v"] = {"name": "qsa_w_v", "shape": [10, 512, 1024], "dtype": 15}
+        descs["qsa_w_v_scale"] = {"name": "qsa_w_v_scale", "shape": [10, 512, 128], "dtype": 11}
+        descs["qsa_w_v_scale2"] = {"name": "qsa_w_v_scale2", "shape": [10, 1], "dtype": 3}
+        descs["qsa_w_o"] = {"name": "qsa_w_o", "shape": [10, 2048, 2048], "dtype": 15}
+        descs["qsa_w_o_scale"] = {"name": "qsa_w_o_scale", "shape": [10, 2048, 256], "dtype": 11}
+        descs["qsa_w_o_scale2"] = {"name": "qsa_w_o_scale2", "shape": [10, 1], "dtype": 3}
+    if args.shared_nvfp4:
+        descs["moe_shared_gate_proj"] = {"name": "moe_shared_gate_proj", "shape": [40, 512, 1024], "dtype": 15}
+        descs["moe_shared_gate_proj_scale"] = {"name": "moe_shared_gate_proj_scale", "shape": [40, 512, 128], "dtype": 11}
+        descs["moe_shared_gate_proj_scale2"] = {"name": "moe_shared_gate_proj_scale2", "shape": [40, 1], "dtype": 3}
+        descs["moe_shared_up_proj"] = {"name": "moe_shared_up_proj", "shape": [40, 512, 1024], "dtype": 15}
+        descs["moe_shared_up_proj_scale"] = {"name": "moe_shared_up_proj_scale", "shape": [40, 512, 128], "dtype": 11}
+        descs["moe_shared_up_proj_scale2"] = {"name": "moe_shared_up_proj_scale2", "shape": [40, 1], "dtype": 3}
+        descs["moe_shared_down_proj"] = {"name": "moe_shared_down_proj", "shape": [40, 2048, 256], "dtype": 15}
+        descs["moe_shared_down_proj_scale"] = {"name": "moe_shared_down_proj_scale", "shape": [40, 2048, 32], "dtype": 11}
+        descs["moe_shared_down_proj_scale2"] = {"name": "moe_shared_down_proj_scale2", "shape": [40, 1], "dtype": 3}
+    if args.hc_nvfp4:
+        descs["hc_attn_down"] = {"name": "hc_attn_down", "shape": [40, 256, 4096], "dtype": 15}
+        descs["hc_attn_down_scale"] = {"name": "hc_attn_down_scale", "shape": [40, 256, 512], "dtype": 11}
+        descs["hc_attn_down_scale2"] = {"name": "hc_attn_down_scale2", "shape": [40, 1], "dtype": 3}
+        descs["hc_attn_up"] = {"name": "hc_attn_up", "shape": [40, 8192, 128], "dtype": 15}
+        descs["hc_attn_up_scale"] = {"name": "hc_attn_up_scale", "shape": [40, 8192, 16], "dtype": 11}
+        descs["hc_attn_up_scale2"] = {"name": "hc_attn_up_scale2", "shape": [40, 1], "dtype": 3}
+        descs["hc_ffn_down"] = {"name": "hc_ffn_down", "shape": [40, 256, 4096], "dtype": 15}
+        descs["hc_ffn_down_scale"] = {"name": "hc_ffn_down_scale", "shape": [40, 256, 512], "dtype": 11}
+        descs["hc_ffn_down_scale2"] = {"name": "hc_ffn_down_scale2", "shape": [40, 1], "dtype": 3}
+        descs["hc_ffn_up"] = {"name": "hc_ffn_up", "shape": [40, 8192, 128], "dtype": 15}
+        descs["hc_ffn_up_scale"] = {"name": "hc_ffn_up_scale", "shape": [40, 8192, 16], "dtype": 11}
+        descs["hc_ffn_up_scale2"] = {"name": "hc_ffn_up_scale2", "shape": [40, 1], "dtype": 3}
 
-    print(f"=== Compiling dec_loop40_opt ({len(pos_args)} IOs, prefetch={_env_flag('OPT_D1_PREFETCH')}, wo_single={_env_flag('OPT_D1_WO_SINGLE')}) ===", flush=True)
+    kernel = build_dec_loop40_opt_kernel(prefer_older_ocm=bool(args.prefer_older_ocm))[4, 4]
+    sig = inspect.signature(kernel.func)
+    pos_args, kw_args = [], {}
+    for pname, param in sig.parameters.items():
+        if pname not in descs:
+            if param.default is inspect.Parameter.empty:
+                raise RuntimeError(f"Parameter {pname!r} missing from manifest dec_loop40!")
+            continue
+        t = make_tensor(descs[pname], torch)
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD) and param.default is inspect.Parameter.empty:
+            pos_args.append(t)
+        else:
+            kw_args[pname] = t
+
+    print(
+        f"=== Compiling dec_loop40_opt (pos={len(pos_args)} kw={len(kw_args)}, qsa_nvfp4={args.qsa_nvfp4}, "
+        f"shared_nvfp4={args.shared_nvfp4}, hc_nvfp4={args.hc_nvfp4}, prefer_older_ocm={bool(args.prefer_older_ocm)}, "
+        f"DISABLE_BF16_NMC={os.environ.get('DISABLE_BF16_NMC', '1')}, prefetch={_env_flag('OPT_D1_PREFETCH')}, "
+        f"wo_single={_env_flag('OPT_D1_WO_SINGLE')}, qsa_wo_pf={_env_flag('OPT_D1_QSA_WO_PF')}) ===",
+        flush=True,
+    )
     t0 = time.monotonic()
-    built = Path(str(dec_loop40_opt[4, 4].compile(*pos_args)))
+    kernel._prepare_context(pos_args, kw_args)
+    kernel._compile_graph()
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(built, args.out)
-    print(f"COMPILED {args.out} ({args.out.stat().st_size:,} bytes) in {time.monotonic() - t0:.1f}s", flush=True)
+    kernel.dump_compiled_axmodel(args.out)
+    md5 = hashlib.md5(args.out.read_bytes()).hexdigest()
+    print(f"COMPILED {args.out} ({args.out.stat().st_size:,} B, md5={md5}) in {time.monotonic() - t0:.1f}s", flush=True)
     return 0
 
 
