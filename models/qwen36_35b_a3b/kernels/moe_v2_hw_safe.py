@@ -805,8 +805,10 @@ def _prefill_routed_experts(
     local_input = x[:, hs] if prefetch_input else load_tile(x[:, hs], banks=banks)
     shared_input = ax.dsl.create_tensor((row_tile, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     activated = ax.dsl.create_tensor((row_tile, intermediate), ax.bf16, ax.MemoryType.SHARED_OCM)
+    epoch_tiles = ((row_tile + 63) // 64) * ((hidden_width + 255) // 256)
+    # Pad each core's SHARED_OCM epoch row to >= 64 bytes (32 BF16) so cores never share a 32B line.
     epoch = ax.dsl.create_tensor(
-        (cores, ((row_tile + 63) // 64) * ((hidden_width + 255) // 256)),
+        (cores, max(32, epoch_tiles)),
         ax.bf16,
         ax.MemoryType.SHARED_OCM,
     )
@@ -906,12 +908,17 @@ def _prefill_routed_experts(
         # all cores' markers into the sentinel row of total so axnn emits a real
         # cross-core GSYNC before the next iteration overwrites shared_input/activated.
         completed = [result[m : m + 1, o : o + 1] for m in range(0, row_tile, 64) for o in range(0, hidden_width, 256)]
-        ax.dsl.concat(*completed, dim=1, r=epoch[core : core + 1])
+        ax.dsl.concat(*completed, dim=1, r=epoch[core : core + 1, :epoch_tiles])
         axd.pub(epoch)
         axd.sub(epoch)
         epoch_zero = ax.dsl.cast(
             ax.dsl.clip(
-                ax.dsl.sum(epoch.reshape(-1), dim=0, keepdim=True, output_dtype=ax.fp32),
+                ax.dsl.sum(
+                    ax.dsl.sum(epoch[:, :epoch_tiles], dim=1, output_dtype=ax.fp32),
+                    dim=0,
+                    keepdim=True,
+                    output_dtype=ax.fp32,
+                ),
                 min=0.0,
                 max=0.0,
             ),
@@ -1180,7 +1187,7 @@ def _prefill_moe(
     normed = ax.dsl.create_tensor((row_tile, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     router = ax.dsl.create_tensor((row_tile, experts), router_dtype, ax.MemoryType.SHARED_OCM)
     prep_epoch = (
-        ax.dsl.create_tensor((cores, 2), ax.bf16, ax.MemoryType.SHARED_OCM)
+        ax.dsl.create_tensor((cores, 32), ax.bf16, ax.MemoryType.SHARED_OCM)
         if not single_verify_tile
         else None
     )
@@ -1407,13 +1414,18 @@ def _prefill_moe(
                 result[-1:, -1:],
                 values[-1:, -1:],
                 dim=1,
-                r=prep_epoch[core : core + 1],
+                r=prep_epoch[core : core + 1, :2],
             )
             axd.pub(prep_epoch)
             axd.sub(prep_epoch)
             prep_zero = ax.dsl.cast(
                 ax.dsl.clip(
-                    ax.dsl.sum(prep_epoch.reshape(-1), dim=0, keepdim=True, output_dtype=ax.fp32),
+                    ax.dsl.sum(
+                        ax.dsl.sum(prep_epoch[:, :2], dim=1, output_dtype=ax.fp32),
+                        dim=0,
+                        keepdim=True,
+                        output_dtype=ax.fp32,
+                    ),
                     min=0.0,
                     max=0.0,
                 ),

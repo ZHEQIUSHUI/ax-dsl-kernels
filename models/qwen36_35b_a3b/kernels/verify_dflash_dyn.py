@@ -938,7 +938,7 @@ def _verify_dyn_core(
     # dflash_taps[:, :, owned]; publishing & summing taps_sync in this post-loop block forces
     # axnn to emit a real cross-core GSYNC and gates do_fc_ocm before _run_fc loads dflash_taps.
     ax.dsl.move(x[:, owned], r=output[:, owned])
-    taps_sync = ax.dsl.create_tensor((cores, 1), ax.int32, ax.MemoryType.SHARED_OCM, name="vd_taps_sync")
+    taps_sync = ax.dsl.create_tensor((cores, 8), ax.int32, ax.MemoryType.SHARED_OCM, name="vd_taps_sync")
     out_done = ax.dsl.clip(
         ax.dsl.cast(
             ax.dsl.clip(ax.dsl.load(output[0:1, core * width : core * width + 1]), min=0.0, max=0.0),
@@ -947,11 +947,11 @@ def _verify_dyn_core(
         min=0,
         max=0,
     )
-    ax.dsl.move(out_done, r=taps_sync[core : core + 1])
+    ax.dsl.move(out_done, r=taps_sync[core : core + 1, :1])
     axd.pub(taps_sync)
     axd.sub(taps_sync)
     sync_zero = ax.dsl.clip(
-        ax.dsl.sum(taps_sync.reshape(-1), dim=0, keepdim=True, output_dtype=ax.int32),
+        ax.dsl.sum(taps_sync[:, :1], dim=0, keepdim=True, output_dtype=ax.int32).reshape(1),
         min=0,
         max=0,
     )
