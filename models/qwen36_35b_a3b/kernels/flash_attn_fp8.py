@@ -953,15 +953,23 @@ def paged_flash_attention(
             )
         )
 
-    packed_attention_workspaces = []
-    for local_q_head in range(q_head_count):
-        packed_attention_workspaces.append(
-            ax.dsl.create_tensor(
-                (query_len, 1 + _KV_PAGE_SIZE + 1),
-                dtype=q.dtype,
-                name=f"paged_attn_state_scores_h{local_q_head}",
-            )
+    if query_len >= 256:
+        shared_ws = ax.dsl.create_tensor(
+            (query_len, 1 + _KV_PAGE_SIZE + 1),
+            dtype=q.dtype,
+            name="paged_attn_state_scores_shared",
         )
+        packed_attention_workspaces = [shared_ws] * q_head_count
+    else:
+        packed_attention_workspaces = []
+        for local_q_head in range(q_head_count):
+            packed_attention_workspaces.append(
+                ax.dsl.create_tensor(
+                    (query_len, 1 + _KV_PAGE_SIZE + 1),
+                    dtype=q.dtype,
+                    name=f"paged_attn_state_scores_h{local_q_head}",
+                )
+            )
 
     def page_loop_body(
         page_index,
@@ -1024,7 +1032,6 @@ def paged_flash_attention(
         unroll_factor=_PAGE_UNROLL_FACTOR,
     )
     final_states = loop_results[-3 * q_head_count :]
-    attention = ax.dsl.create_tensor((query_len, q_head_count * head_dim), dtype=q.dtype, name="prefill_attention")
     for local_q_head in range(q_head_count):
         local_kv_head = local_q_head // kv_repeat
         max_state, normalizer, accumulator = final_states[local_q_head * 3 : local_q_head * 3 + 3]
@@ -1038,6 +1045,9 @@ def paged_flash_attention(
             packed_attention_workspaces[local_q_head][:, : 1 + query_len],
             active_mask,
         )
+    attention = ax.dsl.create_tensor((query_len, q_head_count * head_dim), dtype=q.dtype, name="prefill_attention")
+    for local_q_head in range(q_head_count):
+        _, normalizer, accumulator = final_states[local_q_head * 3 : local_q_head * 3 + 3]
         target = attention[:, local_q_head * head_dim : (local_q_head + 1) * head_dim].reshape(1, query_len, head_dim)
         ax.dsl.div(accumulator, normalizer.reshape(1, query_len, 1), r=target)
 
