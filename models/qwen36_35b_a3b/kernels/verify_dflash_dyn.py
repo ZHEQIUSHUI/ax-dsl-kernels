@@ -108,7 +108,11 @@ def _gdn_verify_slot_body(
     one = ax.dsl.full((1,), ax.int32, 1)
 
     has_prev = ax.dsl.clip(nprev_s, min=0, max=1)
-    prev_row = ax.dsl.sub(ax.dsl.maximum(nprev_s, one), one, output_dtype=ax.int32)
+    max_prev = ax.dsl.full((1,), ax.int32, slot_tokens - 1)
+    prev_row = ax.dsl.minimum(
+        ax.dsl.sub(ax.dsl.maximum(nprev_s, one), one, output_dtype=ax.int32),
+        max_prev,
+    )
 
     snap_contig = len(cq_out.shape) == 2
     cq_slice = cq_out[:, slice_key] if snap_contig else cq_out[:, :, slice_key]
@@ -668,11 +672,8 @@ def _flash_attn_verify_dyn_impl(
     q = ax.dsl.create_tensor(projected_q.shape, dtype=ax.bf16, name="vd_q")
     rope_impl(normalized_q, rope_cos, rope_sin, r=q, rotary_dim=rotary_dim, banks=banks)
 
-    if not shared_kv_projection or pair_rank == 0:
-        store_paged_kv(k, kv_all, cache_loc_blk, 0, kv_head_start, banks=banks)
-        store_paged_kv(v, kv_all, cache_loc_blk, 1, kv_head_start, banks=banks)
-
     use_split_kv = shared_kv_projection and slot_tokens <= 16 and os.environ.get("AX_VERIFY_SPLIT_KV", "1") != "0"
+    as_ocm = load_tile(active_slots) if active_slots is not None else None
     if active_slots is None:
         slot_attns = []
         for s in range(num_slots):
@@ -700,7 +701,6 @@ def _flash_attn_verify_dyn_impl(
     else:
         zero_i = ax.dsl.zeros((1,), ax.int32)
         one_i = ax.dsl.full((1,), ax.int32, 1)
-        as_ocm = load_tile(active_slots)
         q_s8 = q.reshape(num_slots, slot_tokens, q_heads_per_core, head_dim)
         k_s8 = k.reshape(num_slots, slot_tokens, kv_heads_per_core, head_dim)
         v_s8 = v.reshape(num_slots, slot_tokens, kv_heads_per_core, head_dim)
@@ -733,6 +733,26 @@ def _flash_attn_verify_dyn_impl(
             ax.dsl.zeros((1,), ax.int32), zero_i, as_ocm, one_i, _attn_slot_body, att_init, unroll_factor=1
         )
         local_attention_heads = att_all.reshape(query_len, q_heads_per_core * head_dim)
+
+    # Store new K/V AFTER reading history (eliminates concurrent partial-page R/W race with pair_rank == 1!)
+    # and restrict scatter to active_slots * slot_tokens so inactive slots never overwrite KV pages.
+    if not shared_kv_projection or pair_rank == 0:
+        attn_done_zero = ax.dsl.clip(
+            ax.dsl.cast(
+                ax.dsl.clip(local_attention_heads[0:1, 0:1], min=0.0, max=0.0),
+                dtype=ax.int32,
+            ),
+            min=0,
+            max=0,
+        )
+        cache_loc_ordered = ax.dsl.add(cache_loc_blk, attn_done_zero, output_dtype=ax.int32)
+        kv_valid_tokens = (
+            ax.dsl.mul(as_ocm, ax.dsl.full((1,), ax.int32, slot_tokens), output_dtype=ax.int32)
+            if as_ocm is not None
+            else None
+        )
+        store_paged_kv(k, kv_all, cache_loc_ordered, 0, kv_head_start, banks=banks, valid_tokens=kv_valid_tokens)
+        store_paged_kv(v, kv_all, cache_loc_ordered, 1, kv_head_start, banks=banks, valid_tokens=kv_valid_tokens)
 
     if gate is not None:
         gate = ax.dsl.sigmoid(gate, output_dtype=x.dtype).reshape(query_len, q_heads_per_core * head_dim)
@@ -913,15 +933,30 @@ def _verify_dyn_core(
 
     ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, stop_blk, one, _block_body, zero, unroll_factor=1)
 
-    # Final output copy + fused on-chip DFlash FC projection (guarded by do_fc).
-    # Load do_fc AFTER the 40-layer loop so its scalar OCM slot cannot be clobbered across blocks!
+    # Final output copy + real 4-core GSYNC before fused on-chip DFlash FC projection.
+    # _block_body's WHILE-exit WAIT_FOR_EU drains each core's DDR select_scatter writes to
+    # dflash_taps[:, :, owned]; publishing & summing taps_sync in this post-loop block forces
+    # axnn to emit a real cross-core GSYNC and gates do_fc_ocm before _run_fc loads dflash_taps.
     ax.dsl.move(x[:, owned], r=output[:, owned])
-    axd.pub(output)
-    axd.sub(output)
-    axd.pub(dflash_taps)
-    axd.sub(dflash_taps)
+    taps_sync = ax.dsl.create_tensor((cores, 1), ax.int32, ax.MemoryType.SHARED_OCM, name="vd_taps_sync")
+    out_done = ax.dsl.clip(
+        ax.dsl.cast(
+            ax.dsl.clip(ax.dsl.load(output[0:1, core * width : core * width + 1]), min=0.0, max=0.0),
+            dtype=ax.int32,
+        ),
+        min=0,
+        max=0,
+    )
+    ax.dsl.move(out_done, r=taps_sync[core : core + 1])
+    axd.pub(taps_sync)
+    axd.sub(taps_sync)
+    sync_zero = ax.dsl.clip(
+        ax.dsl.sum(taps_sync.reshape(-1), dim=0, keepdim=True, output_dtype=ax.int32),
+        min=0,
+        max=0,
+    )
 
-    do_fc_ocm = ax.dsl.clip(ax.dsl.load(do_fc), min=0, max=1)
+    do_fc_ocm = ax.dsl.clip(ax.dsl.add(ax.dsl.load(do_fc), sync_zero, output_dtype=ax.int32), min=0, max=1)
     z_fc = ax.dsl.zeros((1,), ax.int32)
     o_fc = ax.dsl.full((1,), ax.int32, 1)
 
