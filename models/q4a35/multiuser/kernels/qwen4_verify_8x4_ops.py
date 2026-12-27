@@ -63,6 +63,7 @@ from qwen4_verify8_ops import (
     _depthwise_conv4_silu_local,
     _mm_mxfp8,
     _mm_nvfp4,
+    _mm_q,
     apply_partial_rope_neox,
     hc_read_bp,
     hc_read_bp_prefetch,
@@ -449,6 +450,10 @@ def qsa_8x4_layer(
     core,
     tag,
     prefetched=None,
+    w_q_s2=None,
+    w_k_s2=None,
+    w_v_s2=None,
+    w_o_s2=None,
 ):
     """Slot-Parallel QSA for Verify 8x4: Core c owns slots {c, c+4} across ALL 16 Q heads!"""
     rows = ROWS_8X4
@@ -472,21 +477,24 @@ def qsa_8x4_layer(
     quarter_f = ax.dsl.full((1,), ax.fp32, 0.25)
     neg_inf = ax.dsl.full((1,), ax.fp32, MASK_NEG_INF)
     scale_f = ax.dsl.full((1,), ax.fp32, QSA_D ** -0.5)
-    idx_scale = ax.dsl.full((1,), ax.fp32, QSA_IDX_D ** -0.5)
     thresh_f = ax.dsl.full((1,), ax.fp32, 1.0e20)
 
     q_cos_3d = q_cos.reshape(rows, 1, QSA_ROTARY // 2)
     q_sin_3d = q_sin.reshape(rows, 1, QSA_ROTARY // 2)
 
     # 1) Shared Q + Gate across ALL 32 rows ONCE
+    if prefetched is not None and len(prefetched) == 3:
+        wq_s2 = prefetched[2]
+    else:
+        wq_s2 = ld_dyn0(w_q_s2, qsa_idx) if w_q_s2 is not None else None
     qg_tiles = []
     for t_oc in range(2):
         sl = slice(core * 2048 + t_oc * 1024, core * 2048 + (t_oc + 1) * 1024)
         if t_oc == 0 and prefetched is not None:
-            wq0, wqs0 = prefetched
-            qg_tiles.append(_mm_mxfp8(x_mixed, wq0, wqs0, out_dtype=ax.bf16))
+            wq0, wqs0 = prefetched[0], prefetched[1]
+            qg_tiles.append(_mm_q(x_mixed, wq0, wqs0, wq_s2, out_dtype=ax.bf16))
         else:
-            qg_tiles.append(_mm_mxfp8(x_mixed, ld_dyn0(w_q[:, sl, :], qsa_idx), ld_dyn0(w_q_s[:, sl, :], qsa_idx), out_dtype=ax.bf16))
+            qg_tiles.append(_mm_q(x_mixed, ld_dyn0(w_q[:, sl, :], qsa_idx), ld_dyn0(w_q_s[:, sl, :], qsa_idx), wq_s2, out_dtype=ax.bf16))
     qg_loc = ax.dsl.concat(qg_tiles[0], qg_tiles[1], dim=-1).reshape(rows, QSA_HQ_PER_CORE, 2, QSA_D)
     q_raw = qg_loc[:, :, 0:1, :].reshape(rows, QSA_HQ_PER_CORE, QSA_D)
     gate_raw = ax.dsl.create_tensor((rows, QSA_HQ_PER_CORE, QSA_D), ax.bf16)
@@ -496,12 +504,14 @@ def qsa_8x4_layer(
     q_rot = apply_partial_rope_neox(rmsnorm_fp32(q_raw, qn_g, eps=1e-6, out_dtype=ax.bf16), q_cos_3d, q_sin_3d).reshape(S_MAX_8X4, T_8X4, QSA_HQ_PER_CORE, QSA_D)
 
     # 2) Shared K & V across ALL 32 rows ONCE
+    wk_s2 = ld_dyn0(w_k_s2, qsa_idx) if w_k_s2 is not None else None
+    wv_s2 = ld_dyn0(w_v_s2, qsa_idx) if w_v_s2 is not None else None
     kn_g = ax.dsl.add(ld_dyn0(k_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, 1, QSA_D)
     k_cur = apply_partial_rope_neox(
-        rmsnorm_fp32(_mm_mxfp8(x_mixed, ld_dyn0(w_k[:, kv_sl, :], qsa_idx), ld_dyn0(w_k_s[:, kv_sl, :], qsa_idx), out_dtype=ax.bf16).reshape(rows, 1, QSA_D), kn_g, eps=1e-6, out_dtype=ax.bf16),
+        rmsnorm_fp32(_mm_q(x_mixed, ld_dyn0(w_k[:, kv_sl, :], qsa_idx), ld_dyn0(w_k_s[:, kv_sl, :], qsa_idx), wk_s2, out_dtype=ax.bf16).reshape(rows, 1, QSA_D), kn_g, eps=1e-6, out_dtype=ax.bf16),
         q_cos_3d, q_sin_3d,
     ).reshape(S_MAX_8X4, T_8X4, QSA_D)
-    v_cur = _mm_mxfp8(x_mixed, ld_dyn0(w_v[:, kv_sl, :], qsa_idx), ld_dyn0(w_v_s[:, kv_sl, :], qsa_idx), out_dtype=ax.bf16).reshape(S_MAX_8X4, T_8X4, QSA_D)
+    v_cur = _mm_q(x_mixed, ld_dyn0(w_v[:, kv_sl, :], qsa_idx), ld_dyn0(w_v_s[:, kv_sl, :], qsa_idx), wv_s2, out_dtype=ax.bf16).reshape(S_MAX_8X4, T_8X4, QSA_D)
 
     # 3) Parallel Indexer Q (Core 0) & K (Core 1) + SHARED_OCM exchange
     q_sh = ax.dsl.create_tensor((S_MAX_8X4, T_8X4, QSA_HQ, QSA_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"qsa_8x4_sp_q_{tag}")
@@ -660,8 +670,8 @@ def qsa_8x4_layer(
             p_ids = ax.dsl.minimum(ax.dsl.add(p_base, p_lanes_w, output_dtype=ax.int32), max_p)
             phys_slots = ax.dsl.index_select(layer_pages_s, p_ids, dim=0)
             k_win = ax.dsl.index_select(qsa_index_cache, phys_slots, dim=0).reshape(win_blocks, QSA_IDX_D)
-            raw_s = ax.dsl.mul(ax.dsl.matmul(iq_s, k_win, transposed=True, output_dtype=ax.fp32), idx_scale, output_dtype=ax.fp32)
-            w_sc = ax.dsl.sum(ax.dsl.maximum(raw_s, ax.dsl.zeros((1,), ax.fp32), output_dtype=ax.fp32).reshape(T_8X4, QSA_IDX_H, win_blocks), dim=1, keepdim=False, output_dtype=ax.fp32)
+            raw_s = ax.dsl.matmul(iq_s, k_win, transposed=True, output_dtype=ax.fp32)
+            w_sc = ax.dsl.lut_relu_sum(raw_s.reshape(T_8X4, QSA_IDX_H, win_blocks), shift=11)
             b_base = ax.dsl.mul(w_idx, win_b_i, output_dtype=ax.int32)
             b_gids = ax.dsl.add(b_base, b_lanes_w, output_dtype=ax.int32)
             b_valid = ax.dsl.clip(ax.dsl.sub(hist_blocks, b_gids, output_dtype=ax.int32), min=0, max=1)
@@ -790,13 +800,25 @@ def qsa_8x4_layer(
     ax.dsl.move(att_sy[:, :, qh_sl, :], r=att_loc)
     gated = ax.dsl.mul(att_loc.reshape(rows, QSA_HQ_PER_CORE, QSA_D), sigmoid_exp(gate_raw, dtype=ax.bf16), output_dtype=ax.bf16).reshape(rows, 1024)
 
+    wo_s2 = ld_dyn0(w_o_s2, qsa_idx) if w_o_s2 is not None else None
+    wo_grp = 16 if wo_s2 is not None else 32
     wo_ic_sl = slice(core * 1024, (core + 1) * 1024)
-    wos_ic_sl = slice(core * 32, (core + 1) * 32)
-    wo_tiles = []
-    for t_oc in range(2):
-        oc_sl = slice(t_oc * 1024, (t_oc + 1) * 1024)
-        wo_tiles.append(_mm_mxfp8(gated, ld_dyn0(w_o[:, oc_sl, wo_ic_sl], qsa_idx), ld_dyn0(w_o_s[:, oc_sl, wos_ic_sl], qsa_idx), out_dtype=ax.fp32))
-    wo_c = ax.dsl.concat(wo_tiles[0], wo_tiles[1], dim=-1)
+    wos_ic_sl = slice(core * (1024 // wo_grp), (core + 1) * (1024 // wo_grp))
+    wo_single = (wo_s2 is not None) and (os.environ.get("AXDSL_QSA_WO_SINGLE", "1") != "0")
+    if wo_single:
+        wo_c = _mm_nvfp4(
+            gated,
+            ld_dyn0(w_o[:, :, wo_ic_sl], qsa_idx),
+            ld_dyn0(w_o_s[:, :, wos_ic_sl], qsa_idx),
+            wo_s2,
+            out_dtype=ax.fp32,
+        )
+    else:
+        wo_tiles = []
+        for t_oc in range(2):
+            oc_sl = slice(t_oc * 1024, (t_oc + 1) * 1024)
+            wo_tiles.append(_mm_q(gated, ld_dyn0(w_o[:, oc_sl, wo_ic_sl], qsa_idx), ld_dyn0(w_o_s[:, oc_sl, wos_ic_sl], qsa_idx), wo_s2, out_dtype=ax.fp32))
+        wo_c = ax.dsl.concat(wo_tiles[0], wo_tiles[1], dim=-1)
 
     wo_sh = ax.dsl.create_tensor((CORES, rows, HIDDEN), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"qsa_8x4_sp_o_{tag}")
     ax.dsl.move(wo_c.reshape(1, rows, HIDDEN), r=wo_sh[core : core + 1, :, :])

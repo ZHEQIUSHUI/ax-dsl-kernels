@@ -40,6 +40,7 @@ def _run_gdn_moe_b8(
     gdn_state_pool, gdn_conv_pool,
     hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
     hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
+    hc_attn_down_s2, hc_attn_up_s2, hc_ffn_down_s2, hc_ffn_up_s2,
     gdn_w_q, gdn_w_q_s, gdn_w_q_s2,
     gdn_w_k, gdn_w_k_s, gdn_w_k_s2,
     gdn_w_v, gdn_w_v_s, gdn_w_v_s2,
@@ -51,6 +52,7 @@ def _run_gdn_moe_b8(
     moe_route, moe_route_s, moe_route_s2,
     moe_shared_gate,
     moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
+    moe_sh_gp_s2, moe_sh_up_s2, moe_sh_dn_s2,
     moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
@@ -76,13 +78,16 @@ def _run_gdn_moe_b8(
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
             ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_gp_s2, li) if moe_sh_gp_s2 is not None else None,
             ld_dyn0(moe_sh_up[:, sh_sl, :], li),
             ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up_s2, li) if moe_sh_up_s2 is not None else None,
         )
 
     mixed_a, w_inj_a, pf_g = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         li, core, f"{tag}_ha", rows=B_MAX, prefetch_fn=_pf_gdn if use_pf else None,
+        w_down_s2_bank=hc_attn_down_s2, w_up_s2_bank=hc_attn_up_s2,
     )
     attn_out = gdn_batch8_layer(
         mixed_a, gi, active_slots, slot_ids, state_active_f,
@@ -102,6 +107,7 @@ def _run_gdn_moe_b8(
     mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=B_MAX, prefetch_fn=_pf_moe if use_pf else None,
+        w_down_s2_bank=hc_ffn_down_s2, w_up_s2_bank=hc_ffn_up_s2,
     )
     ffn_out = moe_batch8_layer(
         mixed_f, li, active_slots,
@@ -111,6 +117,7 @@ def _run_gdn_moe_b8(
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
         core, f"{tag}_moe", rows=B_MAX, prefetched=pf_m,
+        w_sh_gp_s2=moe_sh_gp_s2, w_sh_up_s2=moe_sh_up_s2, w_sh_dn_s2=moe_sh_dn_s2,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f)
 
@@ -122,12 +129,15 @@ def _run_qsa_moe_b8(
     qsa_cache, qsa_index_cache, qsa_raw_tail,
     hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
     hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
+    hc_attn_down_s2, hc_attn_up_s2, hc_ffn_down_s2, hc_ffn_up_s2,
     qsa_w_q, qsa_w_q_s, qsa_w_k, qsa_w_k_s, qsa_w_v, qsa_w_v_s, qsa_w_o, qsa_w_o_s,
+    qsa_w_q_s2, qsa_w_k_s2, qsa_w_v_s2, qsa_w_o_s2,
     qsa_w_index_qk, qsa_w_index_qk_s,
     qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
     moe_route, moe_route_s, moe_route_s2,
     moe_shared_gate,
     moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
+    moe_sh_gp_s2, moe_sh_up_s2, moe_sh_dn_s2,
     moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
@@ -139,20 +149,27 @@ def _run_qsa_moe_b8(
     sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
 
     def _pf_qsa():
-        return (ld_dyn0(qsa_w_q[:, sl0, :], qi), ld_dyn0(qsa_w_q_s[:, sl0, :], qi))
+        return (
+            ld_dyn0(qsa_w_q[:, sl0, :], qi),
+            ld_dyn0(qsa_w_q_s[:, sl0, :], qi),
+            ld_dyn0(qsa_w_q_s2, qi) if qsa_w_q_s2 is not None else None,
+        )
 
     def _pf_moe():
         return (
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
             ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_gp_s2, li) if moe_sh_gp_s2 is not None else None,
             ld_dyn0(moe_sh_up[:, sh_sl, :], li),
             ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up_s2, li) if moe_sh_up_s2 is not None else None,
         )
 
     mixed_a, w_inj_a, pf_q = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         li, core, f"{tag}_ha", rows=B_MAX, prefetch_fn=_pf_qsa if use_pf else None,
+        w_down_s2_bank=hc_attn_down_s2, w_up_s2_bank=hc_attn_up_s2,
     )
     attn_out = qsa_batch8_layer(
         mixed_a, qi, active_slots,
@@ -163,12 +180,14 @@ def _run_qsa_moe_b8(
         qsa_w_index_qk, qsa_w_index_qk_s,
         qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
         core, f"{tag}_qsa", prefetched=pf_q,
+        w_q_s2=qsa_w_q_s2, w_k_s2=qsa_w_k_s2, w_v_s2=qsa_w_v_s2, w_o_s2=qsa_w_o_s2,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
     mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=B_MAX, prefetch_fn=_pf_moe if use_pf else None,
+        w_down_s2_bank=hc_ffn_down_s2, w_up_s2_bank=hc_ffn_up_s2,
     )
     ffn_out = moe_batch8_layer(
         mixed_f, li, active_slots,
@@ -178,11 +197,12 @@ def _run_qsa_moe_b8(
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
         core, f"{tag}_moe", rows=B_MAX, prefetched=pf_m,
+        w_sh_gp_s2=moe_sh_gp_s2, w_sh_up_s2=moe_sh_up_s2, w_sh_dn_s2=moe_sh_dn_s2,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f)
 
 
-@ax.builder(run_mode="CRUN")
+@ax.builder(run_mode="CRUN", enable_cache=False, prefer_older_ocm=True)
 def dec_loop40_batch8(
     # --- Runtime dynamic inputs ---
     tok_embd_in,       # [8, 2048] BF16
@@ -235,6 +255,13 @@ def dec_loop40_batch8(
     argmax_ids_out,    # [8] INT32
     argmax_vals_out,   # [8] FP32
     h_final_out,       # [8, 2048] BF16
+    *,
+    # --- Optional NVFP4 scale2 banks (exact df2_canonical_bank_name IO names; omitted when None) ---
+    hc_attn_down_s2=None, hc_attn_up_s2=None,
+    hc_ffn_down_s2=None, hc_ffn_up_s2=None,
+    final_hc_down_s2=None, final_hc_up_s2=None,
+    qsa_w_q_s2=None, qsa_w_k_s2=None, qsa_w_v_s2=None, qsa_w_o_s2=None,
+    moe_sh_gp_s2=None, moe_sh_up_s2=None, moe_sh_dn_s2=None,
 ):
     core = ax.program_id(0)
     col_sl = slice(core * (HIDDEN // CORES), (core + 1) * (HIDDEN // CORES))
@@ -257,6 +284,7 @@ def dec_loop40_batch8(
     common_weights = (
         hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
+        hc_attn_down_s2, hc_attn_up_s2, hc_ffn_down_s2, hc_ffn_up_s2,
     )
     gdn_weights = (
         gdn_w_q, gdn_w_q_s, gdn_w_q_s2,
@@ -270,6 +298,7 @@ def dec_loop40_batch8(
     )
     qsa_weights = (
         qsa_w_q, qsa_w_q_s, qsa_w_k, qsa_w_k_s, qsa_w_v, qsa_w_v_s, qsa_w_o, qsa_w_o_s,
+        qsa_w_q_s2, qsa_w_k_s2, qsa_w_v_s2, qsa_w_o_s2,
         qsa_w_index_qk, qsa_w_index_qk_s,
         qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
     )
@@ -277,6 +306,7 @@ def dec_loop40_batch8(
         moe_route, moe_route_s, moe_route_s2,
         moe_shared_gate,
         moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
+        moe_sh_gp_s2, moe_sh_up_s2, moe_sh_dn_s2,
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     )
@@ -357,6 +387,7 @@ def dec_loop40_batch8(
     h_final, _ = hc_read_bp(
         x_c, final_hc_norm, final_hc_down, final_hc_down_s, final_hc_up, final_hc_up_s, None,
         None, core, "fin", rows=B_MAX,
+        w_down_s2_bank=final_hc_down_s2, w_up_s2_bank=final_hc_up_s2,
     )
     ax.dsl.store(h_final[:, col_sl], r=h_final_out[:, col_sl])
 

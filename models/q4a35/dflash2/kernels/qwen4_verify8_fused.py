@@ -41,6 +41,7 @@ def _run_gdn_moe_layer(
     out_k_bank, out_u_bank, out_g_bank, out_conv_bank,
     hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
     hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
+    hc_attn_down_s2, hc_attn_up_s2, hc_ffn_down_s2, hc_ffn_up_s2,
     gdn_w_q, gdn_w_q_s, gdn_w_q_s2,
     gdn_w_k, gdn_w_k_s, gdn_w_k_s2,
     gdn_w_v, gdn_w_v_s, gdn_w_v_s2,
@@ -52,6 +53,7 @@ def _run_gdn_moe_layer(
     moe_route, moe_route_s, moe_route_s2,
     moe_shared_gate,
     moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
+    moe_sh_gp_s2, moe_sh_up_s2, moe_sh_dn_s2,
     moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
@@ -78,8 +80,10 @@ def _run_gdn_moe_layer(
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
             ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_gp_s2, li) if moe_sh_gp_s2 is not None else None,
             ld_dyn0(moe_sh_up[:, sh_sl, :], li),
             ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up_s2, li) if moe_sh_up_s2 is not None else None,
         )
 
     # Guard against live-prefetch OCM spill across if_op(_do_tap) (which loads 2.0 MB fc_bank)
@@ -87,6 +91,7 @@ def _run_gdn_moe_layer(
     mixed_a, w_inj_a, pf_g = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         li, core, f"{tag}_ha", rows=T, prefetch_fn=_pf_gdn if do_gdn_pf else None,
+        w_down_s2_bank=hc_attn_down_s2, w_up_s2_bank=hc_attn_up_s2,
     )
     # Optional on-chip 5-layer tap + fc.weight projection on blocks 5..9 (layers 20,24,28,32,36)
     if tap_fc_w is not None and tap_blk is not None and ctx_acc_c is not None:
@@ -129,6 +134,7 @@ def _run_gdn_moe_layer(
     mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=T, prefetch_fn=_pf_moe if use_pf else None,
+        w_down_s2_bank=hc_ffn_down_s2, w_up_s2_bank=hc_ffn_up_s2,
     )
     ffn_out = moe_verify8_layer(
         mixed_f, li, verify_rows,
@@ -138,6 +144,7 @@ def _run_gdn_moe_layer(
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
         core, f"{tag}_moe", rows=T, prefetched=pf_m,
+        w_sh_gp_s2=moe_sh_gp_s2, w_sh_up_s2=moe_sh_up_s2, w_sh_dn_s2=moe_sh_dn_s2,
     )
     x_c = hc_write_bp(x_c, ffn_out, w_inj_f)
     return x_c, ctx_acc_c
@@ -150,12 +157,15 @@ def _run_qsa_moe_layer(
     qsa_cache, qsa_index_cache, qsa_raw_tail, qsa_tail_rows_out,
     hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
     hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
+    hc_attn_down_s2, hc_attn_up_s2, hc_ffn_down_s2, hc_ffn_up_s2,
     qsa_w_q, qsa_w_q_s, qsa_w_k, qsa_w_k_s, qsa_w_v, qsa_w_v_s, qsa_w_o, qsa_w_o_s,
+    qsa_w_q_s2, qsa_w_k_s2, qsa_w_v_s2, qsa_w_o_s2,
     qsa_w_index_qk, qsa_w_index_qk_s,
     qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
     moe_route, moe_route_s, moe_route_s2,
     moe_shared_gate,
     moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
+    moe_sh_gp_s2, moe_sh_up_s2, moe_sh_dn_s2,
     moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
@@ -167,20 +177,27 @@ def _run_qsa_moe_layer(
     sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
 
     def _pf_qsa():
-        return (ld_dyn0(qsa_w_q[:, sl0, :], qi), ld_dyn0(qsa_w_q_s[:, sl0, :], qi))
+        return (
+            ld_dyn0(qsa_w_q[:, sl0, :], qi),
+            ld_dyn0(qsa_w_q_s[:, sl0, :], qi),
+            ld_dyn0(qsa_w_q_s2, qi) if qsa_w_q_s2 is not None else None,
+        )
 
     def _pf_moe():
         return (
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
             ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_gp_s2, li) if moe_sh_gp_s2 is not None else None,
             ld_dyn0(moe_sh_up[:, sh_sl, :], li),
             ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up_s2, li) if moe_sh_up_s2 is not None else None,
         )
 
     mixed_a, w_inj_a, pf_q = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         li, core, f"{tag}_ha", rows=T, prefetch_fn=_pf_qsa if use_pf else None,
+        w_down_s2_bank=hc_attn_down_s2, w_up_s2_bank=hc_attn_up_s2,
     )
     attn_out = qsa_verify8_layer(
         mixed_a, qi, positions, kv_length, verify_rows, cache_location, pages,
@@ -190,12 +207,14 @@ def _run_qsa_moe_layer(
         qsa_w_index_qk, qsa_w_index_qk_s,
         qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
         core, f"{tag}_qsa", rows=T, prefetched=pf_q,
+        w_q_s2=qsa_w_q_s2, w_k_s2=qsa_w_k_s2, w_v_s2=qsa_w_v_s2, w_o_s2=qsa_w_o_s2,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
     mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=T, prefetch_fn=_pf_moe if use_pf else None,
+        w_down_s2_bank=hc_ffn_down_s2, w_up_s2_bank=hc_ffn_up_s2,
     )
     ffn_out = moe_verify8_layer(
         mixed_f, li, verify_rows,
@@ -205,11 +224,12 @@ def _run_qsa_moe_layer(
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
         core, f"{tag}_moe", rows=T, prefetched=pf_m,
+        w_sh_gp_s2=moe_sh_gp_s2, w_sh_up_s2=moe_sh_up_s2, w_sh_dn_s2=moe_sh_dn_s2,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f)
 
 
-@ax.builder(run_mode="CRUN")
+@ax.builder(run_mode="CRUN", enable_cache=False, prefer_older_ocm=True)
 def qwen4_verify8_fused(
     # --- Runtime dynamic inputs ---
     tok_embd_in,       # [8, 2048] BF16
@@ -276,6 +296,13 @@ def qwen4_verify8_fused(
     out_u_bank,        # [30, 32, 8, 128] FP32
     out_g_bank,        # [30, 32, 8] FP32
     out_conv_bank,     # [30, 8, 8192] BF16
+    *,
+    # --- Optional NVFP4 scale2 banks (exact df2_canonical_bank_name IO names; omitted when None) ---
+    hc_attn_down_s2=None, hc_attn_up_s2=None,
+    hc_ffn_down_s2=None, hc_ffn_up_s2=None,
+    final_hc_down_s2=None, final_hc_up_s2=None,
+    qsa_w_q_s2=None, qsa_w_k_s2=None, qsa_w_v_s2=None, qsa_w_o_s2=None,
+    moe_sh_gp_s2=None, moe_sh_up_s2=None, moe_sh_dn_s2=None,
 ):
     core = ax.program_id(0)
     col_sl = slice(core * (HIDDEN // CORES), (core + 1) * (HIDDEN // CORES))
@@ -301,6 +328,7 @@ def qwen4_verify8_fused(
     common_weights = (
         hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
+        hc_attn_down_s2, hc_attn_up_s2, hc_ffn_down_s2, hc_ffn_up_s2,
     )
     gdn_weights = (
         gdn_w_q, gdn_w_q_s, gdn_w_q_s2,
@@ -314,6 +342,7 @@ def qwen4_verify8_fused(
     )
     qsa_weights = (
         qsa_w_q, qsa_w_q_s, qsa_w_k, qsa_w_k_s, qsa_w_v, qsa_w_v_s, qsa_w_o, qsa_w_o_s,
+        qsa_w_q_s2, qsa_w_k_s2, qsa_w_v_s2, qsa_w_o_s2,
         qsa_w_index_qk, qsa_w_index_qk_s,
         qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
     )
@@ -321,6 +350,7 @@ def qwen4_verify8_fused(
         moe_route, moe_route_s, moe_route_s2,
         moe_shared_gate,
         moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
+        moe_sh_gp_s2, moe_sh_up_s2, moe_sh_dn_s2,
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     )
@@ -417,6 +447,7 @@ def qwen4_verify8_fused(
     h_final, _ = hc_read_bp(
         x_c, final_hc_norm, final_hc_down, final_hc_down_s, final_hc_up, final_hc_up_s, None,
         None, core, "fin", rows=T,
+        w_down_s2_bank=final_hc_down_s2, w_up_s2_bank=final_hc_up_s2,
     )
     ax.dsl.store(h_final[:, col_sl], r=h_final_out[:, col_sl])
 
@@ -440,7 +471,7 @@ def qwen4_verify8_fused(
     )
 
 
-@ax.builder(run_mode="CRUN")
+@ax.builder(run_mode="CRUN", enable_cache=False, prefer_older_ocm=True)
 def qwen4_lm_head8(
     h_final_in,    # [8, 2048] BF16
     lm_head_w,     # [248320, 1024] NVFP4 packed
