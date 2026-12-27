@@ -663,6 +663,7 @@ def build_pre_gdn_4096_kernel(*, state_fp32: bool = True, hc_nvfp4: bool = False
             q_act, q_hist_next = depthwise_conv1d_silu(q_proj, q_conv_t, q_hist, history_rows)
             ax.dsl.move(q_hist_next, r=q_hist)
             q_normed = l2norm_heads(q_act.reshape(PAGE, kh_c, KEY_DIM), scale_scalar=Q_SCALE_FP32)
+            q_normed = ax.dsl.where(km2, q_normed.reshape(PAGE, local_k), ZERO_BF16, output_dtype=ax.bf16)
             q_kh = ax.dsl.transpose(q_normed.reshape(NUM_CHUNKS, CHUNK, kh_c, KEY_DIM), perm=(0, 2, 1, 3))
 
             ddr_proj_owners(mixed_shocm, v0_owners, ic_step=proj_ic_step, first_loaded=v0_0_loaded)
@@ -685,6 +686,7 @@ def build_pre_gdn_4096_kernel(*, state_fp32: bool = True, hc_nvfp4: bool = False
             k_act, k_hist_next = depthwise_conv1d_silu(k_proj, k_conv_t, k_hist, history_rows)
             ax.dsl.move(k_hist_next, r=k_hist)
             k_normed = l2norm_heads(k_act.reshape(PAGE, kh_c, KEY_DIM))
+            k_normed = ax.dsl.where(km2, k_normed.reshape(PAGE, local_k), ZERO_BF16, output_dtype=ax.bf16)
             k_chunked = k_normed.reshape(NUM_CHUNKS, CHUNK, kh_c, KEY_DIM)
             k_kh = ax.dsl.transpose(k_chunked, perm=(0, 2, 1, 3))
             k_kht = ax.dsl.transpose(k_chunked, perm=(0, 2, 3, 1))
@@ -696,6 +698,7 @@ def build_pre_gdn_4096_kernel(*, state_fp32: bool = True, hc_nvfp4: bool = False
 
             v_act_0, v_hist_next_0 = depthwise_conv1d_silu(v_proj_0, v_conv_t[:, :v_half], v_hist[:, :v_half], history_rows)
             ax.dsl.move(v_hist_next_0, r=v_hist[:, :v_half])
+            v_act_0 = ax.dsl.where(km2, v_act_0, ZERO_BF16, output_dtype=ax.bf16)
             v_ht_0 = ax.dsl.transpose(v_act_0.reshape(NUM_CHUNKS, CHUNK, vh_half, VAL_DIM), perm=(0, 2, 3, 1))
 
             z_owners = [
@@ -723,6 +726,7 @@ def build_pre_gdn_4096_kernel(*, state_fp32: bool = True, hc_nvfp4: bool = False
 
             v_act_1, v_hist_next_1 = depthwise_conv1d_silu(v_proj_1, v_conv_t[:, v_half:], v_hist[:, v_half:], history_rows)
             ax.dsl.move(v_hist_next_1, r=v_hist[:, v_half:])
+            v_act_1 = ax.dsl.where(km2, v_act_1, ZERO_BF16, output_dtype=ax.bf16)
             v_ht_1 = ax.dsl.transpose(v_act_1.reshape(NUM_CHUNKS, CHUNK, vh_c - vh_half, VAL_DIM), perm=(0, 2, 3, 1))
             ddr_proj_owners(mixed_shocm, z_tail[1:], ic_step=proj_ic_step, first_loaded=z_tail_nxt)
 
@@ -843,7 +847,7 @@ def build_pre_gdn_4096_kernel(*, state_fp32: bool = True, hc_nvfp4: bool = False
 
                 cur_pair = nxt_pair
 
-            normed_gated = z_proj
+            normed_gated = ax.dsl.where(km2, z_proj, ZERO_BF16, output_dtype=ax.bf16)
 
             # Phase 5: 4-round w_o overlapped with Next-Page Attn HC Read & Prev-Page FP32 HC Write!
             owned_norm_top = shared_norm_h0 = shared_norm_h1 = None
