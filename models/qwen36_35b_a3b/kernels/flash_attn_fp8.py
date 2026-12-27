@@ -326,6 +326,10 @@ def paged_attn_update(
     # kv_len].shape, axis=-1, keepdim=True)/state_scores[:, :1 + kv_len].dtype ->
     # state_scores.shape/state_scores.dtype.
     ax.dsl.sub(state_scores, updated_max, r=state_scores)
+    if tail_keep_u8 is not None:
+        # Re-mask shifted scores in-place so an all-masked page (-3e38 - (-3e38) = 0)
+        # becomes -3e38 -> exp(-3e38) = 0 while preserving AxExp_AxExp_AxReduceSum fusion!
+        ax.dsl.where(tail_keep_u8, score_rows, neg_inf_val, output_dtype=score_rows.dtype, r=score_rows)
     shifted_scores = state_scores[:, 1 : 1 + kv_len].reshape(1, query_rows, kv_len)
 
     # Keep BF16 probabilities for P @ V and FP32 probabilities for the softmax sum.
@@ -335,20 +339,6 @@ def paged_attn_update(
     # exp: shifted_scores [1, query_rows, kv_len]/state_scores[:, 1:1 + kv_len].dtype -> [1, query_rows,
     # kv_len]/FP32.
     probabilities_fp32 = ax.dsl.exp(shifted_scores, output_dtype=ax.fp32)
-    if tail_keep_u8 is not None:
-        keep_3d = tail_keep_u8.reshape(1, 1, kv_len)
-        probabilities = ax.dsl.where(
-            keep_3d,
-            probabilities,
-            ax.dsl.zeros((1,), dtype=probabilities.dtype),
-            output_dtype=probabilities.dtype,
-        )
-        probabilities_fp32 = ax.dsl.where(
-            keep_3d,
-            probabilities_fp32,
-            ax.dsl.zeros((1,), dtype=ax.fp32),
-            output_dtype=ax.fp32,
-        )
     # sum: probabilities_fp32 [1, query_rows, kv_len]/FP32 -> [1, query_rows]/FP32.
     block_sum = ax.dsl.sum(probabilities_fp32, dim=-1, output_dtype=ax.fp32)
     # exp: state_scores[:, :1] state_scores[:, :1].shape/state_scores[:, :1].dtype -> state_scores[:,
