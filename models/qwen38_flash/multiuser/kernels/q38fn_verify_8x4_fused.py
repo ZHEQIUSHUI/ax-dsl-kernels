@@ -18,12 +18,15 @@ from q38fn_verify_8x4_ops import (
     CORES,
     HIDDEN,
     HIDDEN_PER_CORE,
+    MOE_EXPERTS,
+    MOE_SH_INTER,
     ROWS_8X4,
     S_MAX_8X4,
     T_8X4,
     capture_hc_mean_tap,
     gdn_8x4_layer,
     hc_read_bp_nvfp4,
+    hc_read_bp_nvfp4_prefetch,
     hc_write_bp,
     ld_dyn0,
     moe_8x4_layer,
@@ -53,20 +56,27 @@ def _run_gdn_moe_8x4(
         gdn_nvfp4_scales2,
     ) = gdn_hc
 
-    mixed_a, w_inj_a = hc_read_bp_nvfp4(
+    w_v, w_v_s, w_v_s2 = gdn_w[6], gdn_w[7], gdn_w[8]
+    v_sl = slice(core * 1536, (core + 1) * 1536)
+
+    def _pf_gdn():
+        return (
+            ld_dyn0(w_v[:, v_sl, :], gi),
+            ld_dyn0(w_v_s[:, v_sl, :], gi),
+            ld_dyn0(w_v_s2, gi),
+        )
+
+    mixed_a, w_inj_a, pf_g = hc_read_bp_nvfp4_prefetch(
         x_c, gdn_attn_norm, gdn_attn_down, gdn_attn_down_s, gdn_attn_up, gdn_attn_up_s,
         gdn_attn_write, gdn_attn_write_s, gdn_nvfp4_scales2, 1, 2, 3, gi, core, f"{tag}_ha", rows=ROWS_8X4,
+        prefetch_fn=_pf_gdn,
     )
     attn_out = gdn_8x4_layer(
         mixed_a, gi, as_ocm, sids_ocm, nprev_ocm, sa_ocm, pdel_ocm, odel_ocm,
-        *gdn_pools, *gdn_w, core, f"{tag}_gdn",
+        *gdn_pools, *gdn_w, core, f"{tag}_gdn", prefetched=pf_g,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
-    mixed_f, w_inj_f = hc_read_bp_nvfp4(
-        x_c, gdn_mlp_norm, gdn_mlp_down, gdn_mlp_down_s, gdn_mlp_up, gdn_mlp_up_s,
-        gdn_mlp_write, gdn_mlp_write_s, gdn_nvfp4_scales2, 5, 6, 7, gi, core, f"{tag}_hf", rows=ROWS_8X4,
-    )
     (
         w_route, w_route_s, w_route_s2, w_sh_gate,
         w_sh_gp, w_sh_gp_s, w_sh_gp_s2,
@@ -74,6 +84,26 @@ def _run_gdn_moe_8x4(
         w_sh_dn, w_sh_dn_s, w_sh_dn_s2,
         w_exp_gu_s, w_exp_gu_s2, w_exp_dn_s, w_exp_dn_s2,
     ) = gdn_moe
+    e_per_core = MOE_EXPERTS // CORES
+    e_sl = slice(core * e_per_core, (core + 1) * e_per_core)
+    sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
+
+    def _pf_moe():
+        return (
+            ld_dyn0(w_route[:, e_sl, :], gi),
+            ld_dyn0(w_route_s[:, e_sl, :], gi).reshape(1, e_per_core),
+            ld_dyn0(w_route_s2, gi),
+            ld_dyn0(w_sh_gp[:, sh_sl, :], gi),
+            ld_dyn0(w_sh_gp_s[:, sh_sl, :], gi),
+            ld_dyn0(w_sh_up[:, sh_sl, :], gi),
+            ld_dyn0(w_sh_up_s[:, sh_sl, :], gi),
+        )
+
+    mixed_f, w_inj_f, pf_m = hc_read_bp_nvfp4_prefetch(
+        x_c, gdn_mlp_norm, gdn_mlp_down, gdn_mlp_down_s, gdn_mlp_up, gdn_mlp_up_s,
+        gdn_mlp_write, gdn_mlp_write_s, gdn_nvfp4_scales2, 5, 6, 7, gi, core, f"{tag}_hf", rows=ROWS_8X4,
+        prefetch_fn=_pf_moe,
+    )
     ffn_out = moe_8x4_layer(
         mixed_f, gi, sb, row_active_i,
         w_route, w_route_s, w_route_s2, w_sh_gate,
@@ -82,7 +112,7 @@ def _run_gdn_moe_8x4(
         w_sh_dn, w_sh_dn_s, ld_dyn0(w_sh_dn_s2, gi),
         exp_gate, w_exp_gu_s, w_exp_gu_s2,
         exp_down, w_exp_dn_s, w_exp_dn_s2,
-        core, f"{tag}_moe",
+        core, f"{tag}_moe", prefetched=pf_m,
     )
     x_c = hc_write_bp(x_c, ffn_out, w_inj_f)
 
@@ -105,21 +135,31 @@ def _run_qsa_moe_8x4(
         qsa_nvfp4_scales2,
     ) = qsa_hc
 
-    mixed_a, w_inj_a = hc_read_bp_nvfp4(
+    qsa_w_q, qsa_w_q_s = qsa_w[0], qsa_w[1]
+    sl0 = slice(core * 3072, core * 3072 + 1024)
+    sl1 = slice(core * 3072 + 1024, core * 3072 + 2048)
+
+    def _pf_qsa():
+        return (
+            ld_dyn0(qsa_nvfp4_scales2, qi),
+            ld_dyn0(qsa_w_q[:, sl0, :], qi),
+            ld_dyn0(qsa_w_q_s[:, sl0, :], qi),
+            ld_dyn0(qsa_w_q[:, sl1, :], qi),
+            ld_dyn0(qsa_w_q_s[:, sl1, :], qi),
+        )
+
+    mixed_a, w_inj_a, pf_q = hc_read_bp_nvfp4_prefetch(
         x_c, qsa_attn_norm, qsa_attn_down, qsa_attn_down_s, qsa_attn_up, qsa_attn_up_s,
         qsa_attn_write, qsa_attn_write_s, qsa_nvfp4_scales2, 1, 2, 3, qi, core, f"{tag}_ha", rows=ROWS_8X4,
+        prefetch_fn=_pf_qsa,
     )
     attn_out = qsa_8x4_layer(
         mixed_a, qi, as_ocm, pos_ocm, kvl_ocm, vr_ocm, cloc_ocm, pages_ocm,
         qcos_ocm, qsin_ocm, icos_ocm, isin_ocm, cbb_ocm,
-        *qsa_pools, *qsa_w, core, f"{tag}_qsa",
+        *qsa_pools, *qsa_w, core, f"{tag}_qsa", prefetched=pf_q,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
-    mixed_f, w_inj_f = hc_read_bp_nvfp4(
-        x_c, qsa_mlp_norm, qsa_mlp_down, qsa_mlp_down_s, qsa_mlp_up, qsa_mlp_up_s,
-        qsa_mlp_write, qsa_mlp_write_s, qsa_nvfp4_scales2, 5, 6, 7, qi, core, f"{tag}_hf", rows=ROWS_8X4,
-    )
     (
         w_route, w_route_s, w_route_s2, w_sh_gate,
         w_sh_gp, w_sh_gp_s,
@@ -127,6 +167,26 @@ def _run_qsa_moe_8x4(
         w_sh_dn, w_sh_dn_s,
         w_exp_gu_s, w_exp_gu_s2, w_exp_dn_s, w_exp_dn_s2,
     ) = qsa_moe
+    e_per_core = MOE_EXPERTS // CORES
+    e_sl = slice(core * e_per_core, (core + 1) * e_per_core)
+    sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
+
+    def _pf_moe():
+        return (
+            ld_dyn0(w_route[:, e_sl, :], qi),
+            ld_dyn0(w_route_s[:, e_sl, :], qi).reshape(1, e_per_core),
+            ld_dyn0(w_route_s2, qi),
+            ld_dyn0(w_sh_gp[:, sh_sl, :], qi),
+            ld_dyn0(w_sh_gp_s[:, sh_sl, :], qi),
+            ld_dyn0(w_sh_up[:, sh_sl, :], qi),
+            ld_dyn0(w_sh_up_s[:, sh_sl, :], qi),
+        )
+
+    mixed_f, w_inj_f, pf_m = hc_read_bp_nvfp4_prefetch(
+        x_c, qsa_mlp_norm, qsa_mlp_down, qsa_mlp_down_s, qsa_mlp_up, qsa_mlp_up_s,
+        qsa_mlp_write, qsa_mlp_write_s, qsa_nvfp4_scales2, 5, 6, 7, qi, core, f"{tag}_hf", rows=ROWS_8X4,
+        prefetch_fn=_pf_moe,
+    )
     q_s2 = ld_dyn0(qsa_nvfp4_scales2, qi)
     ffn_out = moe_8x4_layer(
         mixed_f, qi, sb, row_active_i,
@@ -136,7 +196,7 @@ def _run_qsa_moe_8x4(
         w_sh_dn, w_sh_dn_s, q_s2[16:17],
         exp_gate, w_exp_gu_s, w_exp_gu_s2,
         exp_down, w_exp_dn_s, w_exp_dn_s2,
-        core, f"{tag}_moe",
+        core, f"{tag}_moe", prefetched=pf_m,
     )
     x_c = hc_write_bp(x_c, ffn_out, w_inj_f)
 

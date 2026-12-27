@@ -263,6 +263,11 @@
     "draft": "q38fn_dflash2_draft_fused_v248320.axmodel",
     "ctx_prefill": "q38fn_dflash2_ctx_prefill_c256.axmodel",
     "tap_prefill": "q38fn_dflash2_tap_prefill_c256.axmodel",
-    "lm_head8": "q38fn_lm_head8.axmodel"
+    "lm_head8": "q38fn_lm_head8.axmodel",
+    "draft_4x8": "q38fn_dflash2_draft_4x8.axmodel",
+    "verify_4x8": "q38fn_verify_4x8_fused.axmodel",
+    "draft_8x4": "q38fn_dflash2_draft_8x4.axmodel",
+    "verify_8x4": "q38fn_verify_8x4_fused.axmodel",
+    "lm_head32": "q38fn_lm_head32.axmodel"
   }
 }

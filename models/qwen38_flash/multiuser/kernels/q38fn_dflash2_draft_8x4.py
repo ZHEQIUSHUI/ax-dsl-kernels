@@ -21,7 +21,7 @@ import numpy as np
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
 
-_DF2_KDIR = str(__import__("pathlib").Path(__file__).resolve().parents[2] / "dflash2" / "kernels")
+_DF2_KDIR = str(__import__("pathlib").Path(__file__).resolve().parent)
 if _DF2_KDIR not in sys.path:
     sys.path.insert(0, _DF2_KDIR)
 
