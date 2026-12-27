@@ -120,7 +120,11 @@ def store_paged_kv(values, cache, location, plane, head_start, banks=None, valid
             if valid_tokens is not None:
                 token_rows = ax.dsl.from_numpy(np.arange(tokens, dtype=np.int32))
                 count = load_tile(valid_tokens, banks=banks) if valid_tokens.memory_type == ax.MemoryType.DDR else valid_tokens
-                token_rows = ax.dsl.minimum(token_rows, count - ax.dsl.full((1,), ax.int32, 1))
+                last_tok = ax.dsl.maximum(
+                    ax.dsl.sub(count, ax.dsl.full((1,), ax.int32, 1), output_dtype=ax.int32),
+                    ax.dsl.zeros((1,), ax.int32),
+                )
+                token_rows = ax.dsl.minimum(token_rows, last_tok)
                 values = ax.dsl.index_select(values, token_rows, dim=0)
                 target = ax.dsl.index_select(target, token_rows, dim=0)
             pages_u32 = ax.dsl.mul(
@@ -156,7 +160,11 @@ def store_paged_kv(values, cache, location, plane, head_start, banks=None, valid
             else:
                 token_rows = ax.dsl.from_numpy(np.arange(tokens, dtype=np.int32))
                 count = load_tile(valid_tokens, banks=banks) if valid_tokens.memory_type == ax.MemoryType.DDR else valid_tokens
-                token_rows = ax.dsl.minimum(token_rows, count - ax.dsl.full((1,), ax.int32, 1))
+                last_tok = ax.dsl.maximum(
+                    ax.dsl.sub(count, ax.dsl.full((1,), ax.int32, 1), output_dtype=ax.int32),
+                    ax.dsl.zeros((1,), ax.int32),
+                )
+                token_rows = ax.dsl.minimum(token_rows, last_tok)
                 values = ax.dsl.index_select(values, token_rows, dim=0)
                 local_rows = ax.dsl.mul(token_rows.reshape(-1, 1), ax.dsl.full((1, 1), ax.int32, heads))
                 local_rows = local_rows + ax.dsl.from_numpy(head_offsets).reshape(1, -1)
@@ -168,7 +176,11 @@ def store_paged_kv(values, cache, location, plane, head_start, banks=None, valid
             if valid_tokens is not None:
                 token_rows = ax.dsl.from_numpy(np.arange(tokens, dtype=np.int32))
                 count = load_tile(valid_tokens, banks=banks) if valid_tokens.memory_type == ax.MemoryType.DDR else valid_tokens
-                token_rows = ax.dsl.minimum(token_rows, count - ax.dsl.full((1,), ax.int32, 1))
+                last_tok = ax.dsl.maximum(
+                    ax.dsl.sub(count, ax.dsl.full((1,), ax.int32, 1), output_dtype=ax.int32),
+                    ax.dsl.zeros((1,), ax.int32),
+                )
+                token_rows = ax.dsl.minimum(token_rows, last_tok)
                 values = ax.dsl.index_select(values, token_rows, dim=0)
                 target = ax.dsl.index_select(target, token_rows, dim=0)
             pages_u32 = ax.dsl.mul(
@@ -190,7 +202,11 @@ def store_paged_kv(values, cache, location, plane, head_start, banks=None, valid
             else:
                 token_rows = ax.dsl.from_numpy(np.arange(tokens, dtype=np.int32))
                 count = load_tile(valid_tokens, banks=banks) if valid_tokens.memory_type == ax.MemoryType.DDR else valid_tokens
-                token_rows = ax.dsl.minimum(token_rows, count - ax.dsl.full((1,), ax.int32, 1))
+                last_tok = ax.dsl.maximum(
+                    ax.dsl.sub(count, ax.dsl.full((1,), ax.int32, 1), output_dtype=ax.int32),
+                    ax.dsl.zeros((1,), ax.int32),
+                )
+                token_rows = ax.dsl.minimum(token_rows, last_tok)
                 values = ax.dsl.index_select(values, token_rows, dim=0)
                 local_rows = token_rows.reshape(-1, 1)
                 local_rows = local_rows + ax.dsl.from_numpy(head_rows).reshape(1, -1)
@@ -211,37 +227,26 @@ def store_paged_kv(values, cache, location, plane, head_start, banks=None, valid
 
 
 def _history_tail_mask(page_index, slot_positions, page_size_scalar, valid_kv_len, page_size, dtype):
-    """Additive ``[1, page_size]`` mask that hides slots past the valid history.
+    """Return ``(None, keep_u8)`` mask hiding slots past ``valid_kv_len``.
 
-    A partially filled last page carries uninitialized cache rows after
-    ``valid_kv_len``; masking their scores with a large negative bias keeps
-    them out of the online softmax. Returns ``None`` when no masking is needed.
-    The DSL has no comparison op, so ``keep`` is built with clamped integer
-    arithmetic: ``keep = 1`` for valid slots and ``0`` otherwise.
+    Computes validity in exact INT32 (safe up to 256K+ context) and returns a
+    ``[1, page_size]`` UINT8 keep mask so ``paged_attn_update`` can replace
+    masked-out scores (even FP8 NaN K rows) with ``-3e38`` AND zero out
+    masked-out softmax probabilities so all-masked pages never produce
+    ``exp(-3e38 - (-3e38)) = 1.0`` over uninitialized FP8 V bytes.
     """
     if valid_kv_len is None:
         return None
-    # mul: page_index page_index.shape/page_index.dtype, page_size_scalar
-    # page_size_scalar.shape/page_size_scalar.dtype -> broadcast(page_index.shape,
-    # page_size_scalar.shape)/page_index.dtype.
-    # add: mul result broadcast(page_index.shape, page_size_scalar.shape)/page_index.dtype, slot_positions
-    # slot_positions.shape/slot_positions.dtype -> broadcast(broadcast(page_index.shape,
-    # page_size_scalar.shape), slot_positions.shape)/page_index.dtype.
     global_slot_pos = ax.dsl.add(ax.dsl.mul(page_index, page_size_scalar), slot_positions)
-    # sub: valid_kv_len valid_kv_len.shape/valid_kv_len.dtype, global_slot_pos
-    # broadcast(broadcast(page_index.shape, page_size_scalar.shape), slot_positions.shape)/page_index.dtype ->
-    # broadcast(valid_kv_len.shape, broadcast(broadcast(page_index.shape, page_size_scalar.shape),
-    # slot_positions.shape))/dtype.
-    diff = ax.dsl.sub(valid_kv_len, global_slot_pos, output_dtype=dtype)
-    one = ax.dsl.from_numpy(np.array([1], dtype=dtype.nptype))
-    zero = ax.dsl.from_numpy(np.array([0], dtype=dtype.nptype))
-    # maximum: diff diff.shape/dtype, zero [1]/dtype.nptype -> diff.shape/dtype.
-    # minimum: maximum result diff.shape/dtype, one [1]/dtype.nptype -> diff.shape/dtype.
-    keep = ax.dsl.minimum(ax.dsl.maximum(diff, zero), one)
-    neg_bias = ax.dsl.from_numpy(np.array([3e38], dtype=dtype.nptype))
-    # sub: keep diff.shape/dtype, one [1]/dtype.nptype -> diff.shape/dtype.
-    # mul: sub result diff.shape/dtype, neg_bias [1]/dtype.nptype -> diff.shape/dtype.
-    return ax.dsl.mul(ax.dsl.sub(keep, one), neg_bias).reshape(1, page_size)
+    diff_i32 = ax.dsl.sub(valid_kv_len, global_slot_pos, output_dtype=ax.int32)
+    zero_i32 = ax.dsl.zeros((1,), ax.int32)
+    one_i32 = ax.dsl.full((1,), ax.int32, 1)
+    keep_u8 = ax.dsl.minimum(
+        ax.dsl.maximum(diff_i32, zero_i32),
+        one_i32,
+        output_dtype=ax.uint8,
+    ).reshape(1, page_size)
+    return (None, keep_u8)
 
 
 def paged_attn_update(
@@ -298,11 +303,18 @@ def paged_attn_update(
             ax.dsl.matmul(q, k_tile, transposed=True, r=score_rows[:, score_start:score_stop])
         score_start = score_stop
 
+    tail_keep_u8 = None
+    if isinstance(tail_mask, tuple):
+        tail_mask, tail_keep_u8 = tail_mask
+
     if active_mask is not None:
         # add: score_rows score_rows.shape/score_rows.dtype, active_mask active_mask.shape/active_mask.dtype
         # -> score_rows.shape/score_rows.dtype.
         ax.dsl.add(score_rows, active_mask, r=score_rows)
-    if tail_mask is not None:
+    if tail_keep_u8 is not None:
+        neg_inf_val = ax.dsl.from_numpy(np.array([-3e38], dtype=score_rows.dtype.nptype))
+        ax.dsl.where(tail_keep_u8, score_rows, neg_inf_val, output_dtype=score_rows.dtype, r=score_rows)
+    elif tail_mask is not None:
         # add: score_rows score_rows.shape/score_rows.dtype, tail_mask tail_mask.shape/tail_mask.dtype ->
         # score_rows.shape/score_rows.dtype.
         ax.dsl.add(score_rows, tail_mask, r=score_rows)
@@ -323,6 +335,20 @@ def paged_attn_update(
     # exp: shifted_scores [1, query_rows, kv_len]/state_scores[:, 1:1 + kv_len].dtype -> [1, query_rows,
     # kv_len]/FP32.
     probabilities_fp32 = ax.dsl.exp(shifted_scores, output_dtype=ax.fp32)
+    if tail_keep_u8 is not None:
+        keep_3d = tail_keep_u8.reshape(1, 1, kv_len)
+        probabilities = ax.dsl.where(
+            keep_3d,
+            probabilities,
+            ax.dsl.zeros((1,), dtype=probabilities.dtype),
+            output_dtype=probabilities.dtype,
+        )
+        probabilities_fp32 = ax.dsl.where(
+            keep_3d,
+            probabilities_fp32,
+            ax.dsl.zeros((1,), dtype=ax.fp32),
+            output_dtype=ax.fp32,
+        )
     # sum: probabilities_fp32 [1, query_rows, kv_len]/FP32 -> [1, query_rows]/FP32.
     block_sum = ax.dsl.sum(probabilities_fp32, dim=-1, output_dtype=ax.fp32)
     # exp: state_scores[:, :1] state_scores[:, :1].shape/state_scores[:, :1].dtype -> state_scores[:,

@@ -582,11 +582,32 @@ def _dflash2_draft_opt_27b_impl(
             attn_loc = ax.dsl.concat(*slot_attns, dim=0)  # [R, 1024] BF16
 
         # --- 3b. Post-attention core-local KV scatter (ZERO cross-core barrier! Exclusive KV heads 2c, 2c+1!) ---
-        zero_gate = ax.dsl.clip(
-            ax.dsl.sub(attn_loc[0:1, 0:1], attn_loc[0:1, 0:1], output_dtype=ax.bf16),
-            min=0.0,
-            max=0.0,
-        ).reshape(1, 1, 1)
+        # Per-slot zero_gate guarantees scatter strictly follows every slot's historical kv_layer reads
+        # without subtracting Inf-Inf -> NaN or propagating Slot-0 NaN to Slots 1..S-1.
+        zero_bf = ax.dsl.zeros((1,), ax.bf16)
+        if num_slots == 1:
+            zero_gate = ax.dsl.mul(
+                ax.dsl.clip(attn_loc[0:1, 0:1], min=0.0, max=0.0),
+                zero_bf,
+                output_dtype=ax.bf16,
+            ).reshape(1, 1, 1)
+        else:
+            slot_gates = [
+                ax.dsl.expand(
+                    ax.dsl.mul(
+                        ax.dsl.clip(
+                            attn_loc[s * slot_tokens : s * slot_tokens + 1, 0:1],
+                            min=0.0,
+                            max=0.0,
+                        ),
+                        zero_bf,
+                        output_dtype=ax.bf16,
+                    ),
+                    shape=(slot_tokens, 1),
+                )
+                for s in range(num_slots)
+            ]
+            zero_gate = ax.dsl.concat(*slot_gates, dim=0).reshape(rows, 1, 1)
 
         def _scatter_ctx_kv(_, st):
             kc_dep = ax.dsl.add(k_ctx_all, zero_gate, output_dtype=ax.bf16)

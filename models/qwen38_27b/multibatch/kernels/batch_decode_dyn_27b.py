@@ -325,8 +325,17 @@ def _flash_attn_batch_decode_27b_impl(
         unroll_factor=1,
     )
 
-    store_paged_kv(k, kv_all, cache_loc_blk, 0, kv_head_start, banks=banks, valid_tokens=request_count)
-    store_paged_kv(v, kv_all, cache_loc_blk, 1, kv_head_start, banks=banks, valid_tokens=request_count)
+    attn_done_zero = ax.dsl.clip(
+        ax.dsl.cast(
+            ax.dsl.clip(attn_all[0:1, 0:1], min=0.0, max=0.0),
+            dtype=ax.int32,
+        ),
+        min=0,
+        max=0,
+    )
+    cache_loc_ordered = ax.dsl.add(cache_loc_blk, attn_done_zero, output_dtype=ax.int32)
+    store_paged_kv(k, kv_all, cache_loc_ordered, 0, kv_head_start, banks=banks, valid_tokens=request_count)
+    store_paged_kv(v, kv_all, cache_loc_ordered, 1, kv_head_start, banks=banks, valid_tokens=request_count)
 
     if gate is not None:
         attn_all = ax.dsl.mul(

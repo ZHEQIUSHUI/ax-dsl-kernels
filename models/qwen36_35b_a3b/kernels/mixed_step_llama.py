@@ -254,7 +254,7 @@ def flash_attn_mixed_fp8(
     def req_body(req_idx, attn_buf, l_one, l_lut, l_qo, l_ip, l_vlen, l_q, l_k, l_v, l_g, l_idx):
         seg_start = ax.dsl.index_select(l_qo, req_idx, dim=0)
         seg_end = ax.dsl.index_select(l_qo, ax.dsl.add(req_idx, l_one, output_dtype=ax.int32), dim=0)
-        seg_len = ax.dsl.sub(seg_end, seg_start, output_dtype=ax.int32)
+        seg_len = ax.dsl.clip(ax.dsl.sub(seg_end, seg_start, output_dtype=ax.int32), min=0, max=chunk)
         page_first = ax.dsl.index_select(l_ip, req_idx, dim=0)
         page_end = ax.dsl.index_select(l_ip, ax.dsl.add(req_idx, l_one, output_dtype=ax.int32), dim=0)
         history = ax.dsl.sub(page_end, page_first, output_dtype=ax.int32)
