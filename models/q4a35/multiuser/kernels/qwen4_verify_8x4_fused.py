@@ -460,7 +460,9 @@ def qwen4_verify_8x4_fused(
     streaming_lm_head_argmax(
         h_final, lm_head_w, lm_head_s, lm_head_s2, core,
         argmax_ids_out.reshape(ROWS_8X4), argmax_vals_out.reshape(ROWS_8X4),
-        rows=ROWS_8X4, tile_n=1024, unroll_n=2,
+        rows=ROWS_8X4,
+        tile_n=int(os.environ.get("AXDSL_LM_TILE_N", "512")),
+        unroll_n=int(os.environ.get("AXDSL_LM_UNROLL", "4")),
     )
 
     return (

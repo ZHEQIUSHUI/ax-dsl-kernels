@@ -15,7 +15,7 @@ Combines verified pure-lossless QSA prefill wins across ALL context lengths 256.
      `OPT_COMPACT_FAST=1`, `OPT_COMPACT_UNROLL=2`) — ZERO `Possible delayed EUChunk` warnings.
 
 Requires `axnn` with `feat/qwen38-qsa-phase1` (`ax.dsl.lut_relu_sum`, `topk(indices_only=True)`,
-loop OCM spill hoisting, tiled OCM scatter; see `axnn_qsa_phase1.patch`).
+loop OCM spill hoisting, tiled OCM scatter).
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ os.environ.setdefault("DISABLE_BF16_NMC", "1")
 os.environ.setdefault("OPT_COMPACT_FAST", "1")
 os.environ.setdefault("OPT_COMPACT_UNROLL", "2")
 
-NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "/data/qtang/qwen4-work/prefill_opt/npu_work"))
+NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "./output/prefill_opt"))
 HERE = Path(__file__).resolve().parent
 TOOLS_DIR = HERE.parent / "tools"
 for _p in (

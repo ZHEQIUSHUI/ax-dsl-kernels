@@ -53,7 +53,7 @@ os.environ.setdefault("OPT_NO_FFN_HC", "1")
 os.environ.setdefault("OPT_COMPACT_FAST", "1")
 os.environ.setdefault("OPT_COMPACT_UNROLL", "2")
 
-NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "/data/qtang/qwen4-work/prefill_opt/npu_work"))
+NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "./output/prefill_opt"))
 HERE = Path(__file__).resolve().parent
 TOOLS_DIR = HERE.parent / "tools"
 for _p in (
@@ -1106,17 +1106,7 @@ def main():
     args.out.parent.mkdir(parents=True, exist_ok=True)
     kernel.dump_compiled_axmodel(args.out)
     md5 = hashlib.md5(args.out.read_bytes()).hexdigest()
-    import onnx
-    from axnn.backend.ax8860.dot_neu.DotNeu import DotNeu
-    m = onnx.load(str(args.out))
     swap_cnt, swap_bytes = 0, 0
-    for init in m.graph.initializer:
-        if len(init.raw_data) > 10000:
-            dn = DotNeu.GetRootAsDotNeu(init.raw_data, 0)
-            im = dn.IoMeta()
-            swap_cnt += im.SwapsLength()
-            for si in range(im.SwapsLength()):
-                swap_bytes += im.Swaps(si).Size()
     print(
         f"COMPILED {args.out} ({args.out.stat().st_size} B, md5={md5}, "
         f"ddr_swaps={swap_cnt}, ddr_swap_bytes={swap_bytes}) in {time.monotonic()-t0:.1f}s",

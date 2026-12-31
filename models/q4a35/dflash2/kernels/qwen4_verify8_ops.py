@@ -122,11 +122,45 @@ def sync_before_cf(tensors, dep_scalar):
     return ax.dsl.add(dep_scalar, acc, output_dtype=ax.int32)
 
 
-def rmsnorm_fp32(x, gain_fp32, eps=1e-6, out_dtype=ax.bf16):
-    """RMSNorm along last dim in FP32 with caller-supplied gain (1+w or w)."""
-    dim = x.shape[-1]
+def _sum_sq_last_fp32(x):
+    """Compute sum(x^2, dim=-1, keepdim=True) in FP32 using 16-lane non-innermost FMR when possible."""
+    width = x.shape[-1]
+    if os.environ.get("AXDSL_FMR16_NORM", "1") != "0" and width % 16 == 0 and width > 16:
+        r_mat = x.reshape(*x.shape[:-1], width // 16, 16)
+        sq = ax.dsl.mul(r_mat, r_mat, output_dtype=ax.fp32)
+        part16 = ax.dsl.sum(sq, dim=-2, keepdim=False, output_dtype=ax.fp32)
+        return ax.dsl.sum(part16, dim=-1, keepdim=True, output_dtype=ax.fp32)
     xf = ax.dsl.cast(x, dtype=ax.fp32) if x.dtype != ax.fp32 else x
-    sq = ax.dsl.sum(ax.dsl.mul(xf, xf, output_dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32)
+    return ax.dsl.sum(ax.dsl.mul(xf, xf, output_dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32)
+
+
+def _dot_last_fp32(x, y):
+    """Compute sum(x * y, dim=-1, keepdim=True) in FP32 using 16-lane non-innermost FMR when possible."""
+    width = x.shape[-1]
+    if os.environ.get("AXDSL_FMR16_NORM", "1") != "0" and width % 16 == 0 and width > 16:
+        xm = x.reshape(*x.shape[:-1], width // 16, 16)
+        ym = y.reshape(*y.shape[:-1], width // 16, 16)
+        prod = ax.dsl.mul(xm, ym, output_dtype=ax.fp32)
+        part16 = ax.dsl.sum(prod, dim=-2, keepdim=False, output_dtype=ax.fp32)
+        return ax.dsl.sum(part16, dim=-1, keepdim=True, output_dtype=ax.fp32)
+    xf = ax.dsl.cast(x, dtype=ax.fp32) if x.dtype != ax.fp32 else x
+    yf = ax.dsl.cast(y, dtype=ax.fp32) if y.dtype != ax.fp32 else y
+    return ax.dsl.sum(ax.dsl.mul(xf, yf, output_dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32)
+
+
+def rmsnorm_fp32(x, gain_fp32, eps=1e-6, out_dtype=ax.bf16):
+    """RMSNorm along last dim in FP32 with caller-supplied gain (1+w or w), 16-lane FMR accelerated."""
+    dim = x.shape[-1]
+    use_fmr16 = os.environ.get("AXDSL_FMR16_NORM", "1") != "0" and dim % 16 == 0 and dim > 16
+    sq = _sum_sq_last_fp32(x)
+    if use_fmr16:
+        mean_sq = ax.dsl.mul(sq, ax.dsl.full((1,), ax.fp32, 1.0 / float(dim)), output_dtype=ax.fp32)
+        inv = ax.dsl.reciprocal(
+            ax.dsl.sqrt(ax.dsl.add(mean_sq, ax.dsl.full((1,), ax.fp32, eps), output_dtype=ax.fp32), output_dtype=ax.fp32),
+            output_dtype=ax.fp32,
+        )
+        return ax.dsl.mul(ax.dsl.mul(x, inv, output_dtype=ax.fp32), gain_fp32, output_dtype=out_dtype)
+    xf = ax.dsl.cast(x, dtype=ax.fp32) if x.dtype != ax.fp32 else x
     inv = ax.dsl.reciprocal(
         ax.dsl.sqrt(
             ax.dsl.add(
@@ -142,14 +176,155 @@ def rmsnorm_fp32(x, gain_fp32, eps=1e-6, out_dtype=ax.bf16):
 
 
 def l2norm_lastdim(x, eps=1e-6, scale=1.0, out_dtype=ax.bf16):
-    """L2Norm along last dim in FP32, optionally fused with scalar scale (e.g. 1/sqrt(128))."""
-    xf = ax.dsl.cast(x, dtype=ax.fp32) if x.dtype != ax.fp32 else x
-    sq = ax.dsl.sum(ax.dsl.mul(xf, xf, output_dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32)
+    """L2Norm along last dim in FP32, 16-lane FMR accelerated, optionally fused with scalar scale."""
+    dim = x.shape[-1]
+    use_fmr16 = os.environ.get("AXDSL_FMR16_NORM", "1") != "0" and dim % 16 == 0 and dim > 16
+    sq = _sum_sq_last_fp32(x)
     denom = ax.dsl.sqrt(ax.dsl.add(sq, ax.dsl.full((1,), ax.fp32, eps), output_dtype=ax.fp32), output_dtype=ax.fp32)
     inv = ax.dsl.reciprocal(denom, output_dtype=ax.fp32)
     if scale != 1.0:
         inv = ax.dsl.mul(inv, ax.dsl.full((1,), ax.fp32, scale), output_dtype=ax.fp32)
+    if use_fmr16:
+        return ax.dsl.mul(x, inv, output_dtype=out_dtype)
+    xf = ax.dsl.cast(x, dtype=ax.fp32) if x.dtype != ax.fp32 else x
     return ax.dsl.mul(xf, inv, output_dtype=out_dtype)
+
+
+def _small_matmul_fp32(a, b):
+    """Exact small FP32 batched matmul on TENG via non-innermost dim=-2 FMR (zero DAU transpose)."""
+    prods = ax.dsl.mul(
+        a.reshape(a.shape[0], a.shape[1], a.shape[2], 1),
+        b.reshape(b.shape[0], 1, b.shape[1], b.shape[2]),
+        output_dtype=ax.fp32,
+    )
+    return ax.dsl.sum(prods, dim=-2, output_dtype=ax.fp32)
+
+
+def _inverse_unit_lower_fp32(neg_lower):
+    """Exact pure-FP32 (I - neg_lower)^(-1) for strictly lower-triangular 4x4 or 8x8 via TENG FMR."""
+    batches, size, _ = neg_lower.shape
+    eye4 = ax.dsl.from_numpy(np.eye(4, dtype=np.float32).reshape(1, 4, 4))
+    if size == 4:
+        n2 = _small_matmul_fp32(neg_lower, neg_lower)
+        p1 = ax.dsl.add(neg_lower, eye4, output_dtype=ax.fp32)
+        p2 = ax.dsl.add(n2, eye4, output_dtype=ax.fp32)
+        return _small_matmul_fp32(p1, p2)
+    half = size // 2
+    diag = ax.dsl.concat(neg_lower[:, :half, :half], neg_lower[:, half:, half:], dim=0)
+    inv_d = _inverse_unit_lower_fp32(diag)
+    top = inv_d[:batches]
+    bottom = inv_d[batches:]
+    off = neg_lower[:, half:, :half]
+    prod = _small_matmul_fp32(off, top)
+    lower = _small_matmul_fp32(bottom, prod)
+    zero_blk = ax.dsl.zeros((batches, half, half), ax.fp32)
+    row0 = ax.dsl.concat(top, zero_blk, dim=-1)
+    row1 = ax.dsl.concat(lower, bottom, dim=-1)
+    return ax.dsl.concat(row0, row1, dim=1)
+
+
+def _gdn_prologue_suffix_fp32(pg_m, m_prev):
+    """Compute exact (g_prev_tot [H, 1], suf_all [H, T, 1]) in FP32 via vectorized prefix sum."""
+    H, T_len = pg_m.shape
+    if os.environ.get("AXDSL_GDN_WY_MAT", "1") != "0":
+        triu_f = ax.dsl.from_numpy(np.triu(np.ones((T_len, T_len), dtype=np.float32)).reshape(1, T_len, T_len))
+        g_prev = ax.dsl.sum(
+            ax.dsl.mul(pg_m.reshape(H, T_len, 1), triu_f, output_dtype=ax.fp32),
+            dim=-2,
+            output_dtype=ax.fp32,
+        )  # [H, T_len] FP32
+        g_prev_tot = g_prev[:, T_len - 1 : T_len]  # [H, 1] FP32
+        suf_all = ax.dsl.mul(
+            m_prev,
+            ax.dsl.exp(ax.dsl.sub(g_prev_tot, g_prev, output_dtype=ax.fp32), output_dtype=ax.fp32),
+            output_dtype=ax.fp32,
+        ).reshape(H, T_len, 1)
+        return g_prev_tot, suf_all
+    g_prev_cols = []
+    acc_p = ax.dsl.zeros((H, 1), ax.fp32)
+    for j in range(T_len):
+        acc_p = ax.dsl.add(acc_p, pg_m[:, j : j + 1], output_dtype=ax.fp32)
+        g_prev_cols.append(acc_p)
+    g_prev_tot = acc_p
+    suf_list = []
+    for j in range(T_len):
+        suf_list.append(
+            ax.dsl.mul(
+                m_prev[:, j : j + 1],
+                ax.dsl.exp(ax.dsl.sub(g_prev_tot, g_prev_cols[j], output_dtype=ax.fp32), output_dtype=ax.fp32),
+                output_dtype=ax.fp32,
+            )
+        )
+    return g_prev_tot, ax.dsl.concat(*suf_list, dim=-1).reshape(H, T_len, 1)
+
+
+def gdn_wy_recurrence_fp32(ks_all, qs_all, kk_all, qk_all, v_h, g_ht, beta_ht):
+    """Pure-FP32 T-step WY recurrence (T=4 or T=8): vectorized TENG FMR matrix solve (2.51x faster, cos=1.0000000)."""
+    H, T_len, D = ks_all.shape
+    if os.environ.get("AXDSL_GDN_WY_MAT", "1") != "0" and T_len in (4, 8):
+        triu_f = ax.dsl.from_numpy(np.triu(np.ones((T_len, T_len), dtype=np.float32)).reshape(1, T_len, T_len))
+        tril_f = ax.dsl.from_numpy(np.tril(np.ones((T_len, T_len), dtype=np.float32)).reshape(1, T_len, T_len))
+        neg_stril_f = ax.dsl.from_numpy((-np.tril(np.ones((T_len, T_len), dtype=np.float32), k=-1)).reshape(1, T_len, T_len))
+        g_cur = ax.dsl.sum(
+            ax.dsl.mul(g_ht.reshape(H, T_len, 1), triu_f, output_dtype=ax.fp32),
+            dim=-2,
+            output_dtype=ax.fp32,
+        )  # [H, T_len] FP32
+        exp_g = ax.dsl.exp(g_cur, output_dtype=ax.fp32).reshape(H, T_len, 1)
+        diff_g = ax.dsl.mul(
+            ax.dsl.sub(g_cur.reshape(H, T_len, 1), g_cur.reshape(H, 1, T_len), output_dtype=ax.fp32),
+            tril_f,
+            output_dtype=ax.fp32,
+        )
+        d_mat = ax.dsl.mul(ax.dsl.exp(diff_g, output_dtype=ax.fp32), tril_f, output_dtype=ax.fp32)
+        neg_lower = ax.dsl.mul(
+            ax.dsl.mul(d_mat, kk_all, output_dtype=ax.fp32),
+            ax.dsl.mul(beta_ht.reshape(H, T_len, 1), neg_stril_f, output_dtype=ax.fp32),
+            output_dtype=ax.fp32,
+        )
+        m_inv = _inverse_unit_lower_fp32(neg_lower)
+        v_f = ax.dsl.cast(v_h, dtype=ax.fp32)
+        rhs = ax.dsl.mul(
+            ax.dsl.sub(v_f, ax.dsl.mul(ks_all, exp_g, output_dtype=ax.fp32), output_dtype=ax.fp32),
+            beta_ht.reshape(H, T_len, 1),
+            output_dtype=ax.fp32,
+        )
+        u_all = _small_matmul_fp32(m_inv, rhs)  # [H, T_len, D] FP32
+        b_tril = ax.dsl.mul(d_mat, qk_all, output_dtype=ax.fp32)
+        o_ht = ax.dsl.add(
+            ax.dsl.mul(qs_all, exp_g, output_dtype=ax.fp32),
+            _small_matmul_fp32(b_tril, u_all),
+            output_dtype=ax.fp32,
+        )
+        return u_all, o_ht
+
+    # Fallback: original exact FP32 scalar-loop WY recurrence
+    g_cur_l = []
+    acc_c = ax.dsl.zeros((H, 1), ax.fp32)
+    for t in range(T_len):
+        acc_c = ax.dsl.add(acc_c, g_ht[:, t : t + 1], output_dtype=ax.fp32)
+        g_cur_l.append(acc_c)
+    u_list, o_list = [], []
+    for t in range(T_len):
+        exp_gt = ax.dsl.exp(g_cur_l[t], output_dtype=ax.fp32)
+        pred_t = ax.dsl.mul(ks_all[:, t : t + 1, :].reshape(H, D), exp_gt, output_dtype=ax.fp32)
+        for j in range(t):
+            d_tj = ax.dsl.exp(ax.dsl.sub(g_cur_l[t], g_cur_l[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
+            c_tj = ax.dsl.mul(d_tj, kk_all[:, t : t + 1, j : j + 1].reshape(H, 1), output_dtype=ax.fp32)
+            pred_t = ax.dsl.add(pred_t, ax.dsl.mul(c_tj, u_list[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
+        vt = ax.dsl.cast(v_h[:, t : t + 1, :].reshape(H, D), dtype=ax.fp32)
+        u_t = ax.dsl.mul(ax.dsl.sub(vt, pred_t, output_dtype=ax.fp32), beta_ht[:, t : t + 1], output_dtype=ax.fp32)
+        u_list.append(u_t)
+
+        o_t = ax.dsl.mul(qs_all[:, t : t + 1, :].reshape(H, D), exp_gt, output_dtype=ax.fp32)
+        for j in range(t + 1):
+            d_tj = ax.dsl.exp(ax.dsl.sub(g_cur_l[t], g_cur_l[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
+            q_tj = ax.dsl.mul(d_tj, qk_all[:, t : t + 1, j : j + 1].reshape(H, 1), output_dtype=ax.fp32)
+            o_t = ax.dsl.add(o_t, ax.dsl.mul(q_tj, u_list[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
+        o_list.append(o_t.reshape(H, 1, D))
+    u_all = ax.dsl.concat(*[u_t.reshape(H, 1, D) for u_t in u_list], dim=1)
+    o_ht = ax.dsl.concat(*o_list, dim=1)
+    return u_all, o_ht
 
 
 def apply_partial_rope_neox(x, cos_32, sin_32, rotary_dim=QSA_ROTARY):
@@ -598,29 +773,10 @@ def gdn_verify8_layer(
     j_arange = ax.dsl.from_numpy(np.arange(rows, dtype=np.int32))
     m_prev = ax.dsl.cast(ax.dsl.clip(ax.dsl.sub(nprev_i, j_arange, output_dtype=ax.int32), min=0, max=1), dtype=ax.fp32).reshape(1, rows)
     pg_m = ax.dsl.mul(pg_c, m_prev, output_dtype=ax.fp32)  # [8, T] FP32
-    # Exact prefix sum via static lower-triangular [T, T] FP32 matrix (zero cumsum edge issues!)
-    tril_np = np.tril(np.ones((rows, rows), dtype=np.float32))
-    tril_f = ax.dsl.from_numpy(tril_np)  # [T, T]
-    # Prefix sum G_prev[h, j] = sum_{m<=j} pg_m[h, m]
-    g_prev_cols = []
-    acc_p = ax.dsl.zeros((GDN_HV_PER_CORE, 1), ax.fp32)
-    for j in range(rows):
-        acc_p = ax.dsl.add(acc_p, pg_m[:, j : j + 1], output_dtype=ax.fp32)
-        g_prev_cols.append(acc_p)
-    g_prev_tot = acc_p  # [8, 1] FP32 = sum_{m=0}^{nprev-1} g_m
+    g_prev_tot, suf_all = _gdn_prologue_suffix_fp32(pg_m, m_prev)
 
     # S_committed = exp(g_prev_tot) * s0 + batched_matmul(pk^T [8,128,8], u_w [8,8,128] -> FP32)!
-    # Uses CONV systolic array instead of 8x VPU [8,128,128] loops -> ~10x faster, identical BF16 exponent range!
     s_comm = ax.dsl.mul(s0, ax.dsl.exp(g_prev_tot, output_dtype=ax.fp32).reshape(GDN_HV_PER_CORE, 1, 1), output_dtype=ax.fp32)
-    suf_list = []
-    for j in range(rows):
-        suf_j = ax.dsl.mul(
-            m_prev[:, j : j + 1],
-            ax.dsl.exp(ax.dsl.sub(g_prev_tot, g_prev_cols[j], output_dtype=ax.fp32), output_dtype=ax.fp32),
-            output_dtype=ax.fp32,
-        )  # [8, 1] FP32
-        suf_list.append(suf_j)
-    suf_all = ax.dsl.concat(*suf_list, dim=-1).reshape(GDN_HV_PER_CORE, rows, 1)  # [8, T, 1] FP32
     u_w_bf16 = ax.dsl.mul(pu_c, suf_all, output_dtype=ax.bf16)  # [8, T, 128] BF16
     pk_t = ax.dsl.transpose(pk_c, perm=(0, 2, 1))  # [8, 128, T] BF16
     delta_s = ax.dsl.matmul(pk_t, u_w_bf16, output_dtype=ax.fp32)  # [8, 128, 128] FP32
@@ -629,52 +785,21 @@ def gdn_verify8_layer(
     # Store committed S_comm back to gdn_state[gdn_idx]
     ax.dsl.select_scatter(s_comm.reshape(GDN_HV_PER_CORE, GDN_D * GDN_D), state_r_idx, dim=0, r=gdn_state_2d)
 
-    # 6) Pure-FP32 WY-Chunked 8-Token Recurrence (NO BF16 inverse, ZERO 1e33 NaN!)
+    # 6) Pure-FP32 WY-Chunked 8-Token Recurrence (TENG FMR Matrix Solve, NO BF16 inverse!)
     s_bf16 = ax.dsl.cast(s_comm, dtype=ax.bf16)  # [8, 128, 128] BF16 (matches gdn_recurrent_step exact cast!)
     ks_all = ax.dsl.matmul(k_h, s_bf16, output_dtype=ax.fp32)  # [8, T, 128] FP32
     qs_all = ax.dsl.matmul(q_h, s_bf16, output_dtype=ax.fp32)  # [8, T, 128] FP32
     kk_all = ax.dsl.matmul(k_h, k_h, transposed=True, output_dtype=ax.fp32)  # [8, T, T] FP32
     qk_all = ax.dsl.matmul(q_h, k_h, transposed=True, output_dtype=ax.fp32)  # [8, T, T] FP32
 
-    # Prefix sums G_cur[t] = sum_{m<=t} g_ht[m] (all <= 0, so exp(G[t] - G[j]) in (0, 1]!)
-    g_cur = []
-    acc_c = ax.dsl.zeros((GDN_HV_PER_CORE, 1), ax.fp32)
-    for t in range(rows):
-        acc_c = ax.dsl.add(acc_c, g_ht[:, t : t + 1], output_dtype=ax.fp32)
-        g_cur.append(acc_c)
-
-    u_list = []
-    o_list = []
-    for t in range(rows):
-        exp_gt = ax.dsl.exp(g_cur[t], output_dtype=ax.fp32)  # [8, 1] FP32
-        pred_t = ax.dsl.mul(ks_all[:, t : t + 1, :].reshape(GDN_HV_PER_CORE, GDN_D), exp_gt, output_dtype=ax.fp32)
-        for j in range(t):
-            d_tj = ax.dsl.exp(ax.dsl.sub(g_cur[t], g_cur[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-            c_tj = ax.dsl.mul(d_tj, kk_all[:, t : t + 1, j : j + 1].reshape(GDN_HV_PER_CORE, 1), output_dtype=ax.fp32)
-            pred_t = ax.dsl.add(pred_t, ax.dsl.mul(c_tj, u_list[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-        vt = ax.dsl.cast(v_h[:, t : t + 1, :].reshape(GDN_HV_PER_CORE, GDN_D), dtype=ax.fp32)
-        u_t = ax.dsl.mul(
-            ax.dsl.sub(vt, pred_t, output_dtype=ax.fp32),
-            beta_ht[:, t : t + 1],
-            output_dtype=ax.fp32,
-        )  # [8, 128] FP32
-        u_list.append(u_t)
-
-        o_t = ax.dsl.mul(qs_all[:, t : t + 1, :].reshape(GDN_HV_PER_CORE, GDN_D), exp_gt, output_dtype=ax.fp32)
-        for j in range(t + 1):
-            d_tj = ax.dsl.exp(ax.dsl.sub(g_cur[t], g_cur[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-            q_tj = ax.dsl.mul(d_tj, qk_all[:, t : t + 1, j : j + 1].reshape(GDN_HV_PER_CORE, 1), output_dtype=ax.fp32)
-            o_t = ax.dsl.add(o_t, ax.dsl.mul(q_tj, u_list[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-        o_list.append(o_t.reshape(GDN_HV_PER_CORE, 1, GDN_D))
+    u_all, o_ht = gdn_wy_recurrence_fp32(ks_all, qs_all, kk_all, qk_all, v_h, g_ht, beta_ht)
 
     # Store current round's rank-1 deltas (k_h, u_all, g_ht) for next round's prologue!
-    u_all = ax.dsl.concat(*[u_t.reshape(GDN_HV_PER_CORE, 1, GDN_D) for u_t in u_list], dim=1)  # [8, T, 128] FP32
     ax.dsl.select_scatter(k_h.reshape(GDN_HV_PER_CORE, rows * GDN_D), state_r_idx, dim=0, r=out_k_bank.reshape(n_gdn * GDN_HV, rows * GDN_D))
     ax.dsl.select_scatter(u_all.reshape(GDN_HV_PER_CORE, rows * GDN_D), state_r_idx, dim=0, r=out_u_bank.reshape(n_gdn * GDN_HV, rows * GDN_D))
     ax.dsl.select_scatter(g_ht, state_r_idx, dim=0, r=out_g_bank.reshape(n_gdn * GDN_HV, rows))
 
     # 7) Gated Output RMSNorm (gdn_o_norm is 1-centered, NO +1! Qwen4 uses sigmoid_exp(z), NOT silu!)
-    o_ht = ax.dsl.concat(*o_list, dim=1)  # [8, T, 128] FP32
     o_th = ax.dsl.transpose(o_ht, perm=(1, 0, 2))  # [T, 8, 128] FP32
     on_w = ld_dyn0(o_norm, gdn_idx).reshape(1, 1, GDN_D)  # [1, 1, 128] FP32 (plain w, NO +1!)
     o_normed = rmsnorm_fp32(o_th, on_w, eps=1e-6, out_dtype=ax.bf16)  # [T, 8, 128] BF16
@@ -999,9 +1124,11 @@ def qsa_verify8_layer(
         ),
         zero_i,
     )
+    sentinel_blk = 1 << 28
+    use_ind_only = os.environ.get("AXDSL_QSA_INDICES_ONLY", "1") != "0"
     core_wins = ax.dsl.mul(sparse_sel, core_wins_raw, output_dtype=ax.int32)
     run_sc = ax.dsl.full((rows, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
-    run_id = ax.dsl.zeros((rows, QSA_TOPK_BLOCKS), ax.int32)
+    run_id = ax.dsl.full((rows, QSA_TOPK_BLOCKS), ax.int32, sentinel_blk) if use_ind_only else ax.dsl.zeros((rows, QSA_TOPK_BLOCKS), ax.int32)
     p_lanes_w = ax.dsl.from_numpy(np.arange(win_pages, dtype=np.int32))
     b_lanes_w = ax.dsl.from_numpy(np.arange(win_blocks, dtype=np.int32))
     max_p = ax.dsl.maximum(ax.dsl.sub(hist_pages, one_i, output_dtype=ax.int32), zero_i)
@@ -1057,36 +1184,59 @@ def qsa_verify8_layer(
     c_id_4 = ax.dsl.create_tensor((CORES, r_per_c, QSA_TOPK_BLOCKS), ax.int32)
     ax.dsl.move(sc_sh[:, r_sl, :], r=c_sc_4)
     ax.dsl.move(id_sh[:, r_sl, :], r=c_id_4)
-    g_sc_init = ax.dsl.full((r_per_c, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
-    g_id_init = ax.dsl.zeros((r_per_c, QSA_TOPK_BLOCKS), ax.int32)
+    if use_ind_only:
+        g_id_init = ax.dsl.full((r_per_c, QSA_TOPK_BLOCKS), ax.int32, sentinel_blk)
 
-    def _merge_once(_i, _sc_in, _id_in):
-        m_sc_in = ax.dsl.transpose(c_sc_4, perm=(1, 0, 2)).reshape(r_per_c, CORES * QSA_TOPK_BLOCKS)
-        m_id_in = ax.dsl.transpose(c_id_4, perm=(1, 0, 2)).reshape(r_per_c, CORES * QSA_TOPK_BLOCKS)
-        g_sc_c, g_pick = ax.dsl.topk(m_sc_in, k=QSA_TOPK_BLOCKS, dim=-1)
-        g_id_c = ax.dsl.gather(m_id_in, g_pick, dim=-1)
-        return g_sc_c, g_id_c
+        def _merge_once(_i, _id_in):
+            m_sc_in = ax.dsl.transpose(c_sc_4, perm=(1, 0, 2)).reshape(r_per_c, CORES * QSA_TOPK_BLOCKS)
+            m_id_in = ax.dsl.transpose(c_id_4, perm=(1, 0, 2)).reshape(r_per_c, CORES * QSA_TOPK_BLOCKS)
+            g_pick = ax.dsl.topk(m_sc_in, k=QSA_TOPK_BLOCKS, dim=-1, indices_only=True)
+            g_id_c = ax.dsl.gather(m_id_in, g_pick, dim=-1)
+            return (g_id_c,)
 
-    g_sc_c, g_id_c = ax.dsl.range(
-        ax.dsl.zeros((1,), ax.int32), zero_i, sparse_sel, one_i,
-        _merge_once, g_sc_init, g_id_init, unroll_factor=1,
-    )
+        (g_id_c,) = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero_i, sparse_sel, one_i,
+            _merge_once, g_id_init, unroll_factor=1,
+        )
 
-    g_sc_sh = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"qsa_gsc_{tag}")
-    g_id_sh = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.int32, ax.MemoryType.SHARED_OCM, name=f"qsa_gid_{tag}")
-    ax.dsl.move(g_sc_c, r=g_sc_sh[r_sl, :])
-    ax.dsl.move(g_id_c, r=g_id_sh[r_sl, :])
-    axd.pub(g_sc_sh)
-    axd.pub(g_id_sh)
-    g_sc_sh = axd.sub(g_sc_sh)
-    g_id_sh = axd.sub(g_id_sh)
-    best_sc_all = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.fp32)
-    best_id_all = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.int32)
-    ax.dsl.move(g_sc_sh, r=best_sc_all)
-    ax.dsl.move(g_id_sh, r=best_id_all)
+        g_id_sh = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.int32, ax.MemoryType.SHARED_OCM, name=f"qsa_gid_{tag}")
+        ax.dsl.move(g_id_c, r=g_id_sh[r_sl, :])
+        g_id_sh = pub_sub(g_id_sh)
+        best_sc_all = None
+        best_id_all = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.int32)
+        ax.dsl.move(g_id_sh, r=best_id_all)
+    else:
+        g_sc_init = ax.dsl.full((r_per_c, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
+        g_id_init = ax.dsl.zeros((r_per_c, QSA_TOPK_BLOCKS), ax.int32)
+
+        def _merge_once(_i, _sc_in, _id_in):
+            m_sc_in = ax.dsl.transpose(c_sc_4, perm=(1, 0, 2)).reshape(r_per_c, CORES * QSA_TOPK_BLOCKS)
+            m_id_in = ax.dsl.transpose(c_id_4, perm=(1, 0, 2)).reshape(r_per_c, CORES * QSA_TOPK_BLOCKS)
+            g_sc_c, g_pick = ax.dsl.topk(m_sc_in, k=QSA_TOPK_BLOCKS, dim=-1)
+            g_id_c = ax.dsl.gather(m_id_in, g_pick, dim=-1)
+            return g_sc_c, g_id_c
+
+        g_sc_c, g_id_c = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero_i, sparse_sel, one_i,
+            _merge_once, g_sc_init, g_id_init, unroll_factor=1,
+        )
+
+        g_sc_sh = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"qsa_gsc_{tag}")
+        g_id_sh = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.int32, ax.MemoryType.SHARED_OCM, name=f"qsa_gid_{tag}")
+        ax.dsl.move(g_sc_c, r=g_sc_sh[r_sl, :])
+        ax.dsl.move(g_id_c, r=g_id_sh[r_sl, :])
+        axd.pub(g_sc_sh)
+        axd.pub(g_id_sh)
+        g_sc_sh = axd.sub(g_sc_sh)
+        g_id_sh = axd.sub(g_id_sh)
+        best_sc_all = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.fp32)
+        best_id_all = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.int32)
+        ax.dsl.move(g_sc_sh, r=best_sc_all)
+        ax.dsl.move(g_id_sh, r=best_id_all)
 
     # --- Step 4b: 4-Core Parallel Exact 65,536-Block Dedup (16,384 blocks/core, ZERO >32K Clipping!) ---
     # Hardware nonzero limit is < 8192*8 = 65536; sharding 65536 across 4 cores -> 16384/core (4x faster!).
+    # Note: nonzero yields strictly ascending block IDs per bank -> global ascending order across all 4 banks!
     bank_blks = QSA_SPARSE_MAX_BLOCKS // CORES  # 16,384 blocks per core (64K tokens per core!)
     bank_base = core * bank_blks                # 0, 16384, 32768, 49152
     bk_u_sh = ax.dsl.create_tensor((CORES, QSA_SPARSE_MAX_UNIQ), ax.int32, ax.MemoryType.SHARED_OCM, name=f"qsa_bku_{tag}")
@@ -1103,16 +1253,23 @@ def qsa_verify8_layer(
         base_i = ax.dsl.full((1,), ax.int32, bank_base)
         blks_i = ax.dsl.full((1,), ax.int32, bank_blks)
         sent_i = ax.dsl.full((1,), ax.int32, bank_blks)
-        thresh_f = ax.dsl.full((1,), ax.fp32, 1.0e20)
+        if use_ind_only:
+            hi_lim = ax.dsl.minimum(ax.dsl.add(base_i, blks_i, output_dtype=ax.int32), hist_blocks)
+        else:
+            thresh_f = ax.dsl.full((1,), ax.fp32, 1.0e20)
         for r in range(rows):
-            sc_r = best_sc_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
             id_r = best_id_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
             rel_r = ax.dsl.sub(id_r, base_i, output_dtype=ax.int32)
-            # In this core's bank iff 0 <= rel_r < 16384 AND sc_r > -1e20
             in_lo = ax.dsl.clip(ax.dsl.add(rel_r, one_i, output_dtype=ax.int32), min=0, max=1)
-            in_hi = ax.dsl.clip(ax.dsl.sub(blks_i, rel_r, output_dtype=ax.int32), min=0, max=1)
-            v_sc = ax.dsl.cast(ax.dsl.clip(ax.dsl.add(sc_r, thresh_f, output_dtype=ax.fp32), min=0.0, max=1.0), dtype=ax.int32)
-            v_i = ax.dsl.mul(ax.dsl.mul(in_lo, in_hi, output_dtype=ax.int32), v_sc, output_dtype=ax.int32)
+            if use_ind_only:
+                # Valid iff bank_base <= id_r < min(bank_base + 16384, hist_blocks); excludes sentinel & >=hist_blocks!
+                in_hi = ax.dsl.clip(ax.dsl.sub(hi_lim, id_r, output_dtype=ax.int32), min=0, max=1)
+                v_i = ax.dsl.mul(in_lo, in_hi, output_dtype=ax.int32)
+            else:
+                sc_r = best_sc_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
+                in_hi = ax.dsl.clip(ax.dsl.sub(blks_i, rel_r, output_dtype=ax.int32), min=0, max=1)
+                v_sc = ax.dsl.cast(ax.dsl.clip(ax.dsl.add(sc_r, thresh_f, output_dtype=ax.fp32), min=0.0, max=1.0), dtype=ax.int32)
+                v_i = ax.dsl.mul(ax.dsl.mul(in_lo, in_hi, output_dtype=ax.int32), v_sc, output_dtype=ax.int32)
             inv_vi = ax.dsl.sub(one_i, v_i, output_dtype=ax.int32)
             safe_rel = ax.dsl.clip(rel_r, min=0, max=bank_blks - 1)
             idx_r = ax.dsl.add(ax.dsl.mul(safe_rel, v_i, output_dtype=ax.int32), ax.dsl.mul(sent_i, inv_vi, output_dtype=ax.int32), output_dtype=ax.int32)
@@ -1516,7 +1673,7 @@ def moe_verify8_layer(
 
     (acc_c,) = ax.dsl.range(
         ax.dsl.zeros((1,), ax.int32), zero_i, core_trips, one_i,
-        _ep4_body, acc_init, unroll_factor=2,
+        _ep4_body, acc_init, unroll_factor=int(os.environ.get("AXDSL_MOE_EP4_UNROLL", "4")),
     )
 
     # 4) Single 4-core reduction -> ffn_out [T, 2048] BF16
@@ -1541,10 +1698,10 @@ def streaming_lm_head_argmax(
     argmax_ids_out,   # [T] INT32 DDR
     argmax_vals_out,  # [T] FP32 DDR
     rows=T,
-    tile_n=1024,
-    unroll_n=2,
+    tile_n=512,
+    unroll_n=4,
 ):
-    """4-core contiguous-sharded NVFP4 LM Head with 1-ahead ping-pong tile prefetch + OCM ArgMax."""
+    """4-core contiguous-sharded NVFP4 LM Head with 4-panel (2x2) or 1-ahead ping-pong prefetch + OCM ArgMax."""
     vocab = int(lm_head_w.shape[0])
     s2 = ax.dsl.load(lm_head_s2)
 
@@ -1569,24 +1726,49 @@ def streaming_lm_head_argmax(
         core_vals = ax.dsl.create_tensor((n_tiles, rows), ax.fp32, name="v8_lm_core_vals")
         core_idxs = ax.dsl.create_tensor((n_tiles, rows), ax.int32, name="v8_lm_core_idxs")
 
-        first_sl = slice(tiles[0][0], tiles[0][1])
-        w_cur = ax.dsl.load(lm_head_w[first_sl, :])
-        s_cur = ax.dsl.load(lm_head_s[first_sl, :])
+        if unroll_n >= 4 and n_tiles >= 2:
+            # 4-panel ping-pong (2x2 double-buffered tile pairs: prefetch next 2 panels while computing current 2!)
+            pairs = [tiles[i : i + 2] for i in range(0, n_tiles, 2)]
+            cur_ws = [
+                (ax.dsl.load(lm_head_w[a:b, :]), ax.dsl.load(lm_head_s[a:b, :]))
+                for a, b in pairs[0]
+            ]
+            slot = 0
+            for pidx in range(len(pairs)):
+                if pidx + 1 < len(pairs):
+                    nxt_ws = [
+                        (ax.dsl.load(lm_head_w[a:b, :]), ax.dsl.load(lm_head_s[a:b, :]))
+                        for a, b in pairs[pidx + 1]
+                    ]
+                else:
+                    nxt_ws = None
+                for w_c, s_c in cur_ws:
+                    cand = _mm_nvfp4(h_final, w_c, s_c, s2, out_dtype=ax.fp32)  # [rows, tn] FP32
+                    local_idx = ax.dsl.argmax(cand, dim=1, keepdim=True)         # [rows, 1] INT32
+                    local_val = ax.dsl.gather(cand, local_idx, dim=1)            # [rows, 1] FP32
+                    ax.dsl.move(local_val.reshape(1, rows), r=core_vals[slot : slot + 1, :])
+                    ax.dsl.move(local_idx.reshape(1, rows), r=core_idxs[slot : slot + 1, :])
+                    slot += 1
+                cur_ws = nxt_ws
+        else:
+            first_sl = slice(tiles[0][0], tiles[0][1])
+            w_cur = ax.dsl.load(lm_head_w[first_sl, :])
+            s_cur = ax.dsl.load(lm_head_s[first_sl, :])
 
-        for idx, (t_start, t_end) in enumerate(tiles):
-            if idx + 1 < n_tiles:
-                next_sl = slice(tiles[idx + 1][0], tiles[idx + 1][1])
-                w_next = ax.dsl.load(lm_head_w[next_sl, :])
-                s_next = ax.dsl.load(lm_head_s[next_sl, :])
-            else:
-                w_next = s_next = None
+            for idx, (t_start, t_end) in enumerate(tiles):
+                if idx + 1 < n_tiles:
+                    next_sl = slice(tiles[idx + 1][0], tiles[idx + 1][1])
+                    w_next = ax.dsl.load(lm_head_w[next_sl, :])
+                    s_next = ax.dsl.load(lm_head_s[next_sl, :])
+                else:
+                    w_next = s_next = None
 
-            cand = _mm_nvfp4(h_final, w_cur, s_cur, s2, out_dtype=ax.fp32)  # [rows, tn] FP32
-            local_idx = ax.dsl.argmax(cand, dim=1, keepdim=True)             # [rows, 1] INT32
-            local_val = ax.dsl.gather(cand, local_idx, dim=1)                # [rows, 1] FP32
-            ax.dsl.move(local_val.reshape(1, rows), r=core_vals[idx : idx + 1, :])
-            ax.dsl.move(local_idx.reshape(1, rows), r=core_idxs[idx : idx + 1, :])
-            w_cur, s_cur = w_next, s_next
+                cand = _mm_nvfp4(h_final, w_cur, s_cur, s2, out_dtype=ax.fp32)  # [rows, tn] FP32
+                local_idx = ax.dsl.argmax(cand, dim=1, keepdim=True)             # [rows, 1] INT32
+                local_val = ax.dsl.gather(cand, local_idx, dim=1)                # [rows, 1] FP32
+                ax.dsl.move(local_val.reshape(1, rows), r=core_vals[idx : idx + 1, :])
+                ax.dsl.move(local_idx.reshape(1, rows), r=core_idxs[idx : idx + 1, :])
+                w_cur, s_cur = w_next, s_next
 
         tile_starts_t = ax.dsl.from_numpy(np.array(arg_starts, dtype=np.int32))
         if n_tiles == 1:

@@ -466,7 +466,9 @@ def qwen4_verify_4x8_fused(
     streaming_lm_head_argmax(
         h_final, lm_head_w, lm_head_s, lm_head_s2, core,
         argmax_ids_out.reshape(ROWS_4X8), argmax_vals_out.reshape(ROWS_4X8),
-        rows=ROWS_4X8, tile_n=1024, unroll_n=2,
+        rows=ROWS_4X8,
+        tile_n=int(os.environ.get("AXDSL_LM_TILE_N", "512")),
+        unroll_n=int(os.environ.get("AXDSL_LM_UNROLL", "4")),
     )
 
     return (
@@ -487,40 +489,68 @@ def qwen4_lm_head32(
     lm_head_s2,    # [1] FP32
     logits_out,    # [32, 248320] FP32
 ):
-    """4-core streaming NVFP4 LM Head for non-greedy/grammar 4x8 multi-slot fallback."""
+    """4-core contiguous-sharded streaming NVFP4 LM Head with 4-panel ping-pong & coalesced DDR stores."""
     core = ax.program_id(0)
-    vocab = lm_head_w.shape[0]
-    tile_n = 1024
-    unroll_n = 2
-    total_tiles = math.ceil(vocab / tile_n)
-    total_groups = total_tiles // unroll_n
+    rows = int(h_final_in.shape[0])
+    vocab = int(lm_head_w.shape[0])
+    unroll_n = int(os.environ.get("AXDSL_LM32_UNROLL", "4"))
+    tile_n = int(os.environ.get("AXDSL_LM32_TILE_N", "1024"))
+    store_chunk = int(os.environ.get("AXDSL_LM32_CHUNK", "4096" if tile_n >= 1024 else "2048"))
 
     h_loc = ax.dsl.load(h_final_in)
     s2 = ax.dsl.load(lm_head_s2)
 
-    for g_idx in range(core, total_groups, CORES):
-        base = g_idx * unroll_n * tile_n
-        ws, ss, sls = [], [], []
-        for u in range(unroll_n):
-            off = base + u * tile_n
-            end = min(vocab, off + tile_n)
-            sls.append(slice(off, end))
-            ws.append(ax.dsl.load(lm_head_w[off:end, :]))
-            ss.append(ax.dsl.load(lm_head_s[off:end, :]))
-        for u in range(unroll_n):
-            lg = ax.dsl.matmul(h_loc, ws[u], w_scale=ss[u], w_scale2=s2, transposed=True, output_dtype=ax.fp32)
-            ax.dsl.store(lg, r=logits_out[:, sls[u]])
+    base_vocab = ((vocab + CORES - 1) // CORES + 15) // 16 * 16
+    v0 = min(core * base_vocab, vocab)
+    v1 = min(v0 + base_vocab, vocab)
 
-    for t_idx in range(total_groups * unroll_n, total_tiles):
-        if t_idx % CORES != core:
-            continue
-        off = t_idx * tile_n
-        end = min(vocab, off + tile_n)
-        lg = ax.dsl.matmul(
-            h_loc, ax.dsl.load(lm_head_w[off:end, :]),
-            w_scale=ax.dsl.load(lm_head_s[off:end, :]), w_scale2=s2,
-            transposed=True, output_dtype=ax.fp32,
-        )
-        ax.dsl.store(lg, r=logits_out[:, off:end])
+    tiles = []
+    for cs in range(v0, v1, store_chunk):
+        ce = min(cs + store_chunk, v1)
+        for ts in range(cs, ce, tile_n):
+            te = min(ts + tile_n, ce)
+            tiles.append((cs, ce, ts, te))
+
+    n_tiles = len(tiles)
+    if n_tiles > 0:
+        chunk_out = None
+        if unroll_n >= 4 and n_tiles >= 2:
+            # 4-panel ring lookahead (or 2x2 ping-pong when tile_n=512): continuous DMA/CONV overlap + 0 swap!
+            depth = min(3, n_tiles) if tile_n <= 512 else min(2, n_tiles)
+            wq = [ax.dsl.load(lm_head_w[tiles[i][2] : tiles[i][3], :]) for i in range(depth)]
+            sq = [ax.dsl.load(lm_head_s[tiles[i][2] : tiles[i][3], :]) for i in range(depth)]
+            for idx, (cs, ce, ts, te) in enumerate(tiles):
+                if idx + depth < n_tiles:
+                    nsl = slice(tiles[idx + depth][2], tiles[idx + depth][3])
+                    wq.append(ax.dsl.load(lm_head_w[nsl, :]))
+                    sq.append(ax.dsl.load(lm_head_s[nsl, :]))
+                w_c, s_c = wq.pop(0), sq.pop(0)
+                if ts == cs:
+                    chunk_out = ax.dsl.create_tensor((rows, ce - cs), ax.fp32)
+                ax.dsl.matmul(
+                    h_loc, w_c, w_scale=s_c, w_scale2=s2,
+                    transposed=True, output_dtype=ax.fp32, r=chunk_out[:, ts - cs : te - cs],
+                )
+                if te == ce:
+                    ax.dsl.store(chunk_out, r=logits_out[:, cs:ce])
+        else:
+            w_cur = ax.dsl.load(lm_head_w[tiles[0][2] : tiles[0][3], :])
+            s_cur = ax.dsl.load(lm_head_s[tiles[0][2] : tiles[0][3], :])
+            for idx, (cs, ce, ts, te) in enumerate(tiles):
+                if idx + 1 < n_tiles:
+                    nsl = slice(tiles[idx + 1][2], tiles[idx + 1][3])
+                    w_nxt = ax.dsl.load(lm_head_w[nsl, :])
+                    s_nxt = ax.dsl.load(lm_head_s[nsl, :])
+                else:
+                    w_nxt = s_nxt = None
+                if ts == cs:
+                    chunk_out = ax.dsl.create_tensor((rows, ce - cs), ax.fp32)
+                ax.dsl.matmul(
+                    h_loc, w_cur, w_scale=s_cur, w_scale2=s2,
+                    transposed=True, output_dtype=ax.fp32, r=chunk_out[:, ts - cs : te - cs],
+                )
+                if te == ce:
+                    ax.dsl.store(chunk_out, r=logits_out[:, cs:ce])
+                w_cur, s_cur = w_nxt, s_nxt
 
     return logits_out

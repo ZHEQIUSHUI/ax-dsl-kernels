@@ -300,7 +300,7 @@ def compile_verify_8x4(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="/data/qtang/qwen4-work/multiuser/build_p3_8x4")
+    ap.add_argument("--out", default="./output/v8x4")
     ap.add_argument("--vocab", type=int, default=248320)
     ap.add_argument("--only", choices=["all", "draft", "verify"], default="all")
     ap.add_argument("--qsa-nvfp4", action="store_true", help="Compile QSA W_q/k/v/o as NVFP4")

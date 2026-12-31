@@ -24,8 +24,8 @@ sys.path.insert(0, str(_DF2_ROOT / "tools"))
 from qwen4_verify8_fused import qwen4_verify8_fused
 from qwen4_verify8_ops import HIDDEN, T
 
-BANKS_JSON = Path("/data/qtang/modelzoo-ax8860/models/Qwen4-35B-A3B-AX8860-llama.cpp/kernels/qwen4exp-banks.json")
-HF_DFLASH2 = Path("/data/junda/hf/Qwen4-35B-A3B-Dflash2")
+BANKS_JSON = Path("qwen4exp-banks.json")
+HF_DFLASH2 = Path("./hf/Qwen4-35B-A3B-Dflash2")
 
 
 def compile_verify8_fused(
@@ -350,7 +350,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--pack", action="store_true")
-    ap.add_argument("--out", default="/data/qtang/qwen4-work/dflash2/build")
+    ap.add_argument("--out", default="./output/dflash2")
     ap.add_argument("--vocab", type=int, default=248320)
     ap.add_argument("--qsa-nvfp4", action="store_true")
     ap.add_argument("--shared-nvfp4", action="store_true")

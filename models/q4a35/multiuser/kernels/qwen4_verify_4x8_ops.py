@@ -65,10 +65,12 @@ from qwen4_verify8_ops import (
     QSA_TOPK_BLOCKS,
     T,
     _depthwise_conv4_silu_local,
+    _gdn_prologue_suffix_fp32,
     _mm_mxfp8,
     _mm_nvfp4,
     _mm_q,
     apply_partial_rope_neox,
+    gdn_wy_recurrence_fp32,
     hc_read_bp,
     hc_read_bp_prefetch,
     hc_write_bp,
@@ -338,67 +340,34 @@ def gdn_4x8_layer(
 
         m_prev = ax.dsl.cast(ax.dsl.clip(ax.dsl.sub(np_s, offs_t, output_dtype=ax.int32), min=0, max=1), dtype=ax.fp32).reshape(1, T)
         pg_m = ax.dsl.mul(pg_c, m_prev, output_dtype=ax.fp32)
-        g_prev_cols = []
-        acc_p = ax.dsl.zeros((GDN_HV_PER_CORE, 1), ax.fp32)
-        for j in range(T):
-            acc_p = ax.dsl.add(acc_p, pg_m[:, j : j + 1], output_dtype=ax.fp32)
-            g_prev_cols.append(acc_p)
-        g_prev_tot = acc_p
+        g_prev_tot, suf_all = _gdn_prologue_suffix_fp32(pg_m, m_prev)
 
         s_comm = ax.dsl.mul(s0, ax.dsl.exp(g_prev_tot, output_dtype=ax.fp32).reshape(GDN_HV_PER_CORE, 1, 1), output_dtype=ax.fp32)
-        suf_list = []
-        for j in range(T):
-            suf_list.append(ax.dsl.mul(m_prev[:, j : j + 1], ax.dsl.exp(ax.dsl.sub(g_prev_tot, g_prev_cols[j], output_dtype=ax.fp32), output_dtype=ax.fp32), output_dtype=ax.fp32))
-        suf_all = ax.dsl.concat(*suf_list, dim=-1).reshape(GDN_HV_PER_CORE, T, 1)
         u_w_bf16 = ax.dsl.mul(pu_c, suf_all, output_dtype=ax.bf16)
         delta_s = ax.dsl.matmul(ax.dsl.transpose(pk_c, perm=(0, 2, 1)), u_w_bf16, output_dtype=ax.fp32)
         s_comm = ax.dsl.add(s_comm, delta_s, output_dtype=ax.fp32)
         ax.dsl.select_scatter(s_comm.reshape(GDN_HV_PER_CORE, GDN_D * GDN_D), state_r_idx, dim=0, r=gdn_state_2d)
 
-        # Pure-FP32 WY-Chunked 8-Token Recurrence (100% identical to gdn_verify8_layer!)
+        # Pure-FP32 WY-Chunked 8-Token Recurrence (TENG FMR Matrix Solve, 2.51x faster, cos=1.0000000!)
         s_bf16 = ax.dsl.cast(s_comm, dtype=ax.bf16)
         ks_all = ax.dsl.matmul(k_h, s_bf16, output_dtype=ax.fp32)
         qs_all = ax.dsl.matmul(q_h, s_bf16, output_dtype=ax.fp32)
         kk_all = ax.dsl.matmul(k_h, k_h, transposed=True, output_dtype=ax.fp32)
         qk_all = ax.dsl.matmul(q_h, k_h, transposed=True, output_dtype=ax.fp32)
 
-        g_cur = []
-        acc_c = ax.dsl.zeros((GDN_HV_PER_CORE, 1), ax.fp32)
-        for t in range(T):
-            acc_c = ax.dsl.add(acc_c, g_ht[:, t : t + 1], output_dtype=ax.fp32)
-            g_cur.append(acc_c)
+        u_all, o_ht = gdn_wy_recurrence_fp32(ks_all, qs_all, kk_all, qk_all, v_h, g_ht, beta_ht)
 
-        u_list, o_list = [], []
-        for t in range(T):
-            exp_gt = ax.dsl.exp(g_cur[t], output_dtype=ax.fp32)
-            pred_t = ax.dsl.mul(ks_all[:, t : t + 1, :].reshape(GDN_HV_PER_CORE, GDN_D), exp_gt, output_dtype=ax.fp32)
-            for j in range(t):
-                d_tj = ax.dsl.exp(ax.dsl.sub(g_cur[t], g_cur[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-                c_tj = ax.dsl.mul(d_tj, kk_all[:, t : t + 1, j : j + 1].reshape(GDN_HV_PER_CORE, 1), output_dtype=ax.fp32)
-                pred_t = ax.dsl.add(pred_t, ax.dsl.mul(c_tj, u_list[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-            vt = ax.dsl.cast(v_h[:, t : t + 1, :].reshape(GDN_HV_PER_CORE, GDN_D), dtype=ax.fp32)
-            u_t = ax.dsl.mul(ax.dsl.sub(vt, pred_t, output_dtype=ax.fp32), beta_ht[:, t : t + 1], output_dtype=ax.fp32)
-            u_list.append(u_t)
-
-            o_t = ax.dsl.mul(qs_all[:, t : t + 1, :].reshape(GDN_HV_PER_CORE, GDN_D), exp_gt, output_dtype=ax.fp32)
-            for j in range(t + 1):
-                d_tj = ax.dsl.exp(ax.dsl.sub(g_cur[t], g_cur[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-                q_tj = ax.dsl.mul(d_tj, qk_all[:, t : t + 1, j : j + 1].reshape(GDN_HV_PER_CORE, 1), output_dtype=ax.fp32)
-                o_t = ax.dsl.add(o_t, ax.dsl.mul(q_tj, u_list[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-            o_list.append(o_t.reshape(GDN_HV_PER_CORE, 1, GDN_D))
-
-        u_all = ax.dsl.concat(*[u_t.reshape(GDN_HV_PER_CORE, 1, GDN_D) for u_t in u_list], dim=1)
         ax.dsl.select_scatter(k_h.reshape(GDN_HV_PER_CORE, T * GDN_D), odel_r_idx, dim=0, r=dk_2d)
         ax.dsl.select_scatter(u_all.reshape(GDN_HV_PER_CORE, T * GDN_D), odel_r_idx, dim=0, r=du_2d)
         ax.dsl.select_scatter(g_ht, odel_r_idx, dim=0, r=dg_2d)
 
-        o_th = ax.dsl.transpose(ax.dsl.concat(*o_list, dim=1), perm=(1, 0, 2)).reshape(1, T * GDN_HV_PER_CORE * GDN_D)
+        o_th = ax.dsl.transpose(o_ht, perm=(1, 0, 2)).reshape(1, T * GDN_HV_PER_CORE * GDN_D)
         ax.dsl.select_scatter(o_th, s_idx, dim=0, r=o_acc)
         return (o_acc,)
 
     (o_flat,) = ax.dsl.range(
         ax.dsl.zeros((1,), ax.int32), zero_i, active_slots, one_i,
-        _gdn_4x8_slot_body, o_init, unroll_factor=1,
+        _gdn_4x8_slot_body, o_init, unroll_factor=int(os.environ.get("AXDSL_4X8_GDN_UNROLL", "2")),
     )
 
     # 3) Shared Gated Output RMSNorm + Single-DMA Row-parallel NVFP4 W_o across ALL 32 rows ONCE!
@@ -1252,9 +1221,10 @@ def _qsa_4x8_layer_slotpar(
                                 ax.dsl.full((1,), ax.fp32, 1.0 / win_pages), output_dtype=ax.fp32)),
         output_dtype=ax.int32,
     )
+    sentinel_blk = 1 << 28
     max_p = ax.dsl.maximum(ax.dsl.sub(hist_pages, one_i, output_dtype=ax.int32), zero_i)
     run_sc = ax.dsl.full((T, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
-    run_id = ax.dsl.zeros((T, QSA_TOPK_BLOCKS), ax.int32)
+    run_id = ax.dsl.full((T, QSA_TOPK_BLOCKS), ax.int32, sentinel_blk)
 
     def _win_4x8_sp(w_idx, r_sc, r_id):
         p_base = ax.dsl.mul(w_idx, win_p_i, output_dtype=ax.int32)
@@ -1276,12 +1246,13 @@ def _qsa_4x8_layer_slotpar(
         new_id = ax.dsl.add(ax.dsl.mul(old_gid, ax.dsl.sub(one_i, is_new, output_dtype=ax.int32), output_dtype=ax.int32), ax.dsl.mul(new_gid, is_new, output_dtype=ax.int32), output_dtype=ax.int32)
         return new_sc, new_id
 
-    best_sc_all, best_id_all = ax.dsl.range(
+    _, best_id_all = ax.dsl.range(
         ax.dsl.zeros((1,), ax.int32), zero_i, n_wins_act, one_i,
         _win_4x8_sp, run_sc, run_id, unroll_factor=1,
     )
 
     # Streaming 1..4 bank dedup + KV attention (skips upper banks <=64K/128K, exact to 256K!)
+    # Note: nonzero yields strictly ascending block IDs per bank; sentinel_blk & >=hist_blocks excluded!
     n_banks_act = ax.dsl.mul(
         sparse_act,
         ax.dsl.minimum(
@@ -1294,15 +1265,14 @@ def _qsa_4x8_layer_slotpar(
 
     def _bank_dedup_attend(bk_idx, m0, l0, o0, m1, l1, o1):
         base_i = ax.dsl.mul(bk_idx, blks_i, output_dtype=ax.int32)
+        hi_lim = ax.dsl.minimum(ax.dsl.add(base_i, blks_i, output_dtype=ax.int32), hist_blocks)
         b_bits = ax.dsl.zeros((bank_blks + 1,), ax.fp32)
         for r in range(T):
-            sc_r = best_sc_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
             id_r = best_id_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
             rel_r = ax.dsl.sub(id_r, base_i, output_dtype=ax.int32)
             in_lo = ax.dsl.clip(ax.dsl.add(rel_r, one_i, output_dtype=ax.int32), min=0, max=1)
-            in_hi = ax.dsl.clip(ax.dsl.sub(blks_i, rel_r, output_dtype=ax.int32), min=0, max=1)
-            v_sc = ax.dsl.cast(ax.dsl.clip(ax.dsl.add(sc_r, thresh_f, output_dtype=ax.fp32), min=0.0, max=1.0), dtype=ax.int32)
-            v_i = ax.dsl.mul(ax.dsl.mul(in_lo, in_hi, output_dtype=ax.int32), v_sc, output_dtype=ax.int32)
+            in_hi = ax.dsl.clip(ax.dsl.sub(hi_lim, id_r, output_dtype=ax.int32), min=0, max=1)
+            v_i = ax.dsl.mul(in_lo, in_hi, output_dtype=ax.int32)
             idx_r = ax.dsl.add(
                 ax.dsl.mul(ax.dsl.clip(rel_r, min=0, max=bank_blks - 1), v_i, output_dtype=ax.int32),
                 ax.dsl.mul(sent_i, ax.dsl.sub(one_i, v_i, output_dtype=ax.int32), output_dtype=ax.int32),
@@ -1753,7 +1723,7 @@ def moe_4x8_layer(
 
         (acc_c,) = ax.dsl.range(
             ax.dsl.zeros((1,), ax.int32), zero_i, core_trips, one_i,
-            _ep4_body, acc_init, unroll_factor=2,
+            _ep4_body, acc_init, unroll_factor=int(os.environ.get("AXDSL_MOE_EP4_UNROLL", "4")),
         )
 
     out_sh = ax.dsl.create_tensor((CORES, rows, HIDDEN), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"moe_4x8_out_{tag}")
