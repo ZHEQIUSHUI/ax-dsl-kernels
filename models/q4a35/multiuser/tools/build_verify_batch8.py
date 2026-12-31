@@ -222,7 +222,7 @@ def compile_batch8(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="/data/qtang/qwen4-work/multiuser/build")
+    ap.add_argument("--out", default="./output/batch8")
     ap.add_argument("--vocab", type=int, default=248320)
     ap.add_argument("--qsa-nvfp4", action="store_true")
     ap.add_argument("--shared-nvfp4", action="store_true")

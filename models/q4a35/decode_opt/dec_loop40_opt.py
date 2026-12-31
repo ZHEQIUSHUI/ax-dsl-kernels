@@ -75,6 +75,7 @@ from qwen4_verify8_ops import (  # noqa: E402
     QSA_PAGE,
     QSA_ROTARY,
     QSA_TOPK_BLOCKS,
+    _dot_last_fp32,
     _mm_mxfp8,
     _mm_nvfp4,
     apply_partial_rope_neox,
@@ -378,10 +379,7 @@ def gdn_dec1_layer(
     pred_b = ax.dsl.mul(ks_b, eg_b, output_dtype=ax.fp32)
     u_b = ax.dsl.mul(ax.dsl.sub(v_b, pred_b, output_dtype=ax.fp32), bt_b, output_dtype=ax.fp32)
 
-    qk_b = ax.dsl.sum(
-        ax.dsl.mul(ax.dsl.cast(q_b, dtype=ax.fp32), ax.dsl.cast(k_b, dtype=ax.fp32), output_dtype=ax.fp32),
-        dim=-1, keepdim=True, output_dtype=ax.fp32,
-    )
+    qk_b = _dot_last_fp32(q_b, k_b)
     o_b = ax.dsl.add(
         ax.dsl.mul(qs_b, eg_b, output_dtype=ax.fp32),
         ax.dsl.mul(qk_b, u_b, output_dtype=ax.fp32),

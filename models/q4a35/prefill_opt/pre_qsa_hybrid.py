@@ -40,7 +40,7 @@ os.environ.setdefault("DISABLE_BF16_NMC", "1")
 os.environ.setdefault("OPT_COMPACT_FAST", "1")
 os.environ.setdefault("OPT_COMPACT_UNROLL", "2")
 
-NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "/data/qtang/qwen4-work/prefill_opt/npu_work"))
+NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "./output/prefill_opt"))
 HERE = Path(__file__).resolve().parent
 TOOLS_DIR = HERE.parent / "tools"
 for _p in (

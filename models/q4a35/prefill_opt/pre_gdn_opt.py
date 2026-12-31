@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "/data/qtang/qwen4-work/prefill_opt/npu_work"))
+NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "./output/prefill_opt"))
 TOOLS_DIR = HERE.parent / "tools"
 for p in (
     str(TOOLS_DIR),
