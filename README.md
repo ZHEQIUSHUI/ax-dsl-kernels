@@ -16,6 +16,7 @@ at load and runs a kernel directory through the model adapter its `manifest.json
 | `models/qwen3_embedding` | Qwen3-Embedding-0.6B | `qwen3` |
 | [models/qwen3_omni_30b_a3b](models/qwen3_omni_30b_a3b/README.md) | Qwen3-Omni-30B-A3B-Instruct (32K unified-KV Thinker, `B=1/4/8/16` online-argmax decode, 8 prefill widths, audio & multi-res vision, text and speech output) | `qwen3_omni_moe` |
 | `models/qwen3_asr` | Qwen3-ASR-0.6B / 1.7B (text model + audio encoder) | `qwen3`, `qwen3_asr` |
+| [models/fun_asr_nano](models/fun_asr_nano/README.md) | Fun-ASR-Nano-2512 (70L SAN-M + 2L Adaptor audio encoder + Qwen3-0.6B 1D-RoPE text model) | `qwen3`, `fun_asr_nano` |
 | `models/qwen3_tts` | Qwen3-TTS-0.6B / 1.7B (talker, code predictor, codec decoder) | `qwen3`, `qwen3_tts` |
 | [models/unlimited_svg](models/unlimited_svg/README.md) | Unlimited-SVG (DeepSeek-V2 MoE 3B-A0.57B in BF16 / NVFP8 / MXFP8 / NVFP4 + DeepEncoder 2048x2048 10-kernel ViT) | `unlimited_svg` |
 | `models/minimax_h3` | MiniMax-H3 single-stage 4-step Turbo LoRA Dense DiT Attn, TE/ViT, Audio/Sol VAE & AIR builders | `sglang_axera` |

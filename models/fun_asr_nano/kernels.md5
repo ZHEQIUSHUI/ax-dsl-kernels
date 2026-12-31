@@ -1,0 +1,4 @@
+366cc32e25075cb415416a66e7da1747  fun_asr_nano_audio_enc_bf16_npu4.axmodel
+44b8e1fb35532fd03fcca5c014fccff2  fun_asr_nano_decode_g28_mx8_lm8_c4096_npu4.axmodel
+74b0a739da5e2cc290e94dc388368bdb  fun_asr_nano_prefill256_mx8_c4096_npu4.axmodel
+4a41d5bcf9074ca4d6de893551d933b4  manifest.json
