@@ -15,7 +15,7 @@ Combines verified pure-lossless QSA prefill wins across ALL context lengths 256.
      `OPT_COMPACT_FAST=1`, `OPT_COMPACT_UNROLL=2`) — ZERO `Possible delayed EUChunk` warnings.
 
 Requires `axnn` with `feat/qwen38-qsa-phase1` (`ax.dsl.lut_relu_sum`, `topk(indices_only=True)`,
-loop OCM spill hoisting, tiled OCM scatter; see `axnn_qsa_phase1.patch`).
+loop OCM spill hoisting, tiled OCM scatter).
 """
 
 from __future__ import annotations

@@ -263,8 +263,7 @@ def _scatter_state_back(banks, bank, index, src):
     """Write the updated ``src`` row into ``bank[index]`` (runtime scalar)."""
     per_layer = bank.shape_size // bank.shape[0]
     flat = bank.reshape(bank.shape[0], per_layer)
-    # The scatter engine only raises its selection indices/updates from OCM;
-    # DDR operands hit ``npu_dmaocm_cfg_t has no field sel_ddr``.
+    # The scatter engine requires its selection indices/updates to reside in OCM.
     idx = ax.dsl.load(index) if index.memory_type == ax.MemoryType.DDR else index
     upd = ax.dsl.load(src) if src.memory_type == ax.MemoryType.DDR else src
     ax.dsl.select_scatter(upd.reshape(1, per_layer), idx, dim=0, r=flat)

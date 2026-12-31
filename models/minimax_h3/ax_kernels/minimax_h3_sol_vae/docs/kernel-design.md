@@ -157,7 +157,7 @@ host-arch and python-micro-version independent, and `.compiled.axmodel`
 files load on either. The compile pass needs no board — patch the builders
 to BRUN with a no-op model loader and a dummy session (see
 `.probe_scratch/sol_compile_only.py`); the production shape set is 43
-models, ~3 h one-time. Boards whose `ax8860_cmodel.so` is x86-only can then
+models, ~3 h one-time. Boards without host compilation support can then
 REPLAY the cache but never compile (a cache miss is a hard failure).
 
 Runtime rules learned on AX8860P:

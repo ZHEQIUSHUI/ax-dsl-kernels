@@ -174,10 +174,6 @@ variables, then applies:
 
 ## Board / deployment pitfalls
 
-- **Core 3 OCM guard hole.**  Release board Core 3 has stuck-at-1 bytes at
-  OCM offsets `0x21055F` and `0x210C1F`.  All modern r53 kernels reserve
-  `[0x210000, 0x211000)` during compilation.  Do not build release binaries
-  with `--no-c3-hole` unless the target board is known-good.
 - **`pre_gdn` token-0 stale OCM.**  The published `pre_gdn`
   (`0963c975...`) is the rebuilt `split` state-product variant.  The older
   `split_zero`/no-fix variants can read stale OCM accumulator data on token 0

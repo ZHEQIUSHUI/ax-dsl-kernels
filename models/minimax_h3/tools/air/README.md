@@ -150,10 +150,7 @@ python3 $D/audio_vae_encoder_build.py --audio-steps 32 --simulator \
 固定 5s（T=200）产物待按新契约重编实测，toolchain 侧 T=200 位于已验证的
 T=64/207 区间内。
 
-NPU4 多核编译还需要本提交集的两处调度修复（NPU2 不需要）：`n2n_concat_opt_mv`
-的聚合 DDR 判定（a2a 两侧视图 + GEMM 切片叠加驻留超每核 OCM 时逐张量判定
-漏判）与 `build_dma`/`ldst` 的 SDMA 18bit 单行上限折叠（cmodel 测试
-`temppytest/verif_cfg/sdma_fold_test.py`）。
+NPU4 多核编译依赖配套工具链的调度修复（NPU2 不需要）。
 
 **精度阶梯**（eager 仿真 vs GPU dump rows，cond1/cond0；编码器对 bf16 远比
 decoder 敏感，误差由 GEMM 边界的舍入主导）：

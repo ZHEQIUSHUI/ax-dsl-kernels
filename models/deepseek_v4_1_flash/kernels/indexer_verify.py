@@ -172,8 +172,8 @@ def select_positions_coop_verify(
     stride_st = 4 if rank_blocks else 2
 
     def tile_step(it, *state):
-        # Create tensor descriptors inside the range body so the encoded OCM start_addr_32b
-        # is scoped to each iteration and never clobbered by OCM liveness reuse across iterations.
+        # Create tensor descriptors inside the range body so per-iteration OCM addresses
+        # stay scoped to each iteration and never alias across loop iterations.
         idx_d = (
             ax.dsl.make_tensor_descriptor(
                 index, shape=index.shape, strides=(index.shape[1], 1), block_shape=(1, index.shape[1]), start_addr=index_start_addr
