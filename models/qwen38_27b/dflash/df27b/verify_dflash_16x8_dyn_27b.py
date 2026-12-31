@@ -15,26 +15,29 @@ Strict N0/N1 pure lossless, 100% ABI-compatible with shipped Qwen3.8-27B MXFP4 w
       * `cksnap_all` : BFLOAT16 [16, 48, 10, 2048]
       * `cvsnap_all` : BFLOAT16 [16, 48, 10, 6144]
 
-Zero-Swap OCM Engineering at `ROWS=128, H=5120, I=17408` (all 12.67 GB weights read ONCE!):
-  1. 4-core sharded folded 16-lane FMR RMSNorm (`USE_RECIP=0` exact div parity): keeps only owned
-     `x_loc [128, 1280]` (320 KiB LOCAL_OCM) + `x_scaled_sh [128, 5120]` (1.25 MiB SHARED_OCM),
-     eliminating 2.50 MiB of duplicated `[128, 5120]` activation buffers!
-  2. Branchless NaN-safe T=8 Matrix WY GDN (`_inverse_unit_lower_fp32` + `_small_matmul_fp32_fmr`):
-     - Early 768 KiB FP32 `state_in` DMA overlapped with `where`-guarded conv restore + Conv1D+SiLU + L2Norm.
-     - Dynamic `ax.dsl.range(0, active_slots, unroll_factor=1)` -> peak LOCAL_OCM ~3.9 MiB, 0 swaps,
-       bit-exact across all `active_slots=1..16` (including odd trip counts `1, 9, 13`!) and `idle_diff == 0.0`.
-  3. Slot-Parallel Full Attention (`Core c` owns 4 slots `{c, c+4, c+8, c+12}` across all 4 KV / 24 Q heads):
-     - Contiguous 256 KiB K/V page bursts (`_load_kv_4h_page_burst`), MANDATORY `sp_unroll=1` (Playbook #7),
-       Same-Block `pub_sub` (Playbook #5), post-barrier masked `store_paged_kv` over `active_slots * 8` rows.
-     - Peak SHARED_OCM = 3.50 MiB (after `x_scaled_sh` dies), peak LOCAL_OCM = 2.4 MiB -> 0 swaps!
-  4. Zero-swap single-pass `dense_mlp_27b_128_opt`:
-     - Accumulates `mul_loc [128, 4352]` (1.06 MiB LOCAL_OCM) while `x_norm_sh` (1.25 MiB SHARED_OCM) is live;
-       allocates `mul_sh [128, 17408]` (4.25 MiB SHARED_OCM) strictly AFTER `x_norm_sh` dies -> peak
-       SHARED_OCM = 4.25 MiB (< 6.0 MiB), peak LOCAL_OCM = 2.15 MiB (<< 6.5 MiB), 1x 9.09 GB weight read!
-  5. Post-loop 32B-aligned `taps_sync` GSYNC + fused 4-core NVFP4 `dflash_fc_proj` (Playbook #11).
+High-MFU Zero-Swap OCM Engineering at `ROWS=128, H=5120, I=17408` (all 12.67 GB weights read ONCE!):
+  1. Single-buffer in-place OCM residual carry (`x_carry [128, 1280]` = 320 KiB/core, updated in-place
+     after every GDN/GQA and MLP): eliminates 128 DDR `pub/sub` barriers, 128 DDR roundtrips, 64
+     `dflash_taps` reloads, AND eliminates extra `h_mid`/`h_phase` OCM buffers -> 0 B OCM swaps!
+  2. M-Split (`M=128 -> 2x64` contiguous row halves) + Rolling-Window `P`-Way Pipelined
+     MXFP4 Projections across GDN (`w_q/k/v/z/a/b`, `w_o`), GQA (`w_q/k/v`, `w_o`), MLP Gate+Up
+     (`fc_oc_tile=256`, `P=3`), and MLP Down (`down_oc_tile=160`, 8 exact 1.33 MiB full-K=17408 1D
+     contiguous tiles, `P=2`, exact FP32 cube accumulation -> 0 tail wave, 96-97% CONV utilization!):
+     saturates all 4 CONV engines with ONLY `P=2..3` live weight tiles -> zero OCM-reuse WAR
+     serialization AND 0 B OCM swaps across all 4 phases (`p0..p3`)!
+  3. 4-core sharded folded 16-lane FMR RMSNorm (`USE_RECIP=0` exact FP32 `div` everywhere).
+  4. Pure-TENG 4-tap FP32-accumulated depthwise Conv1D with hoisted `w_q/k/v_conv` weights (replaces
+     800 `AxConvV2` jobs/slot = 62.9% of slot jobs & 55.5 us/slot with ~25 TENG jobs / ~3 us/slot!)
+     + `AXDSL_GDN_SLOT_UNROLL=2` + early 768 KiB FP32 `state_in` DMA + branchless NaN-safe T=8 Matrix WY.
+  5. Slot-Parallel Full Attention (`Core c` owns 4 slots `{c, c+4, c+8, c+12}` across all 4 KV / 24 Q heads):
+     contiguous 256 KiB K/V page bursts, MANDATORY `sp_unroll=1` (Playbook #7), Same-Block `pub_sub`
+     (Playbook #5), post-barrier masked `store_paged_kv` over `active_slots * 8` rows.
+  6. Loop-swapped (`for tap` outer, `M`-split pipelined `n_off` inner) fused 4-core NVFP4 `dflash_fc_proj`:
+     5x fewer `dflash_taps` DDR reads (1.25 MiB loaded once/tap instead of 5x/tap) + 4-CONV parallelism.
 """
 from __future__ import annotations
 
+import collections
 import os
 import numpy as np
 
@@ -100,28 +103,19 @@ def _l2norm_lastdim_fmr16(x, eps=1e-6, scale=1.0, output_dtype=None):
     return normed
 
 
-def _rmsnorm_4core_folded_fmr16(x, w_norm, core_id, core_num, eps=1e-6, banks=None, tag="rn128"):
-    """1-barrier 4-core sharded projection-folded 16-lane FMR RMSNorm for ROWS=128.
-
-    Keeps ONLY owned `x_loc [128, 1280]` (320 KiB LOCAL_OCM) + `x_scaled_sh [128, 5120]` (1.25 MiB SHARED_OCM),
-    saving 2.50 MiB of OCM vs loading full `[128, 5120]` in both SHARED_OCM and LOCAL_OCM!
-    """
-    batch, rows, hidden = x.shape
-    token_count = batch * rows
-    hidden_per_core = hidden // core_num
+def _rmsnorm_4core_folded_fmr16_ocm(x_local, w_norm, core_id, core_num, hidden_size, eps=1e-6, banks=None, tag="rn128"):
+    """1-barrier 4-core sharded projection-folded 16-lane FMR RMSNorm on OCM `x_local [128, 1280]` (USE_RECIP=0)."""
+    token_count, hidden_per_core = x_local.shape
     h_start = core_id * hidden_per_core
     h_sl = slice(h_start, h_start + hidden_per_core)
 
-    x_flat = x.reshape(token_count, hidden)
-    x_loc = load_tile(x_flat[:, h_sl], banks=banks)
     w_norm_loc = load_tile(w_norm[h_sl], banks=banks)
-
-    sq_loc = _sum_sq_last_fp32(x_loc)
+    sq_loc = _sum_sq_last_fp32(x_local)
     sq_sh = ax.dsl.create_tensor((core_num, token_count, 1), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"{tag}_sq")
     ax.dsl.move(sq_loc, r=sq_sh[core_id : core_id + 1].reshape(token_count, 1))
 
-    x_scaled_sh = ax.dsl.create_tensor((token_count, hidden), x.dtype, ax.MemoryType.SHARED_OCM, name=f"{tag}_xsc")
-    ax.dsl.mul(x_loc, w_norm_loc, r=x_scaled_sh[:, h_sl], output_dtype=x.dtype)
+    x_scaled_sh = ax.dsl.create_tensor((token_count, hidden_size), x_local.dtype, ax.MemoryType.SHARED_OCM, name=f"{tag}_xsc")
+    ax.dsl.mul(x_local, w_norm_loc, r=x_scaled_sh[:, h_sl], output_dtype=x_local.dtype)
 
     axd.pub(sq_sh)
     axd.pub(x_scaled_sh)
@@ -133,14 +127,13 @@ def _rmsnorm_4core_folded_fmr16(x, w_norm, core_id, core_num, eps=1e-6, banks=No
         sq_sum = ax.dsl.add(sq_sum, sq_sh[owner : owner + 1].reshape(token_count, 1), output_dtype=ax.fp32)
     rms = ax.dsl.sqrt(
         ax.dsl.add(
-            ax.dsl.div(sq_sum, ax.dsl.full((1,), ax.fp32, float(hidden)), output_dtype=ax.fp32),
+            ax.dsl.div(sq_sum, ax.dsl.full((1,), ax.fp32, float(hidden_size)), output_dtype=ax.fp32),
             ax.dsl.full((1,), ax.fp32, eps),
             output_dtype=ax.fp32,
         ),
         output_dtype=ax.fp32,
     )
-    rstd = ax.dsl.reciprocal(rms, output_dtype=ax.fp32)
-    return x_loc, x_scaled_sh, rms, rstd
+    return x_scaled_sh, rms
 
 
 def _small_matmul_fp32_fmr(a, b):
@@ -192,38 +185,158 @@ def _slot_block_layer(stage, block_index, input_banks, *, slot_index=None, slot_
     return layer_tuple, banks
 
 
-def _verify_conv1d_silu_ocm(projected, weight, state_ocm, conv_snap_out, conv_size, name_prefix, banks=None):
-    """Causal Conv1d+SiLU taking initial conv state from OCM and saving aligned [T + 2, C] snapshots."""
+def _verify_conv1d_silu_teng(projected, w_t, state_ocm, conv_snap_out, conv_size, name_prefix, banks=None):
+    """Pure-TENG FP32-accumulated 4-tap causal depthwise Conv1d+SiLU using hoisted `w_t [4, C]`.
+
+    Eliminates 800 tiny `AxConvV2` DAU/CONV jobs per slot (62.9% of slot jobs & 55.5 us/slot) while
+    computing the exact FP32 dot product of all 4 BF16 taps -> BF16 SiLU (strictly N0/N1 lossless!).
+    """
     batch, seq_len, channels = projected.shape
     state_len = conv_size - 1
     conv_input = ax.dsl.create_tensor((batch, state_len + seq_len, channels), projected.dtype, name=f"{name_prefix}_ci")
     ax.dsl.move(x=state_ocm, r=conv_input[:, :state_len, :])
     ax.dsl.move(x=projected, r=conv_input[:, state_len:, :])
-    conv_value = ax.dsl.conv(
-        conv_input,
-        load_tile(weight, banks=banks),
-        stride=[1],
-        padding=[0, 0],
-        dilation=[1],
-        group=channels,
-        layout="NLC",
-        output_dtype=projected.dtype,
-    )
     store_tile(
         conv_input[:, 1:, :].reshape(seq_len + state_len - 1, channels),
         r=conv_snap_out,
         banks=banks,
     )
-    return ax.dsl.silu(conv_value, output_dtype=projected.dtype)
+    acc = ax.dsl.mul(
+        conv_input[:, 0:seq_len, :],
+        w_t[0:1, :].reshape(1, 1, channels),
+        output_dtype=ax.fp32,
+    )
+    for tap in range(1, conv_size):
+        prod = ax.dsl.mul(
+            conv_input[:, tap : tap + seq_len, :],
+            w_t[tap : tap + 1, :].reshape(1, 1, channels),
+            output_dtype=ax.fp32,
+        )
+        out_dt = projected.dtype if tap == conv_size - 1 else ax.fp32
+        acc = ax.dsl.add(acc, prod, output_dtype=out_dt)
+    return ax.dsl.silu(acc, output_dtype=projected.dtype)
 
 
 # ==============================================================================
-# Contiguous 1D MXFP4 Linear & Zero-Swap Single-Pass Dense MLP (ROWS=128!)
+# M-Split Rolling-Window Pipelined MXFP4 Linear & Zero-Swap Dense MLP (ROWS=128!)
 # ==============================================================================
 
 
-def dense_mlp_27b_128_opt(
-    x,
+def _row_slices(rows: int, msplit: int):
+    assert rows % msplit == 0
+    step = rows // msplit
+    return [slice(k * step, (k + 1) * step) for k in range(msplit)]
+
+
+def _pipelined_proj_group_mxfp4_27b(
+    x_2d, rms_col, specs, prefetch_depth=2, oc_tile=256, msplit=2, banks=None
+):
+    """Run multiple MXFP4 projections sharing `x_2d` in ONE unified `M`-split rolling-prefetch pipeline.
+
+    Each loaded weight tile `(wt, st)` is reused across `msplit` contiguous row slices (`64` rows each
+    when `msplit=2`), fanning 2 CONV engines per loaded tile so `prefetch_depth=2..3` saturates ALL 4
+    CONV engines with half the weight OCM footprint (0 B swaps, 0 WAR serialization)!
+    """
+    rows = x_2d.shape[0]
+    r_slices = _row_slices(rows, msplit)
+    x_parts = [x_2d[rs, :] for rs in r_slices]
+
+    raw_outs = []
+    tasks = []
+    for spec_idx, (weight, weight_scale, weight_scale2, row_slice) in enumerate(specs):
+        out_w = row_slice.stop - row_slice.start
+        s2 = None if weight_scale2 is None else load_tile(weight_scale2, banks=banks)
+        if out_w <= oc_tile and msplit == 1:
+            raw_outs.append(None)
+            tasks.append((spec_idx, weight, weight_scale, s2, row_slice, None))
+        else:
+            buf = ax.dsl.create_tensor((rows, out_w), ax.bf16)
+            raw_outs.append(buf)
+            for off in range(0, out_w, oc_tile):
+                t_oc = min(oc_tile, out_w - off)
+                g_sl = slice(row_slice.start + off, row_slice.start + off + t_oc)
+                tasks.append((spec_idx, weight, weight_scale, s2, g_sl, slice(off, off + t_oc)))
+
+    p_depth = max(1, min(int(prefetch_depth), len(tasks)))
+    queue = collections.deque()
+    for idx in range(p_depth):
+        _, w, ws, _, g_sl, _ = tasks[idx]
+        queue.append((load_tile(w[g_sl, :], banks=banks), load_tile(ws[g_sl, :], banks=banks)))
+
+    for i, (spec_idx, _, _, s2, _, out_sl) in enumerate(tasks):
+        wt, st = queue.popleft()
+        if out_sl is None:
+            raw_outs[spec_idx] = ax.dsl.matmul(
+                x_2d, wt, w_scale=st, w_scale2=s2, transposed=True, output_dtype=ax.bf16
+            )
+        else:
+            for rs, xp in zip(r_slices, x_parts):
+                ax.dsl.matmul(
+                    xp,
+                    wt,
+                    w_scale=st,
+                    w_scale2=s2,
+                    transposed=True,
+                    output_dtype=ax.bf16,
+                    r=raw_outs[spec_idx][rs, out_sl],
+                )
+        nxt = i + p_depth
+        if nxt < len(tasks):
+            _, nw, nws, _, ng_sl, _ = tasks[nxt]
+            queue.append((load_tile(nw[ng_sl, :], banks=banks), load_tile(nws[ng_sl, :], banks=banks)))
+
+    return [ax.dsl.div(raw, rms_col, output_dtype=ax.bf16) for raw in raw_outs]
+
+
+def _oproj_mxfp4_27b_ocm_inplace(
+    in_sh, w_o, w_o_scale, w_o_scale2, x_local, core_id, core_num, banks=None, tag="oproj", s2_loaded=None
+):
+    """M-split pipelined full-IC MXFP4 w_o reading SHARED_OCM `in_sh` + in-place OCM residual add into `x_local`."""
+    rows = in_sh.shape[0]
+    hidden_per_core = x_local.shape[-1]
+    owned_start = core_id * hidden_per_core
+
+    s2 = s2_loaded if s2_loaded is not None else (None if w_o_scale2 is None else load_tile(w_o_scale2, banks=banks))
+    o_loc = ax.dsl.create_tensor((rows, hidden_per_core), x_local.dtype, name=f"{tag}_oloc")
+    oc_tile = 256
+    msplit = int(os.environ.get("AXDSL_OPROJ_MSPLIT", "2"))
+    r_slices = _row_slices(rows, msplit)
+    in_parts = [in_sh[rs, :] for rs in r_slices]
+
+    tiles = []
+    for off in range(0, hidden_per_core, oc_tile):
+        t_oc = min(oc_tile, hidden_per_core - off)
+        tiles.append((slice(owned_start + off, owned_start + off + t_oc), slice(off, off + t_oc)))
+
+    p_depth = max(1, min(int(os.environ.get("AXDSL_OPROJ_PREFETCH", "2")), len(tiles)))
+    queue = collections.deque()
+    for idx in range(p_depth):
+        g_sl, _ = tiles[idx]
+        queue.append((load_tile(w_o[g_sl, :], banks=banks), load_tile(w_o_scale[g_sl, :], banks=banks)))
+
+    for i, (_, out_sl) in enumerate(tiles):
+        wt, st = queue.popleft()
+        for rs, ip in zip(r_slices, in_parts):
+            ax.dsl.matmul(
+                ip,
+                wt,
+                w_scale=st,
+                w_scale2=s2,
+                transposed=True,
+                output_dtype=x_local.dtype,
+                r=o_loc[rs, out_sl],
+            )
+        nxt = i + p_depth
+        if nxt < len(tiles):
+            ng_sl, _ = tiles[nxt]
+            queue.append((load_tile(w_o[ng_sl, :], banks=banks), load_tile(w_o_scale[ng_sl, :], banks=banks)))
+
+    ax.dsl.add(o_loc, x_local, r=x_local, output_dtype=x_local.dtype)
+    return x_local
+
+
+def _dense_mlp_27b_128_ocm_inplace(
+    x_local,
     *,
     w_norm,
     w1,
@@ -235,43 +348,36 @@ def dense_mlp_27b_128_opt(
     w3,
     w_scale3,
     w_scale2_3,
-    output,
     banks=None,
     tag="mlp128",
     fc_oc_tile=256,
-    down_oc_tile=64,
     **_unused,
 ):
-    """4-core contiguous full-IC MXFP4 dense SwiGLU MLP for ROWS=128, H=5120, I=17408 (0 swaps, 1x weight read!).
+    """4-core M-split pipelined MXFP4 dense SwiGLU MLP updating OCM `x_local [128, 1280]` in-place (0 swaps!).
 
-    Key zero-swap scheduling:
-      - Stage 1: `x_norm_sh [128, 5120]` = 1.25 MiB SHARED_OCM.
-      - Stage 2: Gate+Up accumulate into PRIVATE `mul_loc [128, 4352]` = 1.06 MiB LOCAL_OCM.
-      - After Stage 2, `x_norm_sh` is DEAD (SHARED_OCM = 0 B!).
-      - Stage 3: Allocate `mul_sh [128, 17408]` = 4.25 MiB SHARED_OCM (< 6.0 MiB!), all-gather once,
-        free `mul_loc`, then stream full-IC contiguous `w3` (`down_oc_tile=64`, 578 KiB/tile) -> DDR store!
+    Key zero-swap high-MFU scheduling:
+      - Single-buffer in-place `x_local` (320 KiB/core, 0 extra `h_mid`/`h_phase` copies!).
+      - Gate+Up (`fc_oc_tile=256`, 34 tiles): `AXDSL_MLP_GU_MSPLIT` (default 2 -> 64-row halves) with
+        `AXDSL_MLP_GU_PREFETCH` (default 3 -> only 2.04 MiB live weights, 4 CONVs saturated, 2.8+ MiB free!).
+      - Down (`down_oc_tile=160`, 8 exact full-K=17408 1D contiguous tiles of 1.33 MiB, exact FP32 cube accum):
+        `AXDSL_MLP_DN_MSPLIT=2` (`64`-row halves) with `AXDSL_MLP_DN_PREFETCH=2` (only 2 live weight tiles
+        = 2.66 MiB -> 0 B swaps, 0 odd tail wave, 4 CONVs saturated at 96-97%, bit-exact full-K FP32 accum!).
     """
     core_id = ax.program_id(0)
     core_num = ax.num_programs(0)
     assert core_num == 4
-    batch_size, seq_len, hidden_size = x.shape
-    token_count = batch_size * seq_len
+    token_count, hidden_per_core = x_local.shape
+    hidden_size = hidden_per_core * core_num
     intermediate_size = w1.shape[0]
-    assert hidden_size % core_num == 0 and intermediate_size % core_num == 0
+    assert intermediate_size % core_num == 0
 
-    hidden_per_core = hidden_size // core_num
-    intermediate_per_core = intermediate_size // core_num
     input_start = core_id * hidden_per_core
     input_slice = slice(input_start, input_start + hidden_per_core)
+    intermediate_per_core = intermediate_size // core_num
     intermediate_start = core_id * intermediate_per_core
     inter_slice = slice(intermediate_start, intermediate_start + intermediate_per_core)
 
-    x_flat = x.reshape(token_count, hidden_size)
-    output_flat = output.reshape(token_count, hidden_size)
-
-    # 1. Load owned residual shard + 4-core 16-lane FMR RMSNorm (exact div, USE_RECIP=0).
-    x_local = load_tile(x_flat[:, input_slice], banks=banks)
-
+    # 1. 4-core 16-lane FMR RMSNorm (USE_RECIP=0) -> x_norm_sh [128, 5120] BF16 in SHARED_OCM.
     sq_shared = ax.dsl.create_tensor((core_num, token_count, 1), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"{tag}_sq")
     sq_loc = _sum_sq_last_fp32(x_local)
     ax.dsl.move(sq_loc, r=sq_shared[core_id : core_id + 1].reshape(token_count, 1))
@@ -302,18 +408,42 @@ def dense_mlp_27b_128_opt(
     s2_2 = load_tile(w_scale2_2, banks=banks)
     axd.sub(x_norm_sh)
 
-    # 2. Full-IC contiguous Gate & Up -> private mul_loc [128, 4352] (1.06 MiB LOCAL_OCM).
+    # 2. M-split rolling-window pipelined Gate & Up -> private mul_loc [128, 4352] (1.06 MiB LOCAL_OCM).
     mul_loc = ax.dsl.create_tensor((token_count, intermediate_per_core), ax.bf16, name=f"{tag}_mloc")
+    gu_msplit = int(os.environ.get("AXDSL_MLP_GU_MSPLIT", "2"))
+    gu_rslices = _row_slices(token_count, gu_msplit)
+    xn_parts = [x_norm_sh[rs, :] for rs in gu_rslices]
+
+    gu_tasks = []
     for off in range(0, intermediate_per_core, fc_oc_tile):
         t_oc = min(fc_oc_tile, intermediate_per_core - off)
         g_sl = slice(intermediate_start + off, intermediate_start + off + t_oc)
-        w1_t = load_tile(w1[g_sl, :], banks=banks)
-        s1_t = load_tile(w_scale1[g_sl, :], banks=banks)
-        r1 = ax.dsl.matmul(x_norm_sh, w1_t, w_scale=s1_t, w_scale2=s2_1, transposed=True, output_dtype=ax.bf16)
-        w2_t = load_tile(w2[g_sl, :], banks=banks)
-        s2_t = load_tile(w_scale2[g_sl, :], banks=banks)
-        r2 = ax.dsl.matmul(x_norm_sh, w2_t, w_scale=s2_t, w_scale2=s2_2, transposed=True, output_dtype=ax.bf16)
-        ax.dsl.mul(ax.dsl.silu(r1), r2, r=mul_loc[:, off : off + t_oc], output_dtype=ax.bf16)
+        gu_tasks.append((w1, w_scale1, s2_1, g_sl, off, t_oc, False))
+        gu_tasks.append((w2, w_scale2, s2_2, g_sl, off, t_oc, True))
+
+    gu_p = max(1, min(int(os.environ.get("AXDSL_MLP_GU_PREFETCH", "3")), len(gu_tasks)))
+    gu_q = collections.deque()
+    for idx in range(gu_p):
+        w, ws, _, g_sl, _, _, _ = gu_tasks[idx]
+        gu_q.append((load_tile(w[g_sl, :], banks=banks), load_tile(ws[g_sl, :], banks=banks)))
+
+    r1_parts_pending = None
+    for i, (_, _, s2, _, off, t_oc, is_up) in enumerate(gu_tasks):
+        wt, st = gu_q.popleft()
+        ys = [
+            ax.dsl.matmul(xp, wt, w_scale=st, w_scale2=s2, transposed=True, output_dtype=ax.bf16)
+            for xp in xn_parts
+        ]
+        if not is_up:
+            r1_parts_pending = ys
+        else:
+            for rs, y1, y2 in zip(gu_rslices, r1_parts_pending, ys):
+                ax.dsl.mul(ax.dsl.silu(y1), y2, r=mul_loc[rs, off : off + t_oc], output_dtype=ax.bf16)
+            r1_parts_pending = None
+        nxt = i + gu_p
+        if nxt < len(gu_tasks):
+            nw, nws, _, ng_sl, _, _, _ = gu_tasks[nxt]
+            gu_q.append((load_tile(nw[ng_sl, :], banks=banks), load_tile(nws[ng_sl, :], banks=banks)))
 
     # x_norm_sh is now DEAD! Allocate mul_sh [128, 17408] (4.25 MiB SHARED_OCM < 6.0 MiB) and all-gather!
     mul_sh = ax.dsl.create_tensor((token_count, intermediate_size), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"{tag}_mul")
@@ -322,92 +452,61 @@ def dense_mlp_27b_128_opt(
     s2_3 = load_tile(w_scale2_3, banks=banks)
     axd.sub(mul_sh)
 
-    # 3. Full-IC contiguous Down projection on owned output shard -> residual add -> DDR store (0 barriers!).
+    # 3. Full-K=17408 contiguous 1D OC=160 M-split Down projection -> in-place OCM residual add (0 swaps!).
     down_loc = ax.dsl.create_tensor((token_count, hidden_per_core), ax.bf16, name=f"{tag}_down")
+    down_oc_tile = int(os.environ.get("AXDSL_MLP_DOWN_OC", "160"))
+    dn_msplit = int(os.environ.get("AXDSL_MLP_DN_MSPLIT", "2"))
+    dn_rslices = _row_slices(token_count, dn_msplit)
+    mul_parts = [mul_sh[rs, :] for rs in dn_rslices]
+
+    dn_tiles = []
     for off in range(0, hidden_per_core, down_oc_tile):
         t_oc = min(down_oc_tile, hidden_per_core - off)
-        g_sl = slice(input_start + off, input_start + off + t_oc)
-        w3_t = load_tile(w3[g_sl, :], banks=banks)
-        s3_t = load_tile(w_scale3[g_sl, :], banks=banks)
-        ax.dsl.matmul(
-            mul_sh,
-            w3_t,
-            w_scale=s3_t,
-            w_scale2=s2_3,
-            transposed=True,
-            output_dtype=ax.bf16,
-            r=down_loc[:, off : off + t_oc],
-        )
+        dn_tiles.append((slice(input_start + off, input_start + off + t_oc), slice(off, off + t_oc)))
+
+    dn_p = max(1, min(int(os.environ.get("AXDSL_MLP_DN_PREFETCH", "2")), len(dn_tiles)))
+    dn_q = collections.deque()
+    for idx in range(dn_p):
+        g_sl, _ = dn_tiles[idx]
+        dn_q.append((load_tile(w3[g_sl, :], banks=banks), load_tile(w_scale3[g_sl, :], banks=banks)))
+
+    for i, (_, out_sl) in enumerate(dn_tiles):
+        wt, st = dn_q.popleft()
+        # For the odd tail tile (tile 4 of 5) under msplit=2, split into 4x32 so all 4 CONVs finish together!
+        if dn_msplit == 2 and i == len(dn_tiles) - 1 and len(dn_tiles) % 2 == 1:
+            tail_rs = _row_slices(token_count, 4)
+            for rs in tail_rs:
+                ax.dsl.matmul(
+                    mul_sh[rs, :],
+                    wt,
+                    w_scale=st,
+                    w_scale2=s2_3,
+                    transposed=True,
+                    output_dtype=ax.bf16,
+                    r=down_loc[rs, out_sl],
+                )
+        else:
+            for rs, mp in zip(dn_rslices, mul_parts):
+                ax.dsl.matmul(
+                    mp,
+                    wt,
+                    w_scale=st,
+                    w_scale2=s2_3,
+                    transposed=True,
+                    output_dtype=ax.bf16,
+                    r=down_loc[rs, out_sl],
+                )
+        nxt = i + dn_p
+        if nxt < len(dn_tiles):
+            ng_sl, _ = dn_tiles[nxt]
+            dn_q.append((load_tile(w3[ng_sl, :], banks=banks), load_tile(w_scale3[ng_sl, :], banks=banks)))
 
     ax.dsl.add(down_loc, x_local, r=x_local, output_dtype=ax.bf16)
-    store_tile(x_local, r=output_flat[:, input_slice], banks=banks)
-    return output
-
-
-def _proj_mxfp4_27b(x_2d, scale_col, weight, weight_scale, weight_scale2, row_slice, oc_tile=256, banks=None, is_rstd=True):
-    """Contiguous full-IC MXFP4 projection with folded rstd multiply (GDN) or rms divide (GQA)."""
-    rows = x_2d.shape[0]
-    out_w = row_slice.stop - row_slice.start
-    s2 = None if weight_scale2 is None else load_tile(weight_scale2, banks=banks)
-
-    if out_w <= oc_tile:
-        wt = load_tile(weight[row_slice, :], banks=banks)
-        st = load_tile(weight_scale[row_slice, :], banks=banks)
-        raw = ax.dsl.matmul(x_2d, wt, w_scale=st, w_scale2=s2, transposed=True, output_dtype=ax.bf16)
-    else:
-        raw = ax.dsl.create_tensor((rows, out_w), ax.bf16)
-        for off in range(0, out_w, oc_tile):
-            t_oc = min(oc_tile, out_w - off)
-            g_sl = slice(row_slice.start + off, row_slice.start + off + t_oc)
-            wt = load_tile(weight[g_sl, :], banks=banks)
-            st = load_tile(weight_scale[g_sl, :], banks=banks)
-            ax.dsl.matmul(
-                x_2d,
-                wt,
-                w_scale=st,
-                w_scale2=s2,
-                transposed=True,
-                output_dtype=ax.bf16,
-                r=raw[:, off : off + t_oc],
-            )
-    if is_rstd:
-        return ax.dsl.mul(raw, scale_col, output_dtype=ax.bf16)
-    return ax.dsl.div(raw, scale_col, output_dtype=ax.bf16)
-
-
-def _oproj_mxfp4_27b(
-    in_sh, w_o, w_o_scale, w_o_scale2, x_loc, output, core_id, core_num, banks=None, tag="oproj", s2_loaded=None
-):
-    """Contiguous full-IC MXFP4 w_o reading from SHARED_OCM in_sh + owned x_loc residual add -> DDR store."""
-    rows = in_sh.shape[0]
-    hidden_per_core = x_loc.shape[-1]
-    owned_start = core_id * hidden_per_core
-    owned_h = slice(owned_start, owned_start + hidden_per_core)
-
-    s2 = s2_loaded if s2_loaded is not None else (None if w_o_scale2 is None else load_tile(w_o_scale2, banks=banks))
-    o_loc = ax.dsl.create_tensor((rows, hidden_per_core), output.dtype, name=f"{tag}_oloc")
-    oc_tile = 256
-    for off in range(0, hidden_per_core, oc_tile):
-        t_oc = min(oc_tile, hidden_per_core - off)
-        g_sl = slice(owned_start + off, owned_start + off + t_oc)
-        wt = load_tile(w_o[g_sl, :], banks=banks)
-        st = load_tile(w_o_scale[g_sl, :], banks=banks)
-        ax.dsl.matmul(
-            in_sh,
-            wt,
-            w_scale=st,
-            w_scale2=s2,
-            transposed=True,
-            output_dtype=output.dtype,
-            r=o_loc[:, off : off + t_oc],
-        )
-
-    res_out = ax.dsl.add(o_loc, x_loc, output_dtype=output.dtype)
-    store_tile(res_out.reshape(1, rows, hidden_per_core), r=output[:, :, owned_h], banks=banks)
+    return x_local
 
 
 # ==============================================================================
-# GDN Verify Sublayer (Dynamic 1..16 Slots, Branchless NaN-Safe Matrix WY)
+# GDN Verify Sublayer (Dynamic 1..16 Slots, Pure-TENG Conv1D, Matrix WY)
 # ==============================================================================
 
 
@@ -419,18 +518,19 @@ def _gdn_verify_16x8_slot_body(
     cq_out, ck_out, cv_out,
     req_attn, req_banks, prev_banks, new_banks,
     *,
+    wq_c_t, wk_c_t, wv_c_t,
     slot_tokens, key_heads_per_core, value_heads_per_core, value_heads_per_key,
     key_dim, value_dim, slice_key, slice_value, slice_value_head,
     a_log_h, dt_bias_h,
     strict_lower_np, lower_np, upper_neg_lower_np,
     conv_size, act_dtype, tag,
 ):
-    """Single-slot GDN verify: early state DMA + branchless NaN-safe conv restore & Matrix WY."""
+    """Single-slot GDN verify: early state DMA + branchless NaN-safe conv restore, Pure-TENG Conv1D & Matrix WY."""
     local_key_width = key_heads_per_core * key_dim
     local_value_width = value_heads_per_core * value_dim
     one = ax.dsl.full((1,), ax.int32, 1)
 
-    # Issue 768 KiB FP32 state_in load FIRST so SDMA overlaps conv restore + Conv1D + L2Norm!
+    # Issue 768 KiB FP32 state_in load FIRST so SDMA overlaps conv restore + Pure-TENG Conv1D + L2Norm!
     state = load_tile(req_attn["state_in"][:, slice_value_head, :, :], banks=req_banks).reshape(
         value_heads_per_core, key_dim, value_dim
     )
@@ -465,14 +565,14 @@ def _gdn_verify_16x8_slot_body(
     store_tile(k_cst, r=req_attn["k_conv_state_in"][:, :, slice_key], banks=req_banks)
     store_tile(v_cst, r=req_attn["v_conv_state_in"][:, :, slice_value], banks=req_banks)
 
-    q_s = _verify_conv1d_silu_ocm(
-        q_proj_s, req_attn["w_q_conv"][slice_key, :], q_cst, cq_slice, conv_size, f"v168_q_{tag}", banks=req_banks
+    q_s = _verify_conv1d_silu_teng(
+        q_proj_s, wq_c_t, q_cst, cq_slice, conv_size, f"v168_q_{tag}", banks=req_banks
     ).reshape(slot_tokens, key_heads_per_core, key_dim)
-    k_s = _verify_conv1d_silu_ocm(
-        k_proj_s, req_attn["w_k_conv"][slice_key, :], k_cst, ck_slice, conv_size, f"v168_k_{tag}", banks=req_banks
+    k_s = _verify_conv1d_silu_teng(
+        k_proj_s, wk_c_t, k_cst, ck_slice, conv_size, f"v168_k_{tag}", banks=req_banks
     ).reshape(slot_tokens, key_heads_per_core, key_dim)
-    v_s = _verify_conv1d_silu_ocm(
-        v_proj_s, req_attn["w_v_conv"][slice_value, :], v_cst, cv_slice, conv_size, f"v168_v_{tag}", banks=req_banks
+    v_s = _verify_conv1d_silu_teng(
+        v_proj_s, wv_c_t, v_cst, cv_slice, conv_size, f"v168_v_{tag}", banks=req_banks
     ).reshape(slot_tokens, value_heads_per_core, value_dim)
 
     q_norm = _l2norm_lastdim_fmr16(q_s, scale=key_dim**-0.5, output_dtype=act_dtype)
@@ -601,8 +701,8 @@ def _gdn_verify_16x8_slot_body(
     return ax.dsl.transpose(o_h, perm=(1, 0, 2)).reshape(1, slot_tokens, value_heads_per_core, value_dim)
 
 
-def _gdn_verify_16x8_dyn_27b_impl(
-    x,
+def _gdn_verify_16x8_dyn_27b_ocm_inplace(
+    x_local,
     *,
     mamba_slots,
     nprev,
@@ -615,17 +715,17 @@ def _gdn_verify_16x8_dyn_27b_impl(
     phase,
     input_banks,
     slot_blocks,
-    output,
     conv_size=4,
     input_norm_eps=1e-6,
     o_norm_eps=1e-6,
 ):
     core_id = ax.program_id(0)
     core_num = ax.num_programs(0)
-    batch, total_len, hidden = x.shape
+    total_len, hidden_per_core = x_local.shape
+    hidden = hidden_per_core * core_num
     num_slots = S_16X8
     slot_tokens = T_16X8
-    assert batch == 1 and total_len == num_slots * slot_tokens
+    assert total_len == num_slots * slot_tokens
 
     (_, attn, _), layer_banks = block_layer(stage, block_index, input_banks)
     state_in = attn["state_in"]
@@ -646,19 +746,41 @@ def _gdn_verify_16x8_dyn_27b_impl(
     slice_value = slice(value_head_start * value_dim, (value_head_start + value_heads_per_core) * value_dim)
     slice_value_head = slice(value_head_start, value_head_start + value_heads_per_core)
 
-    # Stage 1: 4-core sharded folded 16-lane FMR RMSNorm + contiguous full-IC MXFP4 projections!
-    x_loc, x_scaled_sh, _, x_rstd = _rmsnorm_4core_folded_fmr16(
-        x, attn["input_norm_w"], core_id, core_num, eps=input_norm_eps, banks=layer_banks, tag=f"gdn168_in_p{phase}"
+    # Stage 1: 4-core sharded folded 16-lane FMR RMSNorm (USE_RECIP=0) + M-split pipelined MXFP4 projections!
+    x_scaled_sh, x_rms = _rmsnorm_4core_folded_fmr16_ocm(
+        x_local, attn["input_norm_w"], core_id, core_num, hidden, eps=input_norm_eps, banks=layer_banks, tag=f"gdn168_in_p{phase}"
     )
 
-    q_proj = _proj_mxfp4_27b(x_scaled_sh, x_rstd, attn["w_q"], attn["w_q_scale"], attn.get("w_q_scale2"), slice_key, 256, layer_banks, is_rstd=True)
-    k_proj = _proj_mxfp4_27b(x_scaled_sh, x_rstd, attn["w_k"], attn["w_k_scale"], attn.get("w_k_scale2"), slice_key, 256, layer_banks, is_rstd=True)
-    v_proj = _proj_mxfp4_27b(x_scaled_sh, x_rstd, attn["w_v"], attn["w_v_scale"], attn.get("w_v_scale2"), slice_value, 256, layer_banks, is_rstd=True)
-    z = _proj_mxfp4_27b(x_scaled_sh, x_rstd, attn["w_z"], attn["w_z_scale"], attn.get("w_z_scale2"), slice_value, 256, layer_banks, is_rstd=True).reshape(
-        1, total_len, value_heads_per_core, value_dim
+    proj_p = int(os.environ.get("AXDSL_GDN_PROJ_PREFETCH", "3"))
+    proj_m = int(os.environ.get("AXDSL_PROJ_MSPLIT", "2"))
+    q_proj, k_proj, v_proj, z_flat, a_all, b_all = _pipelined_proj_group_mxfp4_27b(
+        x_scaled_sh,
+        x_rms,
+        [
+            (attn["w_q"], attn["w_q_scale"], attn.get("w_q_scale2"), slice_key),
+            (attn["w_k"], attn["w_k_scale"], attn.get("w_k_scale2"), slice_key),
+            (attn["w_v"], attn["w_v_scale"], attn.get("w_v_scale2"), slice_value),
+            (attn["w_z"], attn["w_z_scale"], attn.get("w_z_scale2"), slice_value),
+            (attn["w_a"], attn["w_a_scale"], attn.get("w_a_scale2"), slice_value_head),
+            (attn["w_b"], attn["w_b_scale"], attn.get("w_b_scale2"), slice_value_head),
+        ],
+        prefetch_depth=proj_p,
+        oc_tile=256,
+        msplit=proj_m,
+        banks=layer_banks,
     )
-    a_all = _proj_mxfp4_27b(x_scaled_sh, x_rstd, attn["w_a"], attn["w_a_scale"], attn.get("w_a_scale2"), slice_value_head, 256, layer_banks, is_rstd=True)
-    b_all = _proj_mxfp4_27b(x_scaled_sh, x_rstd, attn["w_b"], attn["w_b_scale"], attn.get("w_b_scale2"), slice_value_head, 256, layer_banks, is_rstd=True)
+    z = z_flat.reshape(1, total_len, value_heads_per_core, value_dim)
+
+    # Hoist & transpose conv weights ONCE outside the 16-slot loop (20 KiB total -> 0 per-slot conv weight DMAs!).
+    wq_c_t = ax.dsl.transpose(
+        load_tile(attn["w_q_conv"][slice_key, :], banks=layer_banks).reshape(local_key_width, conv_size), perm=(1, 0)
+    )
+    wk_c_t = ax.dsl.transpose(
+        load_tile(attn["w_k_conv"][slice_key, :], banks=layer_banks).reshape(local_key_width, conv_size), perm=(1, 0)
+    )
+    wv_c_t = ax.dsl.transpose(
+        load_tile(attn["w_v_conv"][slice_value, :], banks=layer_banks).reshape(local_value_width, conv_size), perm=(1, 0)
+    )
 
     a_log_shared, dt_bias_shared = load_shared_gate_parameters(attn["a_log"], attn["dt_bias"], core_id, banks=layer_banks)
     a_log_h = a_log_shared[slice_value_head].reshape(value_heads_per_core, 1, 1)
@@ -704,7 +826,7 @@ def _gdn_verify_16x8_dyn_27b_impl(
     ck_flat = cksnap_all.reshape(cksnap_all.shape[0] * cksnap_all.shape[1], *cksnap_all.shape[2:])
     cv_flat = cvsnap_all.reshape(cvsnap_all.shape[0] * cvsnap_all.shape[1], *cvsnap_all.shape[2:])
 
-    out_init = ax.dsl.zeros((num_slots, slot_tokens * local_value_width), x.dtype)
+    out_init = ax.dsl.zeros((num_slots, slot_tokens * local_value_width), x_local.dtype)
 
     def _dyn_slot_body(s_idx, out_acc):
         slot_idx = ax.dsl.index_select(slots_ocm, s_idx, dim=0)
@@ -756,6 +878,9 @@ def _gdn_verify_16x8_dyn_27b_impl(
             du_v, dk_v, dg_v,
             cq_v, ck_v, cv_v,
             req_attn, req_banks, prev_banks, new_banks,
+            wq_c_t=wq_c_t,
+            wk_c_t=wk_c_t,
+            wv_c_t=wv_c_t,
             slot_tokens=slot_tokens,
             key_heads_per_core=key_heads_per_core,
             value_heads_per_core=value_heads_per_core,
@@ -771,13 +896,13 @@ def _gdn_verify_16x8_dyn_27b_impl(
             lower_np=lower_np,
             upper_neg_lower_np=upper_neg_lower_np,
             conv_size=conv_size,
-            act_dtype=x.dtype,
+            act_dtype=x_local.dtype,
             tag=f"p{phase}",
         ).reshape(1, slot_tokens * local_value_width)
         ax.dsl.select_scatter(out_s, s_idx, dim=0, r=out_acc)
         return (out_acc,)
 
-    gdn_slot_unroll = int(os.environ.get("AXDSL_GDN_SLOT_UNROLL", "1"))
+    gdn_slot_unroll = int(os.environ.get("AXDSL_GDN_SLOT_UNROLL", "2"))
     (out_all,) = ax.dsl.range(
         ax.dsl.zeros((1,), ax.int32), zero_i, as_ocm, one_i, _dyn_slot_body, out_init, unroll_factor=gdn_slot_unroll
     )
@@ -785,29 +910,27 @@ def _gdn_verify_16x8_dyn_27b_impl(
 
     o_norm_scale = load_tile(attn["o_norm_w"], banks=layer_banks).reshape(1, 1, 1, value_dim)
     normed = _rmsnorm_fmr16(core_outputs, o_norm_scale, eps=o_norm_eps, output_dtype=ax.fp32)
-    normed = ax.dsl.mul(normed, ax.dsl.silu(z, output_dtype=ax.fp32), output_dtype=x.dtype)
+    normed = ax.dsl.mul(normed, ax.dsl.silu(z, output_dtype=ax.fp32), output_dtype=x_local.dtype)
 
     total_v = value_heads * value_dim
-    normed_sh = ax.dsl.create_tensor((total_len, total_v), x.dtype, ax.MemoryType.SHARED_OCM, name=f"gdno168_p{phase}_nsh")
+    normed_sh = ax.dsl.create_tensor((total_len, total_v), x_local.dtype, ax.MemoryType.SHARED_OCM, name=f"gdno168_p{phase}_nsh")
     ax.dsl.move(normed.reshape(total_len, local_value_width), r=normed_sh[:, slice_value])
     axd.pub(normed_sh)
     w_o_s2 = None if attn.get("w_o_scale2") is None else load_tile(attn["w_o_scale2"], banks=layer_banks)
     axd.sub(normed_sh)
 
-    _oproj_mxfp4_27b(
+    return _oproj_mxfp4_27b_ocm_inplace(
         normed_sh,
         attn["w_o"],
         attn["w_o_scale"],
         attn.get("w_o_scale2"),
-        x_loc,
-        output,
+        x_local,
         core_id,
         core_num,
         banks=layer_banks,
         tag=f"gdno168_p{phase}",
         s2_loaded=w_o_s2,
     )
-    return output
 
 
 # ==============================================================================
@@ -910,8 +1033,8 @@ def _paged_flash_attn_4h_slotpar_27b(
     return ax.dsl.concat(*head_outs, dim=-1)  # [8, 24*256] BF16
 
 
-def _flash_attn_verify_16x8_dyn_27b_impl(
-    x,
+def _flash_attn_verify_16x8_dyn_27b_ocm_inplace(
+    x_local,
     *,
     position_ids,
     indptr,
@@ -920,7 +1043,6 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
     cache_loc_blk,
     kv_all,
     attn,
-    output,
     active_slots,
     banks,
     mrope_section=(11, 11, 10),
@@ -931,10 +1053,11 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
 ):
     core_id = ax.program_id(0)
     core_count = ax.num_programs(0)
-    batch, query_len, hidden_dim = x.shape
+    query_len, hidden_per_core = x_local.shape
+    hidden_dim = hidden_per_core * core_count
     num_slots = S_16X8
     slot_tokens = T_16X8
-    assert batch == 1 and query_len == num_slots * slot_tokens and core_count == 4
+    assert query_len == num_slots * slot_tokens and core_count == 4
 
     head_dim = attn["w_norm_q"].shape[0]
     rotary_dim = int(head_dim * partial_rotary_factor)
@@ -949,9 +1072,9 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
     kv_head_start = core_id
     has_mrope = len(position_ids.shape) == 2
 
-    # Stage 1: 4-core sharded folded 16-lane FMR RMSNorm (x_loc 320 KiB + x_scaled_sh 1.25 MiB).
-    x_loc, x_scaled_sh, x_rms, _ = _rmsnorm_4core_folded_fmr16(
-        x, attn["w_norm_attn"], core_id, core_count, eps=1e-6, banks=banks, tag="gqa168_in"
+    # Stage 1: 4-core sharded folded 16-lane FMR RMSNorm on OCM x_local (USE_RECIP=0).
+    x_scaled_sh, x_rms = _rmsnorm_4core_folded_fmr16_ocm(
+        x_local, attn["w_norm_attn"], core_id, core_count, hidden_dim, eps=1e-6, banks=banks, tag="gqa168_in"
     )
     q_gate_sl = slice(
         q_head_start * q_gate_row_factor * head_dim,
@@ -970,8 +1093,21 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
         mrope_section, mrope_interleaved, has_mrope, attn.get("cos_sin_cache"), banks=banks,
     )
 
-    projected_q_gate = _proj_mxfp4_27b(
-        x_scaled_sh, x_rms, w_q, attn["w_scale_q"], attn.get("w_scale2_q"), q_gate_sl, 256, banks, is_rstd=False
+    # Unified M-split rolling-prefetch Q/K/V projection (4-CONV saturated, 0 B swaps!).
+    gqa_p = int(os.environ.get("AXDSL_GQA_PROJ_PREFETCH", "3"))
+    proj_m = int(os.environ.get("AXDSL_PROJ_MSPLIT", "2"))
+    projected_q_gate, projected_k_flat, v_flat = _pipelined_proj_group_mxfp4_27b(
+        x_scaled_sh,
+        x_rms,
+        [
+            (w_q, attn["w_scale_q"], attn.get("w_scale2_q"), q_gate_sl),
+            (w_k, attn["w_scale_k"], attn.get("w_scale2_k"), kv_sl),
+            (w_v, attn["w_scale_v"], attn.get("w_scale2_v"), kv_sl),
+        ],
+        prefetch_depth=gqa_p,
+        oc_tile=256,
+        msplit=proj_m,
+        banks=banks,
     )
     if attn_output_gate:
         projected_q_gate = projected_q_gate.reshape(query_len, q_heads_per_core, 2 * head_dim)
@@ -981,12 +1117,8 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
         projected_q = projected_q_gate.reshape(query_len, q_heads_per_core, head_dim)
         gate = None
 
-    projected_k = _proj_mxfp4_27b(
-        x_scaled_sh, x_rms, w_k, attn["w_scale_k"], attn.get("w_scale2_k"), kv_sl, 256, banks, is_rstd=False
-    ).reshape(query_len, kv_heads_per_core, head_dim)
-    v = _proj_mxfp4_27b(
-        x_scaled_sh, x_rms, w_v, attn["w_scale_v"], attn.get("w_scale2_v"), kv_sl, 256, banks, is_rstd=False
-    ).reshape(query_len, kv_heads_per_core, head_dim)
+    projected_k = projected_k_flat.reshape(query_len, kv_heads_per_core, head_dim)
+    v = v_flat.reshape(query_len, kv_heads_per_core, head_dim)
 
     normalized_k = _rmsnorm_fmr16(projected_k, k_norm_w) if apply_qk_norm else projected_k
     normalized_q = (
@@ -1002,7 +1134,6 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
     as_ocm = load_tile(active_slots)
 
     # Stage 2: Slot-Parallel Full Attention (Core c owns 4 slots {c, c+4, c+8, c+12} across ALL 4 KV heads).
-    # x_scaled_sh is now DEAD -> q_sh(1.5) + k_sh(0.25) + v_sh(0.25) + gate_sh(1.5) = 3.50 MiB SHARED_OCM (< 6.0 MiB!).
     num_passes = num_slots // core_count  # 4
     sp_unroll = int(os.environ.get("AXDSL_ATTN_SP_UNROLL", "1"))
     burst_toks = int(os.environ.get("AXDSL_KV_BURST_TOKS", "16"))
@@ -1014,8 +1145,10 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
     ax.dsl.move(k, r=k_sh[:, kv_head_start : kv_head_start + 1, :])
     ax.dsl.move(v, r=v_sh[:, kv_head_start : kv_head_start + 1, :])
     if gate is not None:
-        gate_sig = ax.dsl.sigmoid(gate, output_dtype=x.dtype)
-        gate_sh = ax.dsl.create_tensor((query_len, q_head_count, head_dim), x.dtype, ax.MemoryType.SHARED_OCM, name="vd168_sp_g")
+        gate_sig = ax.dsl.sigmoid(gate, output_dtype=x_local.dtype)
+        gate_sh = ax.dsl.create_tensor(
+            (query_len, q_head_count, head_dim), x_local.dtype, ax.MemoryType.SHARED_OCM, name="vd168_sp_g"
+        )
         ax.dsl.move(gate_sig, r=gate_sh[:, q_head_start : q_head_start + q_heads_per_core, :])
         axd.pub(q_sh); axd.pub(k_sh); axd.pub(v_sh); axd.pub(gate_sh)
         axd.sub(q_sh); axd.sub(k_sh); axd.sub(v_sh); axd.sub(gate_sh)
@@ -1037,7 +1170,7 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
         ax.dsl.move(v_sh[rs], r=vm)
         q_my.append(qm); k_my.append(km); v_my.append(vm)
         if gate_sh is not None:
-            gm = ax.dsl.create_tensor((slot_tokens, q_head_count * head_dim), x.dtype, name=f"vd168_sp_gm{pass_i}")
+            gm = ax.dsl.create_tensor((slot_tokens, q_head_count * head_dim), x_local.dtype, name=f"vd168_sp_gm{pass_i}")
             ax.dsl.move(gate_sh[rs].reshape(slot_tokens, q_head_count * head_dim), r=gm)
             g_my.append(gm)
 
@@ -1058,12 +1191,14 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
             sp_unroll, burst_toks, tag=f"vd168sp_p{pass_i}",
         )
         if gate_sh is not None:
-            att_s = ax.dsl.mul(att_s, g_my[pass_i], output_dtype=x.dtype)
-        act_bf = ax.dsl.cast(is_act, dtype=x.dtype).reshape(1, 1)
-        att_my.append(ax.dsl.mul(att_s, act_bf, output_dtype=x.dtype))
+            att_s = ax.dsl.mul(att_s, g_my[pass_i], output_dtype=x_local.dtype)
+        act_bf = ax.dsl.cast(is_act, dtype=x_local.dtype).reshape(1, 1)
+        att_my.append(ax.dsl.mul(att_s, act_bf, output_dtype=x_local.dtype))
 
     # Same-Block pub_sub (Playbook Rule #5): write ALL 4 owned slot outputs in one block right before pub/sub!
-    attn_sh = ax.dsl.create_tensor((query_len, q_head_count * head_dim), x.dtype, ax.MemoryType.SHARED_OCM, name="vd168_sp_att")
+    attn_sh = ax.dsl.create_tensor(
+        (query_len, q_head_count * head_dim), x_local.dtype, ax.MemoryType.SHARED_OCM, name="vd168_sp_att"
+    )
     for pass_i in range(num_passes):
         s = core_id + pass_i * core_count
         rs = slice(s * slot_tokens, (s + 1) * slot_tokens)
@@ -1082,52 +1217,71 @@ def _flash_attn_verify_16x8_dyn_27b_impl(
     store_paged_kv(k, kv_all, cache_loc_ordered, 0, kv_head_start, banks=banks, valid_tokens=kv_valid_tokens)
     store_paged_kv(v, kv_all, cache_loc_ordered, 1, kv_head_start, banks=banks, valid_tokens=kv_valid_tokens)
 
-    _oproj_mxfp4_27b(
+    return _oproj_mxfp4_27b_ocm_inplace(
         attn_sh,
         attn["w_o"],
         attn["w_scale_o"],
         attn.get("w_scale2_o"),
-        x_loc,
-        output,
+        x_local,
         core_id,
         core_count,
         banks=banks,
         tag="gqao168_sp",
         s2_loaded=w_o_s2,
     )
-    return output
 
 
 # ==============================================================================
-# Fused On-Chip DFlash FC Projection (5 taps x 5120 -> 5120 NVFP4, ROWS=128)
+# Loop-Swapped Pipelined Fused DFlash FC Projection (5x Less Tap DDR + 4-CONV!)
 # ==============================================================================
 
 
 def _fused_dflash_fc_proj_128_27b(dflash_taps, fc_w, fc_scale, fc_scale2, ctx_raw_out, core, cores):
-    """4-core fused NVFP4 DFlash FC projection: [6, 128, 5120] BF16 -> [128, 5120] BF16 (reads 73.7 MB fc_w ONCE!)."""
+    """4-core fused NVFP4 DFlash FC projection: [6, 128, 5120] BF16 -> [128, 5120] BF16.
+
+    Outer `for tap` loads each 1.25 MiB `x_tile` ONCE (5x instead of 25x -> -100 MiB DDR!) while
+    pipelining all 5 `n_off` weight tiles with `P=3` across all 4 CONV engines (0 B swaps!).
+    """
     _, rows, hidden_size = dflash_taps.shape
     num_taps = fc_w.shape[0]
     out_per_core = hidden_size // cores
     tile_n = 256
     core_n0 = core * out_per_core
-    for n_off in range(0, out_per_core, tile_n):
-        n_slice = slice(core_n0 + n_off, core_n0 + n_off + tile_n)
-        acc = None
-        for tap in range(num_taps):
-            x_tile = ax.dsl.load(dflash_taps[tap : tap + 1, :, :].reshape(rows, hidden_size))
-            w_tile = ax.dsl.load(fc_w[tap : tap + 1, n_slice, :].reshape(tile_n, fc_w.shape[-1]))
-            s_tile = ax.dsl.load(fc_scale[tap : tap + 1, n_slice, :].reshape(tile_n, fc_scale.shape[-1]))
-            s2_tile = ax.dsl.load(fc_scale2[tap : tap + 1])
+    n_slices = [slice(core_n0 + off, core_n0 + off + tile_n) for off in range(0, out_per_core, tile_n)]
+    num_n = len(n_slices)
+    fc_p = max(1, min(int(os.environ.get("AXDSL_FC_PREFETCH", "3")), num_n))
+
+    acc_tiles = [None] * num_n
+    for tap in range(num_taps):
+        x_tile = ax.dsl.load(dflash_taps[tap : tap + 1, :, :].reshape(rows, hidden_size))
+        s2_tile = ax.dsl.load(fc_scale2[tap : tap + 1])
+
+        q = collections.deque()
+        for idx in range(fc_p):
+            ns = n_slices[idx]
+            w_tile = ax.dsl.load(fc_w[tap : tap + 1, ns, :].reshape(tile_n, fc_w.shape[-1]))
+            s_tile = ax.dsl.load(fc_scale[tap : tap + 1, ns, :].reshape(tile_n, fc_scale.shape[-1]))
+            q.append((w_tile, s_tile))
+
+        for ni, ns in enumerate(n_slices):
+            w_tile, s_tile = q.popleft()
             part = ax.dsl.matmul(
                 x_tile, w_tile, w_scale=s_tile, w_scale2=s2_tile, transposed=True, output_dtype=ax.fp32
             )
-            if acc is None:
-                acc = part
+            if tap == 0:
+                acc_tiles[ni] = part
             elif tap == num_taps - 1:
-                acc = ax.dsl.add(acc, part, output_dtype=ax.bf16)
+                out_bf = ax.dsl.add(acc_tiles[ni], part, output_dtype=ax.bf16)
+                ax.dsl.store(out_bf, r=ctx_raw_out[:, ns])
+                acc_tiles[ni] = None
             else:
-                acc = ax.dsl.add(acc, part, output_dtype=ax.fp32)
-        ax.dsl.store(acc, r=ctx_raw_out[:, n_slice])
+                acc_tiles[ni] = ax.dsl.add(acc_tiles[ni], part, output_dtype=ax.fp32)
+            nxt = ni + fc_p
+            if nxt < num_n:
+                nns = n_slices[nxt]
+                nw_tile = ax.dsl.load(fc_w[tap : tap + 1, nns, :].reshape(tile_n, fc_w.shape[-1]))
+                ns_tile = ax.dsl.load(fc_scale[tap : tap + 1, nns, :].reshape(tile_n, fc_scale.shape[-1]))
+                q.append((nw_tile, ns_tile))
 
 
 # ==============================================================================
@@ -1212,17 +1366,21 @@ def verify_qwen38_27b_dflash_16x8_dyn(
     ax.dsl.move(loc_ocm[:, 0:1], r=loc_pages_ocm)
     ax.dsl.move(loc_ocm[:, 1:2], r=loc_slots_ocm)
 
+    # Keep each core's owned [128, 1280] BF16 residual shard in ONE fixed 320 KiB OCM buffer across all 64 layers!
+    x_carry = ax.dsl.create_tensor((rows, width), x.dtype, name="v168_x_carry")
+    ax.dsl.load(x[:, owned], r=x_carry)
+
     zero = ax.dsl.zeros((1,), ax.int32)
     one = ax.dsl.full((1,), ax.int32, 1)
     four = ax.dsl.full((1,), ax.int32, 4)
     stop_blk = ax.dsl.full((1,), ax.int32, blocks)
 
-    def _block_body(block, dummy):
+    def _block_body(block, x_cur):
         for phase, stage in enumerate(stages):
             (_, attn, mlp), layer_banks = block_layer(stage, block, input_banks)
             if phase < 3:
-                _gdn_verify_16x8_dyn_27b_impl(
-                    x.reshape(1, rows, hidden_size),
+                _gdn_verify_16x8_dyn_27b_ocm_inplace(
+                    x_cur,
                     mamba_slots=mamba_slots,
                     nprev=nprev,
                     active_slots=active_slots,
@@ -1240,15 +1398,14 @@ def verify_qwen38_27b_dflash_16x8_dyn(
                     phase=phase,
                     input_banks=input_banks,
                     slot_blocks=blocks,
-                    output=output.reshape(1, rows, hidden_size),
                 )
             else:
                 page_off = ax.dsl.mul(block, kv_stride_ocm, output_dtype=ax.int32)
                 indices_blk = ax.dsl.add(indices_ocm, page_off, output_dtype=ax.int32)
                 loc_pages_blk = ax.dsl.add(loc_pages_ocm, page_off, output_dtype=ax.int32)
                 cache_loc_blk = ax.dsl.concat(loc_pages_blk, loc_slots_ocm, dim=1)
-                _flash_attn_verify_16x8_dyn_27b_impl(
-                    x.reshape(1, rows, hidden_size),
+                _flash_attn_verify_16x8_dyn_27b_ocm_inplace(
+                    x_cur,
                     position_ids=position_ids,
                     indptr=indptr,
                     indices_blk=indices_blk,
@@ -1256,39 +1413,32 @@ def verify_qwen38_27b_dflash_16x8_dyn(
                     cache_loc_blk=cache_loc_blk,
                     kv_all=kv_all,
                     attn=attn,
-                    output=output.reshape(1, rows, hidden_size),
                     active_slots=active_slots,
                     banks=layer_banks,
                     mrope_section=mrope_section,
                 )
-            axd.pub(output)
-            axd.sub(output)
 
-            dense_mlp_27b_128_opt(
-                output.reshape(1, rows, hidden_size),
-                output=x.reshape(1, rows, hidden_size),
+            _dense_mlp_27b_128_ocm_inplace(
+                x_cur,
                 banks=layer_banks,
                 tag=f"mlp128_p{phase}",
                 **mlp,
             )
-            axd.pub(x)
-            axd.sub(x)
 
-            # Unified 1-scatter tap capture across all 128 rows!
-            hidden_shard = ax.dsl.load(x[:, owned])
+            # Unified 1-scatter tap capture directly from OCM x_cur (0 DDR reload!)
             il = ax.dsl.add(
                 ax.dsl.mul(block, four, output_dtype=ax.int32),
                 ax.dsl.full((1,), ax.int32, phase),
                 output_dtype=ax.int32,
             )
             slot = ax.dsl.index_select(tap_slots_ocm, il, dim=0)
-            ax.dsl.select_scatter(hidden_shard.reshape(1, rows, width), slot, dim=0, r=dflash_taps[:, :, owned])
-        return (dummy,)
+            ax.dsl.select_scatter(x_cur.reshape(1, rows, width), slot, dim=0, r=dflash_taps[:, :, owned])
+        return (x_cur,)
 
-    ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, stop_blk, one, _block_body, zero, unroll_factor=1)
+    (x_final,) = ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, stop_blk, one, _block_body, x_carry, unroll_factor=1)
 
-    # Final output copy + real 4-core 32B-aligned GSYNC before fused post-loop DFlash FC (Playbook #11).
-    ax.dsl.move(x[:, owned], r=output[:, owned])
+    # Final output store + real 4-core 32B-aligned GSYNC before fused post-loop DFlash FC (Playbook #11).
+    ax.dsl.store(x_final, r=output[:, owned])
     taps_sync = ax.dsl.create_tensor((cores, 8), ax.int32, ax.MemoryType.SHARED_OCM, name="vd168_taps_sync")
     out_done = ax.dsl.clip(
         ax.dsl.cast(
@@ -1316,6 +1466,8 @@ def verify_qwen38_27b_dflash_16x8_dyn(
         return (dummy,)
 
     ax.dsl.range(ax.dsl.zeros((1,), ax.int32), z_fc, do_fc_ocm, o_fc, _run_fc, z_fc, unroll_factor=1)
+    axd.pub(output)
+    axd.sub(output)
     axd.pub(ctx_raw_out)
     axd.sub(ctx_raw_out)
     return output, ctx_raw_out
