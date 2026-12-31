@@ -40,7 +40,7 @@ os.environ.setdefault("DISABLE_BF16_NMC", "1")
 os.environ.setdefault("OPT_COMPACT_FAST", "1")
 os.environ.setdefault("OPT_COMPACT_UNROLL", "2")
 
-NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "/data/qtang/qwen4-work/prefill_opt/npu_work"))
+NPU_DIR = Path(os.environ.get("Q4_NPU_DIR", "./output/prefill_opt"))
 HERE = Path(__file__).resolve().parent
 TOOLS_DIR = HERE.parent / "tools"
 for _p in (
@@ -432,6 +432,20 @@ def pre_qsa_v35_value(
     banks = {}
     hc_attn, hc_ffn = _hc_attn_ffn_fp8(weights, banks, layer_index)
     qsa_w = _qsa_weights_fp8(weights, banks, qsa_index)
+    from sgl_kernel_axera.models.bank_access import load_tile
+    no_ffn_hc = bool(_env_int("OPT_NO_FFN_HC", 0))
+
+    def _stage_hc_s2(hc_t):
+        items = list(hc_t)
+        if items[5] is not None:
+            items[5] = load_tile(items[5], banks=banks)
+        if items[7] is not None:
+            items[7] = load_tile(items[7], banks=banks)
+        return tuple(items)
+
+    hc_attn = _stage_hc_s2(hc_attn)
+    if not no_ffn_hc:
+        hc_ffn = _stage_hc_s2(hc_ffn)
     start, stop = _row_shard(rows)
     per_core = stop - start  # 64
 
@@ -469,10 +483,12 @@ def pre_qsa_v35_value(
     write_location = ax.dsl.concat(write_slot, cloc_s[1:2], dim=0)
 
     # 2) Q + Gate projection (4 Q heads/core)
+    from sgl_kernel_axera.models.bank_access import load_tile
+    w_q_s2 = None if qsa_w.get("w_q_scale2") is None else load_tile(qsa_w["w_q_scale2"], banks=banks)
     q_local = bank_linear(
         x, qsa_w["w_q"][q_row_start:q_row_stop], "q38fn_qsa_q", banks=banks, oc_tile=1024,
         weight_scale=None if qsa_w.get("w_q_scale") is None else qsa_w["w_q_scale"][q_row_start:q_row_stop],
-        weight_scale2=qsa_w.get("w_q_scale2"),
+        weight_scale2=w_q_s2,
     ).reshape(rows, HEADS_PER_CORE, 2, HEAD_DIM)
     ax.dsl.store(
         q_local[:, :, 1:2, :].reshape(rows, HEADS_PER_CORE, HEAD_DIM),
@@ -491,19 +507,21 @@ def pre_qsa_v35_value(
     qsa_raw_tail = weights["qsa_raw_tail"]
     if bal_kv_idx:
         if core in (0, 2):
+            w_k_s2 = None if qsa_w.get("w_k_scale2") is None else load_tile(qsa_w["w_k_scale2"], banks=banks)
             keys = bank_linear(
                 x, qsa_w["w_k"][kv_row_start:kv_row_stop], "q38fn_qsa_k", banks=banks, oc_tile=256,
                 weight_scale=None if qsa_w.get("w_k_scale") is None else qsa_w["w_k_scale"][kv_row_start:kv_row_stop],
-                weight_scale2=qsa_w.get("w_k_scale2"),
+                weight_scale2=w_k_s2,
             ).reshape(rows, 1, HEAD_DIM)
             keys = rmsnorm(keys, _gain(qsa_w["k_norm"], banks=banks), eps=1e-6, output_dtype=ax.bf16)
             keys = rope_impl(keys, q_cos_s, q_sin_s, head_less=False, rotary_dim=ROTARY_DIM)
             store_paged_kv(keys, qsa_cache, write_location, 0, kv_head, banks=banks, valid_tokens=vt_s)
         else:
+            w_v_s2 = None if qsa_w.get("w_v_scale2") is None else load_tile(qsa_w["w_v_scale2"], banks=banks)
             values = bank_linear(
                 x, qsa_w["w_v"][kv_row_start:kv_row_stop], "q38fn_qsa_v", banks=banks, oc_tile=256,
                 weight_scale=None if qsa_w.get("w_v_scale") is None else qsa_w["w_v_scale"][kv_row_start:kv_row_stop],
-                weight_scale2=qsa_w.get("w_v_scale2"),
+                weight_scale2=w_v_s2,
             ).reshape(rows, 1, HEAD_DIM)
             store_paged_kv(values, qsa_cache, write_location, 1, kv_head, banks=banks, valid_tokens=vt_s)
             if core == 1:
@@ -518,17 +536,19 @@ def pre_qsa_v35_value(
                 )
     else:
         if core in (0, 2):
+            w_k_s2 = None if qsa_w.get("w_k_scale2") is None else load_tile(qsa_w["w_k_scale2"], banks=banks)
             keys = bank_linear(
                 x, qsa_w["w_k"][kv_row_start:kv_row_stop], "q38fn_qsa_k", banks=banks, oc_tile=256,
                 weight_scale=None if qsa_w.get("w_k_scale") is None else qsa_w["w_k_scale"][kv_row_start:kv_row_stop],
-                weight_scale2=qsa_w.get("w_k_scale2"),
+                weight_scale2=w_k_s2,
             ).reshape(rows, 1, HEAD_DIM)
             keys = rmsnorm(keys, _gain(qsa_w["k_norm"], banks=banks), eps=1e-6, output_dtype=ax.bf16)
             keys = rope_impl(keys, q_cos_s, q_sin_s, head_less=False, rotary_dim=ROTARY_DIM)
+            w_v_s2 = None if qsa_w.get("w_v_scale2") is None else load_tile(qsa_w["w_v_scale2"], banks=banks)
             values = bank_linear(
                 x, qsa_w["w_v"][kv_row_start:kv_row_stop], "q38fn_qsa_v", banks=banks, oc_tile=256,
                 weight_scale=None if qsa_w.get("w_v_scale") is None else qsa_w["w_v_scale"][kv_row_start:kv_row_stop],
-                weight_scale2=qsa_w.get("w_v_scale2"),
+                weight_scale2=w_v_s2,
             ).reshape(rows, 1, HEAD_DIM)
             store_paged_kv(keys, qsa_cache, write_location, 0, kv_head, banks=banks, valid_tokens=vt_s)
             store_paged_kv(values, qsa_cache, write_location, 1, kv_head, banks=banks, valid_tokens=vt_s)
@@ -625,6 +645,7 @@ def pre_qsa_v35_value(
     oc_sl = slice(core * oc_per_c, (core + 1) * oc_per_c)
     wo_slice = qsa_w["w_o"][oc_sl, :]
     wos_slice = None if qsa_w.get("w_o_scale") is None else qsa_w["w_o_scale"][oc_sl, :]
+    w_o_s2 = None if qsa_w.get("w_o_scale2") is None else load_tile(qsa_w["w_o_scale2"], banks=banks)
     branch_shared = ax.dsl.create_tensor(
         (rows, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM, name="v35_branch_wos"
     )
@@ -654,7 +675,7 @@ def pre_qsa_v35_value(
             gated_cur = ax.dsl.add(gated, z_g0, output_dtype=ax.bf16)
         bo_t = bank_linear(
             g_loc, wo_slice, f"q38fn_qsa_o_sh{t_half}", banks=banks,
-            ic_tile=512, oc_tile=512, weight_scale=wos_slice, weight_scale2=qsa_w.get("w_o_scale2"),
+            ic_tile=512, oc_tile=512, weight_scale=wos_slice, weight_scale2=w_o_s2,
         )
         for c_src in range(4):
             src_sl = slice(c_src * (per_core // 2), (c_src + 1) * (per_core // 2))
@@ -673,7 +694,20 @@ def pre_qsa_v35_value(
     )
     branch_for_hc = ax.dsl.add(branch_loc, z_br, output_dtype=ax.bf16)
 
-    # 7) Fused HC attn write + FFN HC read
+    # 7) Attn HC write (+ optional FFN HC read when OPT_NO_FFN_HC=0)
+    if no_ffn_hc:
+        # Pure FP32 Attn HC Write only (FFN HC Read is fused into pre_moe_tp4_ocm!)
+        tile = 16
+        for off in range(0, per_core, tile):
+            r0 = start + off
+            r1 = r0 + tile
+            base = ax.dsl.load(res_in[r0:r1])
+            inj_t = ax.dsl.cast(ax.dsl.load(injection_attn[r0:r1]), dtype=ax.fp32).reshape(tile, BRANCHES, 1)
+            br_t = ax.dsl.cast(branch_for_hc[off : off + tile], dtype=ax.fp32).reshape(tile, 1, HIDDEN)
+            upd = ax.dsl.add(base, ax.dsl.mul(br_t, inj_t, output_dtype=ax.fp32), output_dtype=ax.fp32)
+            ax.dsl.store(upd, r=res_mid[r0:r1])
+        return res_mid
+
     normed_local = ax.dsl.create_tensor((per_core, BRANCHES, HIDDEN), ax.bf16, name="v35_ffn_norm_loc")
     normed_all = ax.dsl.create_tensor(
         (rows, BRANCHES, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM, name="v35_ffn_norm_all"
@@ -692,9 +726,14 @@ def pre_qsa_v35_value(
     return res_mid
 
 
-def make_pre_qsa_hybrid_kernel(run_mode="CRUN"):
+def make_pre_qsa_hybrid_kernel(run_mode="CRUN", *, qsa_nvfp4=False, hc_nvfp4=False):
     from sgl_kernel_axera.models.kernel import create_kernel
-    return create_kernel(pre_qsa_v35_value, _weight_names(), run_mode=run_mode)
+    wnames = set(_weight_names())
+    if qsa_nvfp4:
+        wnames.update(("qsa_w_q_scale2", "qsa_w_k_scale2", "qsa_w_v_scale2", "qsa_w_o_scale2"))
+    if hc_nvfp4:
+        wnames.update(("hc_attn_down_scale2", "hc_attn_up_scale2", "hc_ffn_down_scale2", "hc_ffn_up_scale2"))
+    return create_kernel(pre_qsa_v35_value, wnames, run_mode=run_mode)
 
 
 def main():
@@ -703,8 +742,10 @@ def main():
     ap.add_argument(
         "--manifest",
         type=Path,
-        default=Path("/data/qtang/modelzoo-ax8860/models/Qwen4-35B-A3B-AX8860-llama.cpp/kernels/manifest.json"),
+        default=HERE.parent / "manifest.json",
     )
+    ap.add_argument("--qsa-nvfp4", action="store_true", help="Tier-2 NVFP4 qsa_w_{q,k,v,o}")
+    ap.add_argument("--hc-nvfp4", action="store_true", help="Wave 3A NVFP4 hc_{attn,ffn}_{down,up}")
     args = ap.parse_args()
 
     import torch
@@ -714,12 +755,35 @@ def main():
     ax.init(chip_num=1)
     prefer_older = bool(_env_int("OPT_PREFER_OLDER_OCM", 0))
     manifest = json.loads(args.manifest.read_text())["kernels"]["pre_qsa"]
-    kernel = make_pre_qsa_hybrid_kernel(run_mode="CRUN")[4, 4]
+    kernel = make_pre_qsa_hybrid_kernel(
+        run_mode="CRUN", qsa_nvfp4=args.qsa_nvfp4, hc_nvfp4=args.hc_nvfp4,
+    )[4, 4]
     if hasattr(kernel, "_prefer_older_ocm"):
         kernel._prefer_older_ocm = prefer_older
         print(f"prefer_older_ocm={prefer_older}", flush=True)
 
-    descs = {d["name"]: d for d in manifest["in"] + manifest["out"]}
+    descs = {d["name"]: dict(d) for d in manifest["in"] + manifest["out"]}
+    if args.qsa_nvfp4:
+        descs["qsa_w_q"] = {"name": "qsa_w_q", "shape": [10, 8192, 1024], "dtype": 15}
+        descs["qsa_w_q_scale"] = {"name": "qsa_w_q_scale", "shape": [10, 8192, 128], "dtype": 11}
+        descs["qsa_w_q_scale2"] = {"name": "qsa_w_q_scale2", "shape": [10, 1], "dtype": 3}
+        descs["qsa_w_k"] = {"name": "qsa_w_k", "shape": [10, 512, 1024], "dtype": 15}
+        descs["qsa_w_k_scale"] = {"name": "qsa_w_k_scale", "shape": [10, 512, 128], "dtype": 11}
+        descs["qsa_w_k_scale2"] = {"name": "qsa_w_k_scale2", "shape": [10, 1], "dtype": 3}
+        descs["qsa_w_v"] = {"name": "qsa_w_v", "shape": [10, 512, 1024], "dtype": 15}
+        descs["qsa_w_v_scale"] = {"name": "qsa_w_v_scale", "shape": [10, 512, 128], "dtype": 11}
+        descs["qsa_w_v_scale2"] = {"name": "qsa_w_v_scale2", "shape": [10, 1], "dtype": 3}
+        descs["qsa_w_o"] = {"name": "qsa_w_o", "shape": [10, 2048, 2048], "dtype": 15}
+        descs["qsa_w_o_scale"] = {"name": "qsa_w_o_scale", "shape": [10, 2048, 256], "dtype": 11}
+        descs["qsa_w_o_scale2"] = {"name": "qsa_w_o_scale2", "shape": [10, 1], "dtype": 3}
+    if args.hc_nvfp4:
+        for pfx in ("hc_attn", "hc_ffn"):
+            descs[f"{pfx}_down"] = {"name": f"{pfx}_down", "shape": [40, 256, 4096], "dtype": 15}
+            descs[f"{pfx}_down_scale"] = {"name": f"{pfx}_down_scale", "shape": [40, 256, 512], "dtype": 11}
+            descs[f"{pfx}_down_scale2"] = {"name": f"{pfx}_down_scale2", "shape": [40, 1], "dtype": 3}
+            descs[f"{pfx}_up"] = {"name": f"{pfx}_up", "shape": [40, 8192, 128], "dtype": 15}
+            descs[f"{pfx}_up_scale"] = {"name": f"{pfx}_up_scale", "shape": [40, 8192, 16], "dtype": 11}
+            descs[f"{pfx}_up_scale2"] = {"name": f"{pfx}_up_scale2", "shape": [40, 1], "dtype": 3}
     sig = inspect.signature(kernel.func)
     pos_args, kw_args = [], {}
     for pname, param in sig.parameters.items():

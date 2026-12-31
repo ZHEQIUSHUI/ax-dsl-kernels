@@ -50,7 +50,7 @@ ROWS = 256
 TILE_R = 64
 
 
-@ax.builder(run_mode="CRUN", enable_cache=False)
+@ax.builder(run_mode="CRUN", enable_cache=False, prefer_older_ocm=True)
 def ple_prefill_opt(
     # Exact 12 inputs + 1 output matching kernels/manifest.json["kernels"]["ple"]!
     res_in,           # [256, 4, 2048] FP32
@@ -173,7 +173,7 @@ def main() -> int:
     ap.add_argument(
         "--manifest",
         type=Path,
-        default=Path("/data/qtang/modelzoo-ax8860/models/Qwen4-35B-A3B-AX8860-llama.cpp/kernels/manifest.json"),
+        default=_Q4A35_DIR / "manifest.json",
     )
     args = ap.parse_args()
 

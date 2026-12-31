@@ -58,6 +58,9 @@ def _run_gdn_moe_4x8(
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
     tap_fc_w=None, tap_blk=None, ctx_acc_c=None,
+    hc_attn_down_s2=None, hc_attn_up_s2=None,
+    hc_ffn_down_s2=None, hc_ffn_up_s2=None,
+    moe_sh_gp_s2=None, moe_sh_up_s2=None, moe_sh_dn_s2=None,
 ):
     use_pf = os.environ.get("AXDSL_V4X8_PREFETCH", "1") != "0"
     v_sl = slice(core * 1024, (core + 1) * 1024)
@@ -76,6 +79,16 @@ def _run_gdn_moe_4x8(
         )
 
     def _pf_moe():
+        if moe_sh_gp_s2 is not None or moe_sh_up_s2 is not None:
+            return (
+                ld_dyn0(moe_route[:, e_sl, :], li),
+                ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_gp_s2, li) if moe_sh_gp_s2 is not None else None,
+                ld_dyn0(moe_sh_up[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_up_s2, li) if moe_sh_up_s2 is not None else None,
+            )
         return (
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
@@ -89,6 +102,7 @@ def _run_gdn_moe_4x8(
     mixed_a, w_inj_a, pf_g = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         li, core, f"{tag}_ha", rows=ROWS_4X8, prefetch_fn=_pf_gdn if do_gdn_pf else None,
+        w_down_s2_bank=hc_attn_down_s2, w_up_s2_bank=hc_attn_up_s2,
     )
     if tap_fc_w is not None and tap_blk is not None and ctx_acc_c is not None:
         tap_active = ax.dsl.clip(ax.dsl.sub(tap_blk, ax.dsl.full((1,), ax.int32, 4), output_dtype=ax.int32), min=0, max=1)
@@ -128,6 +142,7 @@ def _run_gdn_moe_4x8(
     mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=ROWS_4X8, prefetch_fn=_pf_moe if use_pf else None,
+        w_down_s2_bank=hc_ffn_down_s2, w_up_s2_bank=hc_ffn_up_s2,
     )
     ffn_out = moe_4x8_layer(
         mixed_f, li, row_active_i,
@@ -137,6 +152,7 @@ def _run_gdn_moe_4x8(
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
         core, f"{tag}_moe", prefetched=pf_m,
+        w_sh_gp_s2=moe_sh_gp_s2, w_sh_up_s2=moe_sh_up_s2, w_sh_dn_s2=moe_sh_dn_s2,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f), ctx_acc_c
 
@@ -157,6 +173,10 @@ def _run_qsa_moe_4x8(
     moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
+    hc_attn_down_s2=None, hc_attn_up_s2=None,
+    hc_ffn_down_s2=None, hc_ffn_up_s2=None,
+    qsa_w_q_s2=None, qsa_w_k_s2=None, qsa_w_v_s2=None, qsa_w_o_s2=None,
+    moe_sh_gp_s2=None, moe_sh_up_s2=None, moe_sh_dn_s2=None,
 ):
     use_pf = os.environ.get("AXDSL_V4X8_PREFETCH", "1") != "0"
     sl0 = slice(core * 2048, core * 2048 + 1024)
@@ -165,9 +185,21 @@ def _run_qsa_moe_4x8(
     sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
 
     def _pf_qsa():
+        if qsa_w_q_s2 is not None:
+            return (ld_dyn0(qsa_w_q[:, sl0, :], qi), ld_dyn0(qsa_w_q_s[:, sl0, :], qi), ld_dyn0(qsa_w_q_s2, qi))
         return (ld_dyn0(qsa_w_q[:, sl0, :], qi), ld_dyn0(qsa_w_q_s[:, sl0, :], qi))
 
     def _pf_moe():
+        if moe_sh_gp_s2 is not None or moe_sh_up_s2 is not None:
+            return (
+                ld_dyn0(moe_route[:, e_sl, :], li),
+                ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_gp_s2, li) if moe_sh_gp_s2 is not None else None,
+                ld_dyn0(moe_sh_up[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+                ld_dyn0(moe_sh_up_s2, li) if moe_sh_up_s2 is not None else None,
+            )
         return (
             ld_dyn0(moe_route[:, e_sl, :], li),
             ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
@@ -179,6 +211,7 @@ def _run_qsa_moe_4x8(
     mixed_a, w_inj_a, pf_q = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
         li, core, f"{tag}_ha", rows=ROWS_4X8, prefetch_fn=_pf_qsa if use_pf else None,
+        w_down_s2_bank=hc_attn_down_s2, w_up_s2_bank=hc_attn_up_s2,
     )
     attn_out = qsa_4x8_layer(
         mixed_a, qi, active_slots, positions, kv_lengths, verify_rows, cache_locations, pages_ocm,
@@ -188,12 +221,14 @@ def _run_qsa_moe_4x8(
         qsa_w_index_qk, qsa_w_index_qk_s,
         qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
         core, f"{tag}_qsa", prefetched=pf_q,
+        w_q_s2=qsa_w_q_s2, w_k_s2=qsa_w_k_s2, w_v_s2=qsa_w_v_s2, w_o_s2=qsa_w_o_s2,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
     mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=ROWS_4X8, prefetch_fn=_pf_moe if use_pf else None,
+        w_down_s2_bank=hc_ffn_down_s2, w_up_s2_bank=hc_ffn_up_s2,
     )
     ffn_out = moe_4x8_layer(
         mixed_f, li, row_active_i,
@@ -203,11 +238,12 @@ def _run_qsa_moe_4x8(
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
         core, f"{tag}_moe", prefetched=pf_m,
+        w_sh_gp_s2=moe_sh_gp_s2, w_sh_up_s2=moe_sh_up_s2, w_sh_dn_s2=moe_sh_dn_s2,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f)
 
 
-@ax.builder(run_mode="CRUN")
+@ax.builder(run_mode="CRUN", enable_cache=False, prefer_older_ocm=True)
 def qwen4_verify_4x8_fused(
     # --- Runtime dynamic inputs (S=1..4 slots x T=8 rows = 32 rows) ---
     tok_embd_in,       # [4, 8, 2048] BF16
@@ -273,6 +309,13 @@ def qwen4_verify_4x8_fused(
     h_final_out,       # [4, 8, 2048] BF16
     ple_norm_out,      # [4, 8, 8192] BF16
     qsa_tail_rows_out, # [4, 8, 10, 4, 128] BF16
+    *,
+    # --- Optional NVFP4 scale2 inputs (omitted from .axmodel IO when None) ---
+    hc_attn_down_s2=None, hc_attn_up_s2=None,
+    hc_ffn_down_s2=None, hc_ffn_up_s2=None,
+    final_hc_down_s2=None, final_hc_up_s2=None,
+    qsa_w_q_s2=None, qsa_w_k_s2=None, qsa_w_v_s2=None, qsa_w_o_s2=None,
+    moe_sh_gp_s2=None, moe_sh_up_s2=None, moe_sh_dn_s2=None,
 ):
     core = ax.program_id(0)
     col_sl = slice(core * (HIDDEN // CORES), (core + 1) * (HIDDEN // CORES))
@@ -335,11 +378,21 @@ def qwen4_verify_4x8_fused(
     )
     gdn_pools = (gdn_state_pool, gdn_conv_pool, delta_k_pool, delta_u_pool, delta_g_pool, delta_conv_pool)
     gdn_meta = (as_ocm, sids_ocm, nprev_ocm, sa_ocm, pdel_ocm, odel_ocm, row_active_i)
+    gdn_s2_kw = dict(
+        hc_attn_down_s2=hc_attn_down_s2, hc_attn_up_s2=hc_attn_up_s2,
+        hc_ffn_down_s2=hc_ffn_down_s2, hc_ffn_up_s2=hc_ffn_up_s2,
+        moe_sh_gp_s2=moe_sh_gp_s2, moe_sh_up_s2=moe_sh_up_s2, moe_sh_dn_s2=moe_sh_dn_s2,
+    )
+    qsa_s2_kw = dict(
+        **gdn_s2_kw,
+        qsa_w_q_s2=qsa_w_q_s2, qsa_w_k_s2=qsa_w_k_s2, qsa_w_v_s2=qsa_w_v_s2, qsa_w_o_s2=qsa_w_o_s2,
+    )
 
     # --- Block 0 (Explicit: Layer 0 -> PLE 4x8 -> Layer 1 -> Layer 2 -> Layer 3) ---
     x_c, _ = _run_gdn_moe_4x8(
         x_c, ax.dsl.full((1,), ax.int32, 0), ax.dsl.full((1,), ax.int32, 0),
         *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "b0_l0",
+        **gdn_s2_kw,
     )
     x_c = ple_4x8_bp(
         x_c, ple_embd, as_ocm, sids_ocm, sa_ocm,
@@ -350,10 +403,12 @@ def qwen4_verify_4x8_fused(
     x_c, _ = _run_gdn_moe_4x8(
         x_c, ax.dsl.full((1,), ax.int32, 1), ax.dsl.full((1,), ax.int32, 1),
         *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "b0_l1",
+        **gdn_s2_kw,
     )
     x_c, _ = _run_gdn_moe_4x8(
         x_c, ax.dsl.full((1,), ax.int32, 2), ax.dsl.full((1,), ax.int32, 2),
         *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "b0_l2",
+        **gdn_s2_kw,
     )
     x_c = _run_qsa_moe_4x8(
         x_c, ax.dsl.full((1,), ax.int32, 3), ax.dsl.full((1,), ax.int32, 0),
@@ -361,6 +416,7 @@ def qwen4_verify_4x8_fused(
         qcos_ocm, qsin_ocm, icos_ocm, isin_ocm, cbb_ocm, row_active_i,
         qsa_cache, qsa_index_cache, qsa_raw_tail, qsa_tail_rows_out,
         *common_weights, *qsa_weights, *moe_weights, core, "b0_l3",
+        **qsa_s2_kw,
     )
 
     # --- Blocks 1..9 (Dynamic compact Range -> Layers 4..39, taps at blk=5..9!) ---
@@ -374,22 +430,22 @@ def qwen4_verify_4x8_fused(
         g0 = ax.dsl.mul(blk, three_i, output_dtype=ax.int32)
         xc_cur, ca_cur = _run_gdn_moe_4x8(
             xc_in, l0, g0, *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights,
-            core, "r_s0", tap_fc_w=dflash_fc_w, tap_blk=blk, ctx_acc_c=ca_in,
+            core, "r_s0", tap_fc_w=dflash_fc_w, tap_blk=blk, ctx_acc_c=ca_in, **gdn_s2_kw,
         )
         xc_cur, _ = _run_gdn_moe_4x8(
             xc_cur, ax.dsl.add(l0, one_i, output_dtype=ax.int32), ax.dsl.add(g0, one_i, output_dtype=ax.int32),
-            *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "r_s1",
+            *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "r_s1", **gdn_s2_kw,
         )
         xc_cur, _ = _run_gdn_moe_4x8(
             xc_cur, ax.dsl.add(l0, two_i, output_dtype=ax.int32), ax.dsl.add(g0, two_i, output_dtype=ax.int32),
-            *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "r_s2",
+            *gdn_meta, *gdn_pools, *common_weights, *gdn_weights, *moe_weights, core, "r_s2", **gdn_s2_kw,
         )
         xc_cur = _run_qsa_moe_4x8(
             xc_cur, ax.dsl.add(l0, three_i, output_dtype=ax.int32), blk,
             as_ocm, pos_ocm, kvl_ocm, vr_ocm, cloc_ocm, pages_ocm,
             qcos_ocm, qsin_ocm, icos_ocm, isin_ocm, cbb_ocm, row_active_i,
             qsa_cache, qsa_index_cache, qsa_raw_tail, qsa_tail_rows_out,
-            *common_weights, *qsa_weights, *moe_weights, core, "r_s3",
+            *common_weights, *qsa_weights, *moe_weights, core, "r_s3", **qsa_s2_kw,
         )
         return xc_cur, ca_cur
 
@@ -403,13 +459,16 @@ def qwen4_verify_4x8_fused(
     h_final, _ = hc_read_bp(
         x_c, final_hc_norm, final_hc_down, final_hc_down_s, final_hc_up, final_hc_up_s, None,
         None, core, "fin", rows=ROWS_4X8,
+        w_down_s2_bank=final_hc_down_s2, w_up_s2_bank=final_hc_up_s2,
     )
     ax.dsl.store(h_final[:, col_sl].reshape(S_MAX, T, HIDDEN // CORES), r=h_final_out[:, :, col_sl])
 
     streaming_lm_head_argmax(
         h_final, lm_head_w, lm_head_s, lm_head_s2, core,
         argmax_ids_out.reshape(ROWS_4X8), argmax_vals_out.reshape(ROWS_4X8),
-        rows=ROWS_4X8, tile_n=1024, unroll_n=2,
+        rows=ROWS_4X8,
+        tile_n=int(os.environ.get("AXDSL_LM_TILE_N", "512")),
+        unroll_n=int(os.environ.get("AXDSL_LM_UNROLL", "4")),
     )
 
     return (
@@ -422,7 +481,7 @@ def qwen4_verify_4x8_fused(
     )
 
 
-@ax.builder(run_mode="CRUN")
+@ax.builder(run_mode="CRUN", enable_cache=False, prefer_older_ocm=True)
 def qwen4_lm_head32(
     h_final_in,    # [32, 2048] BF16
     lm_head_w,     # [248320, 1024] NVFP4 packed
@@ -430,40 +489,68 @@ def qwen4_lm_head32(
     lm_head_s2,    # [1] FP32
     logits_out,    # [32, 248320] FP32
 ):
-    """4-core streaming NVFP4 LM Head for non-greedy/grammar 4x8 multi-slot fallback."""
+    """4-core contiguous-sharded streaming NVFP4 LM Head with 4-panel ping-pong & coalesced DDR stores."""
     core = ax.program_id(0)
-    vocab = lm_head_w.shape[0]
-    tile_n = 1024
-    unroll_n = 2
-    total_tiles = math.ceil(vocab / tile_n)
-    total_groups = total_tiles // unroll_n
+    rows = int(h_final_in.shape[0])
+    vocab = int(lm_head_w.shape[0])
+    unroll_n = int(os.environ.get("AXDSL_LM32_UNROLL", "4"))
+    tile_n = int(os.environ.get("AXDSL_LM32_TILE_N", "1024"))
+    store_chunk = int(os.environ.get("AXDSL_LM32_CHUNK", "4096" if tile_n >= 1024 else "2048"))
 
     h_loc = ax.dsl.load(h_final_in)
     s2 = ax.dsl.load(lm_head_s2)
 
-    for g_idx in range(core, total_groups, CORES):
-        base = g_idx * unroll_n * tile_n
-        ws, ss, sls = [], [], []
-        for u in range(unroll_n):
-            off = base + u * tile_n
-            end = min(vocab, off + tile_n)
-            sls.append(slice(off, end))
-            ws.append(ax.dsl.load(lm_head_w[off:end, :]))
-            ss.append(ax.dsl.load(lm_head_s[off:end, :]))
-        for u in range(unroll_n):
-            lg = ax.dsl.matmul(h_loc, ws[u], w_scale=ss[u], w_scale2=s2, transposed=True, output_dtype=ax.fp32)
-            ax.dsl.store(lg, r=logits_out[:, sls[u]])
+    base_vocab = ((vocab + CORES - 1) // CORES + 15) // 16 * 16
+    v0 = min(core * base_vocab, vocab)
+    v1 = min(v0 + base_vocab, vocab)
 
-    for t_idx in range(total_groups * unroll_n, total_tiles):
-        if t_idx % CORES != core:
-            continue
-        off = t_idx * tile_n
-        end = min(vocab, off + tile_n)
-        lg = ax.dsl.matmul(
-            h_loc, ax.dsl.load(lm_head_w[off:end, :]),
-            w_scale=ax.dsl.load(lm_head_s[off:end, :]), w_scale2=s2,
-            transposed=True, output_dtype=ax.fp32,
-        )
-        ax.dsl.store(lg, r=logits_out[:, off:end])
+    tiles = []
+    for cs in range(v0, v1, store_chunk):
+        ce = min(cs + store_chunk, v1)
+        for ts in range(cs, ce, tile_n):
+            te = min(ts + tile_n, ce)
+            tiles.append((cs, ce, ts, te))
+
+    n_tiles = len(tiles)
+    if n_tiles > 0:
+        chunk_out = None
+        if unroll_n >= 4 and n_tiles >= 2:
+            # 4-panel ring lookahead (or 2x2 ping-pong when tile_n=512): continuous DMA/CONV overlap + 0 swap!
+            depth = min(3, n_tiles) if tile_n <= 512 else min(2, n_tiles)
+            wq = [ax.dsl.load(lm_head_w[tiles[i][2] : tiles[i][3], :]) for i in range(depth)]
+            sq = [ax.dsl.load(lm_head_s[tiles[i][2] : tiles[i][3], :]) for i in range(depth)]
+            for idx, (cs, ce, ts, te) in enumerate(tiles):
+                if idx + depth < n_tiles:
+                    nsl = slice(tiles[idx + depth][2], tiles[idx + depth][3])
+                    wq.append(ax.dsl.load(lm_head_w[nsl, :]))
+                    sq.append(ax.dsl.load(lm_head_s[nsl, :]))
+                w_c, s_c = wq.pop(0), sq.pop(0)
+                if ts == cs:
+                    chunk_out = ax.dsl.create_tensor((rows, ce - cs), ax.fp32)
+                ax.dsl.matmul(
+                    h_loc, w_c, w_scale=s_c, w_scale2=s2,
+                    transposed=True, output_dtype=ax.fp32, r=chunk_out[:, ts - cs : te - cs],
+                )
+                if te == ce:
+                    ax.dsl.store(chunk_out, r=logits_out[:, cs:ce])
+        else:
+            w_cur = ax.dsl.load(lm_head_w[tiles[0][2] : tiles[0][3], :])
+            s_cur = ax.dsl.load(lm_head_s[tiles[0][2] : tiles[0][3], :])
+            for idx, (cs, ce, ts, te) in enumerate(tiles):
+                if idx + 1 < n_tiles:
+                    nsl = slice(tiles[idx + 1][2], tiles[idx + 1][3])
+                    w_nxt = ax.dsl.load(lm_head_w[nsl, :])
+                    s_nxt = ax.dsl.load(lm_head_s[nsl, :])
+                else:
+                    w_nxt = s_nxt = None
+                if ts == cs:
+                    chunk_out = ax.dsl.create_tensor((rows, ce - cs), ax.fp32)
+                ax.dsl.matmul(
+                    h_loc, w_cur, w_scale=s_cur, w_scale2=s2,
+                    transposed=True, output_dtype=ax.fp32, r=chunk_out[:, ts - cs : te - cs],
+                )
+                if te == ce:
+                    ax.dsl.store(chunk_out, r=logits_out[:, cs:ce])
+                w_cur, s_cur = w_nxt, s_nxt
 
     return logits_out

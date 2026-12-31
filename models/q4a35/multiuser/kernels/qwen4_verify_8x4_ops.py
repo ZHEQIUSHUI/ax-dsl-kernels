@@ -61,9 +61,12 @@ from qwen4_verify8_ops import (
     QSA_SPARSE_TILE_BLOCKS,
     QSA_TOPK_BLOCKS,
     _depthwise_conv4_silu_local,
+    _gdn_prologue_suffix_fp32,
     _mm_mxfp8,
     _mm_nvfp4,
+    _mm_q,
     apply_partial_rope_neox,
+    gdn_wy_recurrence_fp32,
     hc_read_bp,
     hc_read_bp_prefetch,
     hc_write_bp,
@@ -335,56 +338,23 @@ def gdn_8x4_layer(
 
         m_prev = ax.dsl.cast(ax.dsl.clip(ax.dsl.sub(np_s, offs_dt, output_dtype=ax.int32), min=0, max=1), dtype=ax.fp32).reshape(1, DELTA_T)
         pg_m = ax.dsl.mul(pg_c, m_prev, output_dtype=ax.fp32)
-        g_prev_cols = []
-        acc_p = ax.dsl.zeros((GDN_HV_PER_CORE, 1), ax.fp32)
-        for j in range(DELTA_T):
-            acc_p = ax.dsl.add(acc_p, pg_m[:, j : j + 1], output_dtype=ax.fp32)
-            g_prev_cols.append(acc_p)
-        g_prev_tot = acc_p
+        g_prev_tot, suf_all = _gdn_prologue_suffix_fp32(pg_m, m_prev)
 
         s_comm = ax.dsl.mul(s0, ax.dsl.exp(g_prev_tot, output_dtype=ax.fp32).reshape(GDN_HV_PER_CORE, 1, 1), output_dtype=ax.fp32)
-        suf_list = []
-        for j in range(DELTA_T):
-            suf_list.append(ax.dsl.mul(m_prev[:, j : j + 1], ax.dsl.exp(ax.dsl.sub(g_prev_tot, g_prev_cols[j], output_dtype=ax.fp32), output_dtype=ax.fp32), output_dtype=ax.fp32))
-        suf_all = ax.dsl.concat(*suf_list, dim=-1).reshape(GDN_HV_PER_CORE, DELTA_T, 1)
         u_w_bf16 = ax.dsl.mul(pu_c, suf_all, output_dtype=ax.bf16)
         delta_s = ax.dsl.matmul(ax.dsl.transpose(pk_c, perm=(0, 2, 1)), u_w_bf16, output_dtype=ax.fp32)
         s_comm = ax.dsl.add(s_comm, delta_s, output_dtype=ax.fp32)
         ax.dsl.select_scatter(s_comm.reshape(GDN_HV_PER_CORE, GDN_D * GDN_D), state_r_idx, dim=0, r=gdn_state_2d)
 
-        # Pure-FP32 4-Step WY Recurrence (2x faster than 8-step WY!)
+        # Pure-FP32 4-Step WY Recurrence (TENG FMR Matrix Solve, 1.68x faster, cos=1.0000000!)
         s_bf16 = ax.dsl.cast(s_comm, dtype=ax.bf16)
         ks_all = ax.dsl.matmul(k_h, s_bf16, output_dtype=ax.fp32)
         qs_all = ax.dsl.matmul(q_h, s_bf16, output_dtype=ax.fp32)
         kk_all = ax.dsl.matmul(k_h, k_h, transposed=True, output_dtype=ax.fp32)
         qk_all = ax.dsl.matmul(q_h, k_h, transposed=True, output_dtype=ax.fp32)
 
-        g_cur = []
-        acc_c = ax.dsl.zeros((GDN_HV_PER_CORE, 1), ax.fp32)
-        for t in range(T_8X4):
-            acc_c = ax.dsl.add(acc_c, g_ht[:, t : t + 1], output_dtype=ax.fp32)
-            g_cur.append(acc_c)
+        u_all, o_ht = gdn_wy_recurrence_fp32(ks_all, qs_all, kk_all, qk_all, v_h, g_ht, beta_ht)
 
-        u_list, o_list = [], []
-        for t in range(T_8X4):
-            exp_gt = ax.dsl.exp(g_cur[t], output_dtype=ax.fp32)
-            pred_t = ax.dsl.mul(ks_all[:, t : t + 1, :].reshape(GDN_HV_PER_CORE, GDN_D), exp_gt, output_dtype=ax.fp32)
-            for j in range(t):
-                d_tj = ax.dsl.exp(ax.dsl.sub(g_cur[t], g_cur[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-                c_tj = ax.dsl.mul(d_tj, kk_all[:, t : t + 1, j : j + 1].reshape(GDN_HV_PER_CORE, 1), output_dtype=ax.fp32)
-                pred_t = ax.dsl.add(pred_t, ax.dsl.mul(c_tj, u_list[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-            vt = ax.dsl.cast(v_h[:, t : t + 1, :].reshape(GDN_HV_PER_CORE, GDN_D), dtype=ax.fp32)
-            u_t = ax.dsl.mul(ax.dsl.sub(vt, pred_t, output_dtype=ax.fp32), beta_ht[:, t : t + 1], output_dtype=ax.fp32)
-            u_list.append(u_t)
-
-            o_t = ax.dsl.mul(qs_all[:, t : t + 1, :].reshape(GDN_HV_PER_CORE, GDN_D), exp_gt, output_dtype=ax.fp32)
-            for j in range(t + 1):
-                d_tj = ax.dsl.exp(ax.dsl.sub(g_cur[t], g_cur[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-                q_tj = ax.dsl.mul(d_tj, qk_all[:, t : t + 1, j : j + 1].reshape(GDN_HV_PER_CORE, 1), output_dtype=ax.fp32)
-                o_t = ax.dsl.add(o_t, ax.dsl.mul(q_tj, u_list[j], output_dtype=ax.fp32), output_dtype=ax.fp32)
-            o_list.append(o_t.reshape(GDN_HV_PER_CORE, 1, GDN_D))
-
-        u_all = ax.dsl.concat(*[u_t.reshape(GDN_HV_PER_CORE, 1, GDN_D) for u_t in u_list], dim=1)
         k_pad = ax.dsl.concat(k_h, pad_ku_bf16, dim=1)
         u_pad = ax.dsl.concat(u_all, pad_ku_fp32, dim=1)
         g_pad = ax.dsl.concat(g_ht, pad_g_fp32, dim=1)
@@ -392,13 +362,13 @@ def gdn_8x4_layer(
         ax.dsl.select_scatter(u_pad.reshape(GDN_HV_PER_CORE, DELTA_T * GDN_D), odel_r_idx, dim=0, r=du_2d)
         ax.dsl.select_scatter(g_pad, odel_r_idx, dim=0, r=dg_2d)
 
-        o_th = ax.dsl.transpose(ax.dsl.concat(*o_list, dim=1), perm=(1, 0, 2)).reshape(1, T_8X4 * GDN_HV_PER_CORE * GDN_D)
+        o_th = ax.dsl.transpose(o_ht, perm=(1, 0, 2)).reshape(1, T_8X4 * GDN_HV_PER_CORE * GDN_D)
         ax.dsl.select_scatter(o_th, s_idx, dim=0, r=o_acc)
         return (o_acc,)
 
     (o_flat,) = ax.dsl.range(
         ax.dsl.zeros((1,), ax.int32), zero_i, active_slots, one_i,
-        _gdn_8x4_slot_body, o_init, unroll_factor=1,
+        _gdn_8x4_slot_body, o_init, unroll_factor=int(os.environ.get("AXDSL_8X4_GDN_UNROLL", "2")),
     )
 
     wo_ic_sl = slice(core * 1024, (core + 1) * 1024)
@@ -449,6 +419,10 @@ def qsa_8x4_layer(
     core,
     tag,
     prefetched=None,
+    w_q_s2=None,
+    w_k_s2=None,
+    w_v_s2=None,
+    w_o_s2=None,
 ):
     """Slot-Parallel QSA for Verify 8x4: Core c owns slots {c, c+4} across ALL 16 Q heads!"""
     rows = ROWS_8X4
@@ -472,21 +446,24 @@ def qsa_8x4_layer(
     quarter_f = ax.dsl.full((1,), ax.fp32, 0.25)
     neg_inf = ax.dsl.full((1,), ax.fp32, MASK_NEG_INF)
     scale_f = ax.dsl.full((1,), ax.fp32, QSA_D ** -0.5)
-    idx_scale = ax.dsl.full((1,), ax.fp32, QSA_IDX_D ** -0.5)
     thresh_f = ax.dsl.full((1,), ax.fp32, 1.0e20)
 
     q_cos_3d = q_cos.reshape(rows, 1, QSA_ROTARY // 2)
     q_sin_3d = q_sin.reshape(rows, 1, QSA_ROTARY // 2)
 
     # 1) Shared Q + Gate across ALL 32 rows ONCE
+    if prefetched is not None and len(prefetched) == 3:
+        wq_s2 = prefetched[2]
+    else:
+        wq_s2 = ld_dyn0(w_q_s2, qsa_idx) if w_q_s2 is not None else None
     qg_tiles = []
     for t_oc in range(2):
         sl = slice(core * 2048 + t_oc * 1024, core * 2048 + (t_oc + 1) * 1024)
         if t_oc == 0 and prefetched is not None:
-            wq0, wqs0 = prefetched
-            qg_tiles.append(_mm_mxfp8(x_mixed, wq0, wqs0, out_dtype=ax.bf16))
+            wq0, wqs0 = prefetched[0], prefetched[1]
+            qg_tiles.append(_mm_q(x_mixed, wq0, wqs0, wq_s2, out_dtype=ax.bf16))
         else:
-            qg_tiles.append(_mm_mxfp8(x_mixed, ld_dyn0(w_q[:, sl, :], qsa_idx), ld_dyn0(w_q_s[:, sl, :], qsa_idx), out_dtype=ax.bf16))
+            qg_tiles.append(_mm_q(x_mixed, ld_dyn0(w_q[:, sl, :], qsa_idx), ld_dyn0(w_q_s[:, sl, :], qsa_idx), wq_s2, out_dtype=ax.bf16))
     qg_loc = ax.dsl.concat(qg_tiles[0], qg_tiles[1], dim=-1).reshape(rows, QSA_HQ_PER_CORE, 2, QSA_D)
     q_raw = qg_loc[:, :, 0:1, :].reshape(rows, QSA_HQ_PER_CORE, QSA_D)
     gate_raw = ax.dsl.create_tensor((rows, QSA_HQ_PER_CORE, QSA_D), ax.bf16)
@@ -496,12 +473,14 @@ def qsa_8x4_layer(
     q_rot = apply_partial_rope_neox(rmsnorm_fp32(q_raw, qn_g, eps=1e-6, out_dtype=ax.bf16), q_cos_3d, q_sin_3d).reshape(S_MAX_8X4, T_8X4, QSA_HQ_PER_CORE, QSA_D)
 
     # 2) Shared K & V across ALL 32 rows ONCE
+    wk_s2 = ld_dyn0(w_k_s2, qsa_idx) if w_k_s2 is not None else None
+    wv_s2 = ld_dyn0(w_v_s2, qsa_idx) if w_v_s2 is not None else None
     kn_g = ax.dsl.add(ld_dyn0(k_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, 1, QSA_D)
     k_cur = apply_partial_rope_neox(
-        rmsnorm_fp32(_mm_mxfp8(x_mixed, ld_dyn0(w_k[:, kv_sl, :], qsa_idx), ld_dyn0(w_k_s[:, kv_sl, :], qsa_idx), out_dtype=ax.bf16).reshape(rows, 1, QSA_D), kn_g, eps=1e-6, out_dtype=ax.bf16),
+        rmsnorm_fp32(_mm_q(x_mixed, ld_dyn0(w_k[:, kv_sl, :], qsa_idx), ld_dyn0(w_k_s[:, kv_sl, :], qsa_idx), wk_s2, out_dtype=ax.bf16).reshape(rows, 1, QSA_D), kn_g, eps=1e-6, out_dtype=ax.bf16),
         q_cos_3d, q_sin_3d,
     ).reshape(S_MAX_8X4, T_8X4, QSA_D)
-    v_cur = _mm_mxfp8(x_mixed, ld_dyn0(w_v[:, kv_sl, :], qsa_idx), ld_dyn0(w_v_s[:, kv_sl, :], qsa_idx), out_dtype=ax.bf16).reshape(S_MAX_8X4, T_8X4, QSA_D)
+    v_cur = _mm_q(x_mixed, ld_dyn0(w_v[:, kv_sl, :], qsa_idx), ld_dyn0(w_v_s[:, kv_sl, :], qsa_idx), wv_s2, out_dtype=ax.bf16).reshape(S_MAX_8X4, T_8X4, QSA_D)
 
     # 3) Parallel Indexer Q (Core 0) & K (Core 1) + SHARED_OCM exchange
     q_sh = ax.dsl.create_tensor((S_MAX_8X4, T_8X4, QSA_HQ, QSA_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"qsa_8x4_sp_q_{tag}")
@@ -597,7 +576,11 @@ def qsa_8x4_layer(
         return m_new, l_new, o_new
 
     att_my = []
+    sentinel_blk = 1 << 28
+    qsa_unroll = int(os.environ.get("AXDSL_V8X4_QSA_UNROLL", "2"))
+    use_cosched = os.environ.get("AXDSL_V8X4_QSA_COSCHED", "1") != "0"
 
+    p_meta = []
     for pass_i in range(2):
         s = core + pass_i * CORES
         s_i = ax.dsl.full((1,), ax.int32, s)
@@ -613,37 +596,6 @@ def qsa_8x4_layer(
         sparse_sel = ax.dsl.clip(ax.dsl.sub(kvl_s, ax.dsl.full((1,), ax.int32, QSA_TOPK_BLOCKS * QSA_COMPRESS), output_dtype=ax.int32), min=0, max=1)
         dense_trips = ax.dsl.mul(s_act, ax.dsl.mul(ax.dsl.sub(one_i, sparse_sel, output_dtype=ax.int32), hist_pages, output_dtype=ax.int32), output_dtype=ax.int32)
         sparse_act = ax.dsl.mul(s_act, sparse_sel, output_dtype=ax.int32)
-
-        q_h0_f = ax.dsl.transpose(q_my[pass_i][:, 0:hq_per_kv, :], perm=(1, 0, 2)).reshape(hq_per_kv * T_8X4, QSA_D)
-        q_h1_f = ax.dsl.transpose(q_my[pass_i][:, hq_per_kv:QSA_HQ, :], perm=(1, 0, 2)).reshape(hq_per_kv * T_8X4, QSA_D)
-        iq_s = iq_my[pass_i]
-
-        m0_i = ax.dsl.full((hq_per_kv * T_8X4, 1), ax.fp32, MASK_NEG_INF)
-        l0_i = ax.dsl.zeros((hq_per_kv * T_8X4, 1), ax.fp32)
-        o0_i = ax.dsl.zeros((hq_per_kv * T_8X4, QSA_D), ax.fp32)
-        m1_i = ax.dsl.full((hq_per_kv * T_8X4, 1), ax.fp32, MASK_NEG_INF)
-        l1_i = ax.dsl.zeros((hq_per_kv * T_8X4, 1), ax.fp32)
-        o1_i = ax.dsl.zeros((hq_per_kv * T_8X4, QSA_D), ax.fp32)
-
-        def _dense_8x4_sp(p_idx, m0, l0, o0, m1, l1, o1):
-            phys_slot = ax.dsl.index_select(layer_pages_s, p_idx, dim=0)
-            k_plane = ax.dsl.mul(phys_slot, two_i, output_dtype=ax.int32)
-            v_plane = ax.dsl.add(k_plane, one_i, output_dtype=ax.int32)
-            k_pg = ax.dsl.index_select(cache_planes, k_plane, dim=0)
-            v_pg = ax.dsl.index_select(cache_planes, v_plane, dim=0)
-            pos_k = ax.dsl.add(ax.dsl.mul(p_idx, page_i, output_dtype=ax.int32), page_lanes, output_dtype=ax.int32)
-            valid_1d = ax.dsl.clip(ax.dsl.sub(c0_pos, pos_k, output_dtype=ax.int32), min=0, max=1)
-            mask_2d = ax.dsl.expand(ax.dsl.mul(ax.dsl.cast(ax.dsl.sub(one_i, valid_1d, output_dtype=ax.int32), dtype=ax.fp32), neg_inf, output_dtype=ax.fp32), shape=(T_8X4, QSA_PAGE))
-            m0, l0, o0 = _online_merge_t4_8h(q_h0_f, k_pg[0:1, :, 0:1, :].reshape(QSA_PAGE, QSA_D), v_pg[0:1, :, 0:1, :].reshape(QSA_PAGE, QSA_D), mask_2d, m0, l0, o0)
-            m1, l1, o1 = _online_merge_t4_8h(q_h1_f, k_pg[0:1, :, 1:2, :].reshape(QSA_PAGE, QSA_D), v_pg[0:1, :, 1:2, :].reshape(QSA_PAGE, QSA_D), mask_2d, m1, l1, o1)
-            return m0, l0, o0, m1, l1, o1
-
-        qsa_unroll = int(os.environ.get("AXDSL_V8X4_QSA_UNROLL", "2"))
-        m0_a, l0_a, o0_a, m1_a, l1_a, o1_a = ax.dsl.range(
-            ax.dsl.zeros((1,), ax.int32), zero_i, dense_trips, one_i,
-            _dense_8x4_sp, m0_i, l0_i, o0_i, m1_i, l1_i, o1_i, unroll_factor=qsa_unroll,
-        )
-
         hist_blocks = ax.dsl.floor(ax.dsl.mul(c0_pos, quarter_f, output_dtype=ax.fp32))
         n_wins_act = ax.dsl.mul(
             sparse_act,
@@ -652,34 +604,6 @@ def qsa_8x4_layer(
             output_dtype=ax.int32,
         )
         max_p = ax.dsl.maximum(ax.dsl.sub(hist_pages, one_i, output_dtype=ax.int32), zero_i)
-        run_sc = ax.dsl.full((T_8X4, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
-        run_id = ax.dsl.zeros((T_8X4, QSA_TOPK_BLOCKS), ax.int32)
-
-        def _win_8x4_sp(w_idx, r_sc, r_id):
-            p_base = ax.dsl.mul(w_idx, win_p_i, output_dtype=ax.int32)
-            p_ids = ax.dsl.minimum(ax.dsl.add(p_base, p_lanes_w, output_dtype=ax.int32), max_p)
-            phys_slots = ax.dsl.index_select(layer_pages_s, p_ids, dim=0)
-            k_win = ax.dsl.index_select(qsa_index_cache, phys_slots, dim=0).reshape(win_blocks, QSA_IDX_D)
-            raw_s = ax.dsl.mul(ax.dsl.matmul(iq_s, k_win, transposed=True, output_dtype=ax.fp32), idx_scale, output_dtype=ax.fp32)
-            w_sc = ax.dsl.sum(ax.dsl.maximum(raw_s, ax.dsl.zeros((1,), ax.fp32), output_dtype=ax.fp32).reshape(T_8X4, QSA_IDX_H, win_blocks), dim=1, keepdim=False, output_dtype=ax.fp32)
-            b_base = ax.dsl.mul(w_idx, win_b_i, output_dtype=ax.int32)
-            b_gids = ax.dsl.add(b_base, b_lanes_w, output_dtype=ax.int32)
-            b_valid = ax.dsl.clip(ax.dsl.sub(hist_blocks, b_gids, output_dtype=ax.int32), min=0, max=1)
-            b_mask = ax.dsl.mul(ax.dsl.cast(ax.dsl.sub(one_i, b_valid, output_dtype=ax.int32), dtype=ax.fp32), neg_inf, output_dtype=ax.fp32).reshape(1, win_blocks)
-            w_sc = ax.dsl.add(w_sc, b_mask, output_dtype=ax.fp32)
-            cat_sc = ax.dsl.concat(r_sc, w_sc, dim=-1)
-            new_sc, pick = ax.dsl.topk(cat_sc, k=QSA_TOPK_BLOCKS, dim=-1)
-            old_gid = ax.dsl.gather(r_id, ax.dsl.clip(pick, min=0, max=QSA_TOPK_BLOCKS - 1), dim=-1)
-            new_gid = ax.dsl.add(ax.dsl.sub(pick, topk_i, output_dtype=ax.int32), b_base, output_dtype=ax.int32)
-            is_new = ax.dsl.clip(ax.dsl.sub(pick, topkm1_i, output_dtype=ax.int32), min=0, max=1)
-            new_id = ax.dsl.add(ax.dsl.mul(old_gid, ax.dsl.sub(one_i, is_new, output_dtype=ax.int32), output_dtype=ax.int32), ax.dsl.mul(new_gid, is_new, output_dtype=ax.int32), output_dtype=ax.int32)
-            return new_sc, new_id
-
-        best_sc_all, best_id_all = ax.dsl.range(
-            ax.dsl.zeros((1,), ax.int32), zero_i, n_wins_act, one_i,
-            _win_8x4_sp, run_sc, run_id, unroll_factor=1,
-        )
-
         n_banks_act = ax.dsl.mul(
             sparse_act,
             ax.dsl.minimum(
@@ -689,97 +613,286 @@ def qsa_8x4_layer(
             ),
             output_dtype=ax.int32,
         )
+        p_meta.append({
+            "layer_pages": layer_pages_s,
+            "c0": c0_pos,
+            "dense_trips": dense_trips,
+            "sparse_act": sparse_act,
+            "hist_blocks": hist_blocks,
+            "n_wins": n_wins_act,
+            "max_p": max_p,
+            "n_banks": n_banks_act,
+            "q_h0": ax.dsl.transpose(q_my[pass_i][:, 0:hq_per_kv, :], perm=(1, 0, 2)).reshape(hq_per_kv * T_8X4, QSA_D),
+            "q_h1": ax.dsl.transpose(q_my[pass_i][:, hq_per_kv:QSA_HQ, :], perm=(1, 0, 2)).reshape(hq_per_kv * T_8X4, QSA_D),
+            "iq": iq_my[pass_i],
+        })
 
-        def _bank_dedup_attend(bk_idx, m0, l0, o0, m1, l1, o1):
-            base_i = ax.dsl.mul(bk_idx, blks_i, output_dtype=ax.int32)
-            b_bits = ax.dsl.zeros((bank_blks + 1,), ax.fp32)
-            for r in range(T_8X4):
-                sc_r = best_sc_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
-                id_r = best_id_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
-                rel_r = ax.dsl.sub(id_r, base_i, output_dtype=ax.int32)
-                in_lo = ax.dsl.clip(ax.dsl.add(rel_r, one_i, output_dtype=ax.int32), min=0, max=1)
-                in_hi = ax.dsl.clip(ax.dsl.sub(blks_i, rel_r, output_dtype=ax.int32), min=0, max=1)
-                v_sc = ax.dsl.cast(ax.dsl.clip(ax.dsl.add(sc_r, thresh_f, output_dtype=ax.fp32), min=0.0, max=1.0), dtype=ax.int32)
-                v_i = ax.dsl.mul(ax.dsl.mul(in_lo, in_hi, output_dtype=ax.int32), v_sc, output_dtype=ax.int32)
-                idx_r = ax.dsl.add(
-                    ax.dsl.mul(ax.dsl.clip(rel_r, min=0, max=bank_blks - 1), v_i, output_dtype=ax.int32),
-                    ax.dsl.mul(sent_i, ax.dsl.sub(one_i, v_i, output_dtype=ax.int32), output_dtype=ax.int32),
-                    output_dtype=ax.int32,
-                )
-                w_r = ax.dsl.mul(ax.dsl.cast(v_i, dtype=ax.fp32), ax.dsl.full((1,), ax.fp32, float(1 << r)), output_dtype=ax.fp32)
-                ax.dsl.index_add(w_r, idx_r, dim=0, r=b_bits)
+    def _run_dense_8x4(pm):
+        m0_i = ax.dsl.full((hq_per_kv * T_8X4, 1), ax.fp32, MASK_NEG_INF)
+        l0_i = ax.dsl.zeros((hq_per_kv * T_8X4, 1), ax.fp32)
+        o0_i = ax.dsl.zeros((hq_per_kv * T_8X4, QSA_D), ax.fp32)
+        m1_i = ax.dsl.full((hq_per_kv * T_8X4, 1), ax.fp32, MASK_NEG_INF)
+        l1_i = ax.dsl.zeros((hq_per_kv * T_8X4, 1), ax.fp32)
+        o1_i = ax.dsl.zeros((hq_per_kv * T_8X4, QSA_D), ax.fp32)
 
-            real_bits = b_bits[0:bank_blks]
-            uniq_loc, n_u = ax.dsl.nonzero(ax.dsl.cast(real_bits, dtype=ax.int32))
-            n_u_i = ax.dsl.cast(n_u, dtype=ax.int32)
-            u2k_loc = uniq_loc[0:QSA_SPARSE_MAX_UNIQ_8X4]
-            u_bk = ax.dsl.add(u2k_loc, base_i, output_dtype=ax.int32)
-            b_bk = ax.dsl.index_select(real_bits, ax.dsl.clip(u2k_loc, min=0, max=bank_blks - 1), dim=0)
+        def _dense_8x4_sp(p_idx, m0, l0, o0, m1, l1, o1):
+            phys_slot = ax.dsl.index_select(pm["layer_pages"], p_idx, dim=0)
+            k_plane = ax.dsl.mul(phys_slot, two_i, output_dtype=ax.int32)
+            v_plane = ax.dsl.add(k_plane, one_i, output_dtype=ax.int32)
+            k_pg = ax.dsl.index_select(cache_planes, k_plane, dim=0)
+            v_pg = ax.dsl.index_select(cache_planes, v_plane, dim=0)
+            pos_k = ax.dsl.add(ax.dsl.mul(p_idx, page_i, output_dtype=ax.int32), page_lanes, output_dtype=ax.int32)
+            valid_1d = ax.dsl.clip(ax.dsl.sub(pm["c0"], pos_k, output_dtype=ax.int32), min=0, max=1)
+            mask_2d = ax.dsl.expand(ax.dsl.mul(ax.dsl.cast(ax.dsl.sub(one_i, valid_1d, output_dtype=ax.int32), dtype=ax.fp32), neg_inf, output_dtype=ax.fp32), shape=(T_8X4, QSA_PAGE))
+            m0, l0, o0 = _online_merge_t4_8h(pm["q_h0"], k_pg[0:1, :, 0:1, :].reshape(QSA_PAGE, QSA_D), v_pg[0:1, :, 0:1, :].reshape(QSA_PAGE, QSA_D), mask_2d, m0, l0, o0)
+            m1, l1, o1 = _online_merge_t4_8h(pm["q_h1"], k_pg[0:1, :, 1:2, :].reshape(QSA_PAGE, QSA_D), v_pg[0:1, :, 1:2, :].reshape(QSA_PAGE, QSA_D), mask_2d, m1, l1, o1)
+            return m0, l0, o0, m1, l1, o1
 
-            n_btiles = ax.dsl.floor(ax.dsl.mul(ax.dsl.add(n_u_i, ax.dsl.full((1,), ax.int32, tb_sz - 1), output_dtype=ax.int32), ax.dsl.full((1,), ax.fp32, 1.0 / tb_sz), output_dtype=ax.fp32))
-            max_u = ax.dsl.maximum(ax.dsl.sub(n_u_i, one_i, output_dtype=ax.int32), zero_i)
-
-            def _btile_8x4_sp(bt_idx, tm0, tl0, to0, tm1, tl1, to1):
-                u_offs = ax.dsl.add(ax.dsl.mul(bt_idx, tb_i, output_dtype=ax.int32), tb_lanes, output_dtype=ax.int32)
-                u_in_f = ax.dsl.cast(ax.dsl.clip(ax.dsl.sub(n_u_i, u_offs, output_dtype=ax.int32), min=0, max=1), dtype=ax.fp32)
-                safe_u = ax.dsl.minimum(u_offs, max_u)
-                b_ids = ax.dsl.index_select(u_bk, safe_u, dim=0)
-                bits_64 = ax.dsl.index_select(b_bk, safe_u, dim=0)
-
-                q0 = ax.dsl.floor(ax.dsl.mul(bits_64.reshape(1, tb_sz), inv_p2, output_dtype=ax.fp32))
-                q1 = ax.dsl.floor(ax.dsl.mul(q0, half_f, output_dtype=ax.fp32))
-                rm_64 = ax.dsl.mul(ax.dsl.sub(q0, ax.dsl.mul(q1, two_f, output_dtype=ax.fp32), output_dtype=ax.fp32), u_in_f.reshape(1, tb_sz), output_dtype=ax.fp32)
-                rm_256 = ax.dsl.expand(rm_64.reshape(T_8X4, tb_sz, 1), shape=(T_8X4, tb_sz, QSA_COMPRESS)).reshape(T_8X4, tb_tok)
-                mask_2d = ax.dsl.mul(ax.dsl.sub(one_f, rm_256, output_dtype=ax.fp32), neg_inf, output_dtype=ax.fp32)
-
-                l_pg = ax.dsl.floor(ax.dsl.mul(b_ids, inv_bpg_f, output_dtype=ax.fp32))
-                in_pg_b = ax.dsl.sub(b_ids, ax.dsl.mul(l_pg, bpp_i, output_dtype=ax.int32), output_dtype=ax.int32)
-                p_slot = ax.dsl.index_select(layer_pages_s, l_pg, dim=0)
-                blk_k = ax.dsl.add(ax.dsl.mul(p_slot, bpg2_i, output_dtype=ax.int32), in_pg_b, output_dtype=ax.int32)
-                blk_v = ax.dsl.add(blk_k, bpp_i, output_dtype=ax.int32)
-                k_blk = ax.dsl.index_select(block_cache, blk_k, dim=0)
-                v_blk = ax.dsl.index_select(block_cache, blk_v, dim=0)
-                tm0, tl0, to0 = _online_merge_t4_8h(q_h0_f, k_blk[:, :, 0:1, :].reshape(tb_tok, QSA_D), v_blk[:, :, 0:1, :].reshape(tb_tok, QSA_D), mask_2d, tm0, tl0, to0)
-                tm1, tl1, to1 = _online_merge_t4_8h(q_h1_f, k_blk[:, :, 1:2, :].reshape(tb_tok, QSA_D), v_blk[:, :, 1:2, :].reshape(tb_tok, QSA_D), mask_2d, tm1, tl1, to1)
-                return tm0, tl0, to0, tm1, tl1, to1
-
-            return ax.dsl.range(
-                ax.dsl.zeros((1,), ax.int32), zero_i, n_btiles, one_i,
-                _btile_8x4_sp, m0, l0, o0, m1, l1, o1, unroll_factor=qsa_unroll,
-            )
-
-        m0_a, l0_a, o0_a, m1_a, l1_a, o1_a = ax.dsl.range(
-            ax.dsl.zeros((1,), ax.int32), zero_i, n_banks_act, one_i,
-            _bank_dedup_attend, m0_a, l0_a, o0_a, m1_a, l1_a, o1_a, unroll_factor=1,
+        return ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero_i, pm["dense_trips"], one_i,
+            _dense_8x4_sp, m0_i, l0_i, o0_i, m1_i, l1_i, o1_i, unroll_factor=qsa_unroll,
         )
 
+    def _win_step_8x4(w_idx, r_sc, r_id, pm):
+        p_base = ax.dsl.mul(w_idx, win_p_i, output_dtype=ax.int32)
+        p_ids = ax.dsl.minimum(ax.dsl.add(p_base, p_lanes_w, output_dtype=ax.int32), pm["max_p"])
+        phys_slots = ax.dsl.index_select(pm["layer_pages"], p_ids, dim=0)
+        k_win = ax.dsl.index_select(qsa_index_cache, phys_slots, dim=0).reshape(win_blocks, QSA_IDX_D)
+        raw_s = ax.dsl.matmul(pm["iq"], k_win, transposed=True, output_dtype=ax.fp32)
+        w_sc = ax.dsl.lut_relu_sum(raw_s.reshape(T_8X4, QSA_IDX_H, win_blocks), shift=11)
+        b_base = ax.dsl.mul(w_idx, win_b_i, output_dtype=ax.int32)
+        b_gids = ax.dsl.add(b_base, b_lanes_w, output_dtype=ax.int32)
+        b_valid = ax.dsl.clip(ax.dsl.sub(pm["hist_blocks"], b_gids, output_dtype=ax.int32), min=0, max=1)
+        b_mask = ax.dsl.mul(ax.dsl.cast(ax.dsl.sub(one_i, b_valid, output_dtype=ax.int32), dtype=ax.fp32), neg_inf, output_dtype=ax.fp32).reshape(1, win_blocks)
+        w_sc = ax.dsl.add(w_sc, b_mask, output_dtype=ax.fp32)
+        cat_sc = ax.dsl.concat(r_sc, w_sc, dim=-1)
+        new_sc, pick = ax.dsl.topk(cat_sc, k=QSA_TOPK_BLOCKS, dim=-1)
+        old_gid = ax.dsl.gather(r_id, ax.dsl.clip(pick, min=0, max=QSA_TOPK_BLOCKS - 1), dim=-1)
+        new_gid = ax.dsl.add(ax.dsl.sub(pick, topk_i, output_dtype=ax.int32), b_base, output_dtype=ax.int32)
+        is_new = ax.dsl.clip(ax.dsl.sub(pick, topkm1_i, output_dtype=ax.int32), min=0, max=1)
+        new_id = ax.dsl.add(ax.dsl.mul(old_gid, ax.dsl.sub(one_i, is_new, output_dtype=ax.int32), output_dtype=ax.int32), ax.dsl.mul(new_gid, is_new, output_dtype=ax.int32), output_dtype=ax.int32)
+        return new_sc, new_id
+
+    def _dedup_one_bank_8x4(bk_idx, best_id_all, pm):
+        base_i = ax.dsl.mul(bk_idx, blks_i, output_dtype=ax.int32)
+        hi_lim = ax.dsl.minimum(ax.dsl.add(base_i, blks_i, output_dtype=ax.int32), pm["hist_blocks"])
+        b_bits = ax.dsl.zeros((bank_blks + 1,), ax.fp32)
+        for r in range(T_8X4):
+            id_r = best_id_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
+            rel_r = ax.dsl.sub(id_r, base_i, output_dtype=ax.int32)
+            in_lo = ax.dsl.clip(ax.dsl.add(rel_r, one_i, output_dtype=ax.int32), min=0, max=1)
+            in_hi = ax.dsl.clip(ax.dsl.sub(hi_lim, id_r, output_dtype=ax.int32), min=0, max=1)
+            v_i = ax.dsl.mul(in_lo, in_hi, output_dtype=ax.int32)
+            idx_r = ax.dsl.add(
+                ax.dsl.mul(ax.dsl.clip(rel_r, min=0, max=bank_blks - 1), v_i, output_dtype=ax.int32),
+                ax.dsl.mul(sent_i, ax.dsl.sub(one_i, v_i, output_dtype=ax.int32), output_dtype=ax.int32),
+                output_dtype=ax.int32,
+            )
+            w_r = ax.dsl.mul(ax.dsl.cast(v_i, dtype=ax.fp32), ax.dsl.full((1,), ax.fp32, float(1 << r)), output_dtype=ax.fp32)
+            ax.dsl.index_add(w_r, idx_r, dim=0, r=b_bits)
+        real_bits = b_bits[0:bank_blks]
+        uniq_loc, n_u = ax.dsl.nonzero(ax.dsl.cast(real_bits, dtype=ax.int32))
+        n_u_i = ax.dsl.cast(n_u, dtype=ax.int32)
+        u2k_loc = uniq_loc[0:QSA_SPARSE_MAX_UNIQ_8X4]
+        u_bk = ax.dsl.add(u2k_loc, base_i, output_dtype=ax.int32)
+        b_bk = ax.dsl.index_select(real_bits, ax.dsl.clip(u2k_loc, min=0, max=bank_blks - 1), dim=0)
+        return u_bk, b_bk, n_u_i
+
+    def _btile_step_8x4(bt_idx, u_bk, b_bk, n_u_i, max_u, pm, tm0, tl0, to0, tm1, tl1, to1):
+        u_offs = ax.dsl.add(ax.dsl.mul(bt_idx, tb_i, output_dtype=ax.int32), tb_lanes, output_dtype=ax.int32)
+        u_in_f = ax.dsl.cast(ax.dsl.clip(ax.dsl.sub(n_u_i, u_offs, output_dtype=ax.int32), min=0, max=1), dtype=ax.fp32)
+        safe_u = ax.dsl.minimum(u_offs, max_u)
+        b_ids = ax.dsl.index_select(u_bk, safe_u, dim=0)
+        bits_64 = ax.dsl.index_select(b_bk, safe_u, dim=0)
+
+        q0 = ax.dsl.floor(ax.dsl.mul(bits_64.reshape(1, tb_sz), inv_p2, output_dtype=ax.fp32))
+        q1 = ax.dsl.floor(ax.dsl.mul(q0, half_f, output_dtype=ax.fp32))
+        rm_64 = ax.dsl.mul(ax.dsl.sub(q0, ax.dsl.mul(q1, two_f, output_dtype=ax.fp32), output_dtype=ax.fp32), u_in_f.reshape(1, tb_sz), output_dtype=ax.fp32)
+        rm_256 = ax.dsl.expand(rm_64.reshape(T_8X4, tb_sz, 1), shape=(T_8X4, tb_sz, QSA_COMPRESS)).reshape(T_8X4, tb_tok)
+        mask_2d = ax.dsl.mul(ax.dsl.sub(one_f, rm_256, output_dtype=ax.fp32), neg_inf, output_dtype=ax.fp32)
+
+        l_pg = ax.dsl.floor(ax.dsl.mul(b_ids, inv_bpg_f, output_dtype=ax.fp32))
+        in_pg_b = ax.dsl.sub(b_ids, ax.dsl.mul(l_pg, bpp_i, output_dtype=ax.int32), output_dtype=ax.int32)
+        p_slot = ax.dsl.index_select(pm["layer_pages"], l_pg, dim=0)
+        blk_k = ax.dsl.add(ax.dsl.mul(p_slot, bpg2_i, output_dtype=ax.int32), in_pg_b, output_dtype=ax.int32)
+        blk_v = ax.dsl.add(blk_k, bpp_i, output_dtype=ax.int32)
+        k_blk = ax.dsl.index_select(block_cache, blk_k, dim=0)
+        v_blk = ax.dsl.index_select(block_cache, blk_v, dim=0)
+        tm0, tl0, to0 = _online_merge_t4_8h(pm["q_h0"], k_blk[:, :, 0:1, :].reshape(tb_tok, QSA_D), v_blk[:, :, 0:1, :].reshape(tb_tok, QSA_D), mask_2d, tm0, tl0, to0)
+        tm1, tl1, to1 = _online_merge_t4_8h(pm["q_h1"], k_blk[:, :, 1:2, :].reshape(tb_tok, QSA_D), v_blk[:, :, 1:2, :].reshape(tb_tok, QSA_D), mask_2d, tm1, tl1, to1)
+        return tm0, tl0, to0, tm1, tl1, to1
+
+    def _run_banks_8x4(bk_start_i, n_banks_cnt, best_id_all, pm, m0_a, l0_a, o0_a, m1_a, l1_a, o1_a):
+        def _bank_body(k_idx, m0, l0, o0, m1, l1, o1):
+            bk_idx = ax.dsl.add(bk_start_i, k_idx, output_dtype=ax.int32)
+            u_bk, b_bk, n_u_i = _dedup_one_bank_8x4(bk_idx, best_id_all, pm)
+            n_btiles = ax.dsl.floor(ax.dsl.mul(ax.dsl.add(n_u_i, ax.dsl.full((1,), ax.int32, tb_sz - 1), output_dtype=ax.int32), ax.dsl.full((1,), ax.fp32, 1.0 / tb_sz), output_dtype=ax.fp32))
+            max_u = ax.dsl.maximum(ax.dsl.sub(n_u_i, one_i, output_dtype=ax.int32), zero_i)
+            return ax.dsl.range(
+                ax.dsl.zeros((1,), ax.int32), zero_i, n_btiles, one_i,
+                lambda bt_idx, tm0, tl0, to0, tm1, tl1, to1: _btile_step_8x4(
+                    bt_idx, u_bk, b_bk, n_u_i, max_u, pm, tm0, tl0, to0, tm1, tl1, to1
+                ),
+                m0, l0, o0, m1, l1, o1, unroll_factor=qsa_unroll,
+            )
+
+        return ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero_i, n_banks_cnt, one_i,
+            _bank_body, m0_a, l0_a, o0_a, m1_a, l1_a, o1_a, unroll_factor=1,
+        )
+
+    def _run_tail_and_cur_8x4(pass_i, pm, m0_a, l0_a, o0_a, m1_a, l1_a, o1_a):
         def _sparse_tail_8x4_sp(_i, m0, l0, o0, m1, l1, o1):
-            tail_start = ax.dsl.mul(hist_blocks, four_i, output_dtype=ax.int32)
+            tail_start = ax.dsl.mul(pm["hist_blocks"], four_i, output_dtype=ax.int32)
             t_ids = ax.dsl.add(tail_start, t4_lanes, output_dtype=ax.int32)
-            t_valid = ax.dsl.clip(ax.dsl.sub(c0_pos, t_ids, output_dtype=ax.int32), min=0, max=1)
-            safe_t = ax.dsl.minimum(t_ids, ax.dsl.maximum(ax.dsl.sub(c0_pos, one_i, output_dtype=ax.int32), zero_i))
+            t_valid = ax.dsl.clip(ax.dsl.sub(pm["c0"], t_ids, output_dtype=ax.int32), min=0, max=1)
+            safe_t = ax.dsl.minimum(t_ids, ax.dsl.maximum(ax.dsl.sub(pm["c0"], one_i, output_dtype=ax.int32), zero_i))
             tl_pg = ax.dsl.floor(ax.dsl.mul(safe_t, ax.dsl.full((1,), ax.fp32, 1.0 / QSA_PAGE), output_dtype=ax.fp32))
             tin_pg = ax.dsl.sub(safe_t, ax.dsl.mul(tl_pg, page_i, output_dtype=ax.int32), output_dtype=ax.int32)
-            tp_slot = ax.dsl.index_select(layer_pages_s, tl_pg, dim=0)
+            tp_slot = ax.dsl.index_select(pm["layer_pages"], tl_pg, dim=0)
             tk_r0 = ax.dsl.add(ax.dsl.mul(tp_slot, pg_stride_i, output_dtype=ax.int32), ax.dsl.mul(tin_pg, two_i, output_dtype=ax.int32), output_dtype=ax.int32)
             tk_r1 = ax.dsl.add(tk_r0, one_i, output_dtype=ax.int32)
             tv_r0 = ax.dsl.add(tk_r0, val_off_i, output_dtype=ax.int32)
             tv_r1 = ax.dsl.add(tk_r1, val_off_i, output_dtype=ax.int32)
             t_mask = ax.dsl.expand(ax.dsl.mul(ax.dsl.cast(ax.dsl.sub(one_i, t_valid, output_dtype=ax.int32), dtype=ax.fp32), neg_inf, output_dtype=ax.fp32).reshape(1, 4), shape=(T_8X4, 4))
-            m0, l0, o0 = _online_merge_t4_8h(q_h0_f, ax.dsl.index_select(flat_cache, tk_r0, dim=0), ax.dsl.index_select(flat_cache, tv_r0, dim=0), t_mask, m0, l0, o0)
-            m1, l1, o1 = _online_merge_t4_8h(q_h1_f, ax.dsl.index_select(flat_cache, tk_r1, dim=0), ax.dsl.index_select(flat_cache, tv_r1, dim=0), t_mask, m1, l1, o1)
+            m0, l0, o0 = _online_merge_t4_8h(pm["q_h0"], ax.dsl.index_select(flat_cache, tk_r0, dim=0), ax.dsl.index_select(flat_cache, tv_r0, dim=0), t_mask, m0, l0, o0)
+            m1, l1, o1 = _online_merge_t4_8h(pm["q_h1"], ax.dsl.index_select(flat_cache, tk_r1, dim=0), ax.dsl.index_select(flat_cache, tv_r1, dim=0), t_mask, m1, l1, o1)
             return m0, l0, o0, m1, l1, o1
 
         m0_a, l0_a, o0_a, m1_a, l1_a, o1_a = ax.dsl.range(
-            ax.dsl.zeros((1,), ax.int32), zero_i, sparse_act, one_i,
+            ax.dsl.zeros((1,), ax.int32), zero_i, pm["sparse_act"], one_i,
             _sparse_tail_8x4_sp, m0_a, l0_a, o0_a, m1_a, l1_a, o1_a, unroll_factor=1,
         )
-
-        m0_a, l0_a, o0_a = _online_merge_t4_8h(q_h0_f, k_my[pass_i][:, 0:1, :].reshape(T_8X4, QSA_D), v_my[pass_i][:, 0:1, :].reshape(T_8X4, QSA_D), tri_mask, m0_a, l0_a, o0_a)
-        m1_a, l1_a, o1_a = _online_merge_t4_8h(q_h1_f, k_my[pass_i][:, 1:2, :].reshape(T_8X4, QSA_D), v_my[pass_i][:, 1:2, :].reshape(T_8X4, QSA_D), tri_mask, m1_a, l1_a, o1_a)
+        m0_a, l0_a, o0_a = _online_merge_t4_8h(pm["q_h0"], k_my[pass_i][:, 0:1, :].reshape(T_8X4, QSA_D), v_my[pass_i][:, 0:1, :].reshape(T_8X4, QSA_D), tri_mask, m0_a, l0_a, o0_a)
+        m1_a, l1_a, o1_a = _online_merge_t4_8h(pm["q_h1"], k_my[pass_i][:, 1:2, :].reshape(T_8X4, QSA_D), v_my[pass_i][:, 1:2, :].reshape(T_8X4, QSA_D), tri_mask, m1_a, l1_a, o1_a)
         out0 = ax.dsl.transpose(ax.dsl.div(o0_a, ax.dsl.maximum(l0_a, ax.dsl.full((1,), ax.fp32, 1e-20)), output_dtype=ax.bf16).reshape(hq_per_kv, T_8X4, QSA_D), perm=(1, 0, 2))
         out1 = ax.dsl.transpose(ax.dsl.div(o1_a, ax.dsl.maximum(l1_a, ax.dsl.full((1,), ax.fp32, 1e-20)), output_dtype=ax.bf16).reshape(hq_per_kv, T_8X4, QSA_D), perm=(1, 0, 2))
-        att_my.append(ax.dsl.concat(out0, out1, dim=1).reshape(1, T_8X4, QSA_HQ, QSA_D))
+        return ax.dsl.concat(out0, out1, dim=1).reshape(1, T_8X4, QSA_HQ, QSA_D)
+
+    if use_cosched:
+        # Co-scheduled 2-pass QSA 8x4: overlaps Pass-0 Bank-0 Sparse KV with Pass-1 Sparse Indexer!
+        pm0, pm1 = p_meta[0], p_meta[1]
+        m0_0, l0_0, o0_0, m1_0, l1_0, o1_0 = _run_dense_8x4(pm0)
+
+        run_sc0 = ax.dsl.full((T_8X4, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
+        run_id0 = ax.dsl.full((T_8X4, QSA_TOPK_BLOCKS), ax.int32, sentinel_blk)
+        _, best_id_0 = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero_i, pm0["n_wins"], one_i,
+            lambda w_idx, rs, ri: _win_step_8x4(w_idx, rs, ri, pm0),
+            run_sc0, run_id0, unroll_factor=1,
+        )
+
+        # Bank-0 dedup for Pass 0 (0 trips when dense/inactive!)
+        has_bk0 = ax.dsl.clip(pm0["n_banks"], min=0, max=1)
+        u0_init = ax.dsl.zeros((QSA_SPARSE_MAX_UNIQ_8X4,), ax.int32)
+        b0_init = ax.dsl.zeros((QSA_SPARSE_MAX_UNIQ_8X4,), ax.fp32)
+        nu0_init = ax.dsl.zeros((1,), ax.int32)
+        u_bk0, b_bk0, n_u0 = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero_i, has_bk0, one_i,
+            lambda _i, _u, _b, _nu: _dedup_one_bank_8x4(zero_i, best_id_0, pm0),
+            u0_init, b0_init, nu0_init, unroll_factor=1,
+        )
+        n_btiles0 = ax.dsl.mul(
+            has_bk0,
+            ax.dsl.floor(ax.dsl.mul(ax.dsl.add(n_u0, ax.dsl.full((1,), ax.int32, tb_sz - 1), output_dtype=ax.int32), ax.dsl.full((1,), ax.fp32, 1.0 / tb_sz), output_dtype=ax.fp32)),
+            output_dtype=ax.int32,
+        )
+        max_u0 = ax.dsl.maximum(ax.dsl.sub(n_u0, one_i, output_dtype=ax.int32), zero_i)
+
+        n_co = ax.dsl.minimum(n_btiles0, pm1["n_wins"])
+        run_sc1 = ax.dsl.full((T_8X4, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
+        run_id1 = ax.dsl.full((T_8X4, QSA_TOPK_BLOCKS), ax.int32, sentinel_blk)
+
+        def _co_kv0_idx1_8x4(co_idx, m0, l0, o0, m1, l1, o1, rs1, ri1):
+            # Issue Pass-1 Index-K load & Pass-0 Bank-0 KV block loads together in same basic block!
+            p_base1 = ax.dsl.mul(co_idx, win_p_i, output_dtype=ax.int32)
+            p_ids1 = ax.dsl.minimum(ax.dsl.add(p_base1, p_lanes_w, output_dtype=ax.int32), pm1["max_p"])
+            phys_slots1 = ax.dsl.index_select(pm1["layer_pages"], p_ids1, dim=0)
+            k_win1 = ax.dsl.index_select(qsa_index_cache, phys_slots1, dim=0).reshape(win_blocks, QSA_IDX_D)
+
+            u_offs0 = ax.dsl.add(ax.dsl.mul(co_idx, tb_i, output_dtype=ax.int32), tb_lanes, output_dtype=ax.int32)
+            u_in_f0 = ax.dsl.cast(ax.dsl.clip(ax.dsl.sub(n_u0, u_offs0, output_dtype=ax.int32), min=0, max=1), dtype=ax.fp32)
+            safe_u0 = ax.dsl.minimum(u_offs0, max_u0)
+            b_ids0 = ax.dsl.index_select(u_bk0, safe_u0, dim=0)
+            bits_64_0 = ax.dsl.index_select(b_bk0, safe_u0, dim=0)
+
+            q0 = ax.dsl.floor(ax.dsl.mul(bits_64_0.reshape(1, tb_sz), inv_p2, output_dtype=ax.fp32))
+            q1 = ax.dsl.floor(ax.dsl.mul(q0, half_f, output_dtype=ax.fp32))
+            rm_64 = ax.dsl.mul(ax.dsl.sub(q0, ax.dsl.mul(q1, two_f, output_dtype=ax.fp32), output_dtype=ax.fp32), u_in_f0.reshape(1, tb_sz), output_dtype=ax.fp32)
+            rm_256 = ax.dsl.expand(rm_64.reshape(T_8X4, tb_sz, 1), shape=(T_8X4, tb_sz, QSA_COMPRESS)).reshape(T_8X4, tb_tok)
+            mask_2d0 = ax.dsl.mul(ax.dsl.sub(one_f, rm_256, output_dtype=ax.fp32), neg_inf, output_dtype=ax.fp32)
+
+            l_pg0 = ax.dsl.floor(ax.dsl.mul(b_ids0, inv_bpg_f, output_dtype=ax.fp32))
+            in_pg_b0 = ax.dsl.sub(b_ids0, ax.dsl.mul(l_pg0, bpp_i, output_dtype=ax.int32), output_dtype=ax.int32)
+            p_slot0 = ax.dsl.index_select(pm0["layer_pages"], l_pg0, dim=0)
+            blk_k0 = ax.dsl.add(ax.dsl.mul(p_slot0, bpg2_i, output_dtype=ax.int32), in_pg_b0, output_dtype=ax.int32)
+            blk_v0 = ax.dsl.add(blk_k0, bpp_i, output_dtype=ax.int32)
+            k_blk0 = ax.dsl.index_select(block_cache, blk_k0, dim=0)
+            v_blk0 = ax.dsl.index_select(block_cache, blk_v0, dim=0)
+
+            # Pass-1 Indexer GEMM + lut_relu_sum + DAU TopK overlaps with Pass-0 QK/Softmax/PV!
+            raw_s1 = ax.dsl.matmul(pm1["iq"], k_win1, transposed=True, output_dtype=ax.fp32)
+            w_sc1 = ax.dsl.lut_relu_sum(raw_s1.reshape(T_8X4, QSA_IDX_H, win_blocks), shift=11)
+            b_base1 = ax.dsl.mul(co_idx, win_b_i, output_dtype=ax.int32)
+            b_gids1 = ax.dsl.add(b_base1, b_lanes_w, output_dtype=ax.int32)
+            b_valid1 = ax.dsl.clip(ax.dsl.sub(pm1["hist_blocks"], b_gids1, output_dtype=ax.int32), min=0, max=1)
+            b_mask1 = ax.dsl.mul(ax.dsl.cast(ax.dsl.sub(one_i, b_valid1, output_dtype=ax.int32), dtype=ax.fp32), neg_inf, output_dtype=ax.fp32).reshape(1, win_blocks)
+            w_sc1 = ax.dsl.add(w_sc1, b_mask1, output_dtype=ax.fp32)
+            cat_sc1 = ax.dsl.concat(rs1, w_sc1, dim=-1)
+            new_sc1, pick1 = ax.dsl.topk(cat_sc1, k=QSA_TOPK_BLOCKS, dim=-1)
+            old_gid1 = ax.dsl.gather(ri1, ax.dsl.clip(pick1, min=0, max=QSA_TOPK_BLOCKS - 1), dim=-1)
+            new_gid1 = ax.dsl.add(ax.dsl.sub(pick1, topk_i, output_dtype=ax.int32), b_base1, output_dtype=ax.int32)
+            is_new1 = ax.dsl.clip(ax.dsl.sub(pick1, topkm1_i, output_dtype=ax.int32), min=0, max=1)
+            new_id1 = ax.dsl.add(ax.dsl.mul(old_gid1, ax.dsl.sub(one_i, is_new1, output_dtype=ax.int32), output_dtype=ax.int32), ax.dsl.mul(new_gid1, is_new1, output_dtype=ax.int32), output_dtype=ax.int32)
+
+            m0, l0, o0 = _online_merge_t4_8h(pm0["q_h0"], k_blk0[:, :, 0:1, :].reshape(tb_tok, QSA_D), v_blk0[:, :, 0:1, :].reshape(tb_tok, QSA_D), mask_2d0, m0, l0, o0)
+            m1, l1, o1 = _online_merge_t4_8h(pm0["q_h1"], k_blk0[:, :, 1:2, :].reshape(tb_tok, QSA_D), v_blk0[:, :, 1:2, :].reshape(tb_tok, QSA_D), mask_2d0, m1, l1, o1)
+            return m0, l0, o0, m1, l1, o1, new_sc1, new_id1
+
+        m0_0, l0_0, o0_0, m1_0, l1_0, o1_0, run_sc1, run_id1 = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero_i, n_co, one_i,
+            _co_kv0_idx1_8x4, m0_0, l0_0, o0_0, m1_0, l1_0, o1_0, run_sc1, run_id1, unroll_factor=1,
+        )
+
+        # Finish remaining Pass-0 Bank-0 KV tiles (0-based loop: bt_idx = n_co + k_idx)
+        rem_bt0 = ax.dsl.sub(n_btiles0, n_co, output_dtype=ax.int32)
+        m0_0, l0_0, o0_0, m1_0, l1_0, o1_0 = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero_i, rem_bt0, one_i,
+            lambda k_idx, m0, l0, o0, m1, l1, o1: _btile_step_8x4(
+                ax.dsl.add(n_co, k_idx, output_dtype=ax.int32), u_bk0, b_bk0, n_u0, max_u0, pm0, m0, l0, o0, m1, l1, o1
+            ),
+            m0_0, l0_0, o0_0, m1_0, l1_0, o1_0, unroll_factor=qsa_unroll,
+        )
+        # Finish Pass-0 Banks 1..n_banks-1 (0 trips when <=64K context!)
+        rem_banks0 = ax.dsl.maximum(ax.dsl.sub(pm0["n_banks"], one_i, output_dtype=ax.int32), zero_i)
+        m0_0, l0_0, o0_0, m1_0, l1_0, o1_0 = _run_banks_8x4(one_i, rem_banks0, best_id_0, pm0, m0_0, l0_0, o0_0, m1_0, l1_0, o1_0)
+        att_my.append(_run_tail_and_cur_8x4(0, pm0, m0_0, l0_0, o0_0, m1_0, l1_0, o1_0))
+
+        # Finish remaining Pass-1 Indexer windows (0-based loop: w_idx = n_co + k_idx)
+        rem_w1 = ax.dsl.sub(pm1["n_wins"], n_co, output_dtype=ax.int32)
+        _, best_id_1 = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero_i, rem_w1, one_i,
+            lambda k_idx, rs, ri: _win_step_8x4(ax.dsl.add(n_co, k_idx, output_dtype=ax.int32), rs, ri, pm1),
+            run_sc1, run_id1, unroll_factor=1,
+        )
+
+        # Pass-1 Dense + Banks 0..n_banks-1 + Tail + Current Token
+        m0_1, l0_1, o0_1, m1_1, l1_1, o1_1 = _run_dense_8x4(pm1)
+        m0_1, l0_1, o0_1, m1_1, l1_1, o1_1 = _run_banks_8x4(zero_i, pm1["n_banks"], best_id_1, pm1, m0_1, l0_1, o0_1, m1_1, l1_1, o1_1)
+        att_my.append(_run_tail_and_cur_8x4(1, pm1, m0_1, l0_1, o0_1, m1_1, l1_1, o1_1))
+    else:
+        for pass_i in range(2):
+            pm = p_meta[pass_i]
+            m0_a, l0_a, o0_a, m1_a, l1_a, o1_a = _run_dense_8x4(pm)
+            run_sc = ax.dsl.full((T_8X4, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
+            run_id = ax.dsl.full((T_8X4, QSA_TOPK_BLOCKS), ax.int32, sentinel_blk)
+            _, best_id_all = ax.dsl.range(
+                ax.dsl.zeros((1,), ax.int32), zero_i, pm["n_wins"], one_i,
+                lambda w_idx, rs, ri: _win_step_8x4(w_idx, rs, ri, pm),
+                run_sc, run_id, unroll_factor=1,
+            )
+            m0_a, l0_a, o0_a, m1_a, l1_a, o1_a = _run_banks_8x4(zero_i, pm["n_banks"], best_id_all, pm, m0_a, l0_a, o0_a, m1_a, l1_a, o1_a)
+            att_my.append(_run_tail_and_cur_8x4(pass_i, pm, m0_a, l0_a, o0_a, m1_a, l1_a, o1_a))
 
     # 5) Single 4-core exchange of att_sh (both passes written in SAME block before pub_sub!)
     att_sh = ax.dsl.create_tensor((S_MAX_8X4, T_8X4, QSA_HQ, QSA_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"qsa_8x4_sp_att_{tag}")
@@ -790,13 +903,25 @@ def qsa_8x4_layer(
     ax.dsl.move(att_sy[:, :, qh_sl, :], r=att_loc)
     gated = ax.dsl.mul(att_loc.reshape(rows, QSA_HQ_PER_CORE, QSA_D), sigmoid_exp(gate_raw, dtype=ax.bf16), output_dtype=ax.bf16).reshape(rows, 1024)
 
+    wo_s2 = ld_dyn0(w_o_s2, qsa_idx) if w_o_s2 is not None else None
+    wo_grp = 16 if wo_s2 is not None else 32
     wo_ic_sl = slice(core * 1024, (core + 1) * 1024)
-    wos_ic_sl = slice(core * 32, (core + 1) * 32)
-    wo_tiles = []
-    for t_oc in range(2):
-        oc_sl = slice(t_oc * 1024, (t_oc + 1) * 1024)
-        wo_tiles.append(_mm_mxfp8(gated, ld_dyn0(w_o[:, oc_sl, wo_ic_sl], qsa_idx), ld_dyn0(w_o_s[:, oc_sl, wos_ic_sl], qsa_idx), out_dtype=ax.fp32))
-    wo_c = ax.dsl.concat(wo_tiles[0], wo_tiles[1], dim=-1)
+    wos_ic_sl = slice(core * (1024 // wo_grp), (core + 1) * (1024 // wo_grp))
+    wo_single = (wo_s2 is not None) and (os.environ.get("AXDSL_QSA_WO_SINGLE", "1") != "0")
+    if wo_single:
+        wo_c = _mm_nvfp4(
+            gated,
+            ld_dyn0(w_o[:, :, wo_ic_sl], qsa_idx),
+            ld_dyn0(w_o_s[:, :, wos_ic_sl], qsa_idx),
+            wo_s2,
+            out_dtype=ax.fp32,
+        )
+    else:
+        wo_tiles = []
+        for t_oc in range(2):
+            oc_sl = slice(t_oc * 1024, (t_oc + 1) * 1024)
+            wo_tiles.append(_mm_q(gated, ld_dyn0(w_o[:, oc_sl, wo_ic_sl], qsa_idx), ld_dyn0(w_o_s[:, oc_sl, wos_ic_sl], qsa_idx), wo_s2, out_dtype=ax.fp32))
+        wo_c = ax.dsl.concat(wo_tiles[0], wo_tiles[1], dim=-1)
 
     wo_sh = ax.dsl.create_tensor((CORES, rows, HIDDEN), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"qsa_8x4_sp_o_{tag}")
     ax.dsl.move(wo_c.reshape(1, rows, HIDDEN), r=wo_sh[core : core + 1, :, :])
