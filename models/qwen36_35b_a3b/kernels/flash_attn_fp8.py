@@ -62,6 +62,61 @@ def _kv_fp8_kscale(rows, head_dim):
 
 def _kv_fp8_vscale(ic_rows, oc_cols):
     return ax.dsl.full((oc_cols, ic_rows // 32), ax.mxe8m0, fill_value=KV_FP8_E8M0)
+
+
+def _attn_fmr16_enabled() -> bool:
+    return os.environ.get("AXDSL_FMR16_NORM", "1") != "0"
+
+
+def _attn_sum_sq_last_fmr16(x):
+    """Compute sum(x^2, dim=-1, keepdim=True) in FP32 via 16-lane non-innermost FMR."""
+    width = x.shape[-1]
+    if _attn_fmr16_enabled() and width % 16 == 0 and width > 16:
+        xm = x.reshape(*x.shape[:-1], width // 16, 16)
+        sq = ax.dsl.mul(xm, xm, output_dtype=ax.fp32)
+        p16 = ax.dsl.sum(sq, dim=-2, keepdim=False, output_dtype=ax.fp32)
+        return ax.dsl.sum(p16, dim=-1, keepdim=True, output_dtype=ax.fp32)
+    return ax.dsl.sum(ax.dsl.mul(x, x, output_dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32)
+
+
+def _attn_dot_last_fmr16(x, y):
+    """Compute sum(x * y, dim=-1, keepdim=True) in FP32 via 16-lane non-innermost FMR."""
+    width = x.shape[-1]
+    if _attn_fmr16_enabled() and width % 16 == 0 and width > 16:
+        xm = x.reshape(*x.shape[:-1], width // 16, 16)
+        ym = y.reshape(*y.shape[:-1], width // 16, 16)
+        prod = ax.dsl.mul(xm, ym, output_dtype=ax.fp32)
+        p16 = ax.dsl.sum(prod, dim=-2, keepdim=False, output_dtype=ax.fp32)
+        return ax.dsl.sum(p16, dim=-1, keepdim=True, output_dtype=ax.fp32)
+    return ax.dsl.sum(ax.dsl.mul(x, y, output_dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32)
+
+
+def _attn_rmsnorm_sqrt_fmr16(x, eps=1e-6, r=None):
+    if not _attn_fmr16_enabled():
+        return rmsnorm_sqrt(x, eps=eps, r=r)
+    width = x.shape[-1]
+    sq = _attn_sum_sq_last_fmr16(x)
+    mean_sq = ax.dsl.mul(sq, ax.dsl.full((1,), ax.fp32, 1.0 / float(width)), output_dtype=ax.fp32)
+    return ax.dsl.sqrt(
+        ax.dsl.add(mean_sq, ax.dsl.full((1,), ax.fp32, eps), output_dtype=ax.fp32),
+        output_dtype=ax.fp32,
+        r=r,
+    )
+
+
+def rmsnorm_fmr16(x, weight, eps=1e-6, output_dtype=None, r=None):
+    """RMSNorm along last dim in FP32 accelerated with 16-lane non-innermost FMR."""
+    out_dt = x.dtype if output_dtype is None else output_dtype
+    if not _attn_fmr16_enabled():
+        return rmsnorm(x, weight, eps=eps, output_dtype=out_dt, r=r)
+    width = x.shape[-1]
+    sq = _attn_sum_sq_last_fmr16(x)
+    mean_sq = ax.dsl.mul(sq, ax.dsl.full((1,), ax.fp32, 1.0 / float(width)), output_dtype=ax.fp32)
+    inv = ax.dsl.reciprocal(
+        ax.dsl.sqrt(ax.dsl.add(mean_sq, ax.dsl.full((1,), ax.fp32, eps), output_dtype=ax.fp32), output_dtype=ax.fp32),
+        output_dtype=ax.fp32,
+    )
+    return ax.dsl.mul(ax.dsl.mul(x, inv, output_dtype=ax.fp32), weight, output_dtype=out_dt, r=r)
 _SUPPORTED_QUERY_LENGTHS = (4, 8, 16, 32, 64, 128, 256)
 _QKV_WEIGHT_OC_TILE = 128
 _QKV_WEIGHT_IC_LOAD_TILE = 1024
@@ -473,6 +528,7 @@ def project_component(
     name,
     banks=None,
     r=None,
+    is_rstd=False,
 ):
     """Project one core's complete local Q, Q/Gate, K, or V shard.
 
@@ -626,9 +682,58 @@ def project_component(
                 )
 
     destination = projected if r is None else r.reshape(*projected.shape)
+    if is_rstd:
+        return ax.dsl.mul(projected, input_rms, output_dtype=ax.bf16, r=destination)
     # div: projected [x.shape[0], x.shape[1], local_oc_count]/BF16, input_rms input_rms.shape/input_rms.dtype ->
     # [x.shape[0], x.shape[1], local_oc_count]/BF16.
     return ax.dsl.div(projected, input_rms, output_dtype=ax.bf16, r=destination)
+
+
+def prepare_shared_projection_input_fmr16(
+    x,
+    input_norm_weight,
+    query_row_slice,
+    output=None,
+    banks=None,
+    tag="gqa_in",
+    shared_out_buf=None,
+):
+    """Row-parallel GQA input prep with 16-lane FMR + single batched 3-tensor pub/sub barrier."""
+    if not _attn_fmr16_enabled():
+        so, sx, rms = prepare_shared_projection_input(
+            x, input_norm_weight, query_row_slice, None, None, None, output, banks=banks
+        )
+        return so, sx, rms, False
+    query_len = x.shape[1]
+    tile_shape = (1, query_len, x.shape[-1])
+    shared_mem = ax.MemoryType.SHARED_OCM
+    shared_output = (
+        shared_out_buf
+        if shared_out_buf is not None
+        else (
+            output
+            if output is not None and output.memory_type != ax.MemoryType.DDR
+            else ax.dsl.create_tensor(tile_shape, x.dtype, shared_mem, name=f"{tag}_out")
+        )
+    )
+    scaled_x = ax.dsl.create_tensor(tile_shape, x.dtype, shared_mem, name=f"{tag}_xsc")
+    input_rstd = ax.dsl.create_tensor((1, query_len, 1), ax.fp32, shared_mem, name=f"{tag}_rstd")
+    local_x_rows = shared_output[query_row_slice]
+    if x.memory_type == ax.MemoryType.DDR:
+        load_tile(x[query_row_slice].reshape(-1, x.shape[-1]), r=local_x_rows.reshape(-1, x.shape[-1]), banks=banks)
+    else:
+        ax.dsl.move(x[query_row_slice], r=local_x_rows)
+    norm_w = load_tile(input_norm_weight, banks=banks)
+    ax.dsl.mul(local_x_rows, norm_w, r=scaled_x[query_row_slice])
+    rms_loc = _attn_rmsnorm_sqrt_fmr16(local_x_rows, eps=1e-6)
+    ax.dsl.reciprocal(rms_loc, output_dtype=ax.fp32, r=input_rstd[query_row_slice])
+    axd.pub(shared_output)
+    axd.pub(scaled_x)
+    axd.pub(input_rstd)
+    axd.sub(shared_output)
+    axd.sub(scaled_x)
+    axd.sub(input_rstd)
+    return shared_output, scaled_x, input_rstd, True
 
 
 def prepare_shared_projection_input(
@@ -1335,6 +1440,7 @@ def paged_flash_attention_split_kv(
     ax.dsl.move(accumulator.reshape(1, cores_per_kv, local_rows, head_dim), r=shared_acc[core_id : core_id + 1])
     for t in (shared_max, shared_sum, shared_acc):
         axd.pub(t)
+    for t in (shared_max, shared_sum, shared_acc):
         axd.sub(t)
 
     peer_maxes = [
@@ -1428,8 +1534,6 @@ def batch_decode_split_kv_attention(
     core pair (page_offset=pair_rank, page_stride=cores_per_kv) inside the req_idx loop with
     ZERO cross-core barriers, then publishes & merges LSE + current (k, v) once after the loop.
     """
-    from ax_kernels.utils.mixed_kernel_helper import select_scatter_add
-
     query_len, q_heads_per_core, head_dim = q.shape
     assert k.shape == (query_len, 1, head_dim) and v.shape == (query_len, 1, head_dim)
     assert cores_per_kv >= 2
@@ -1534,9 +1638,9 @@ def batch_decode_split_kv_attention(
             unroll_factor=_PAGE_UNROLL_FACTOR,
         )
         m_st, n_st, a_st = loop_res[-3:]
-        select_scatter_add(m_st.reshape(1, pair_heads), req_idx, dim=0, r=bm)
-        select_scatter_add(n_st.reshape(1, pair_heads), req_idx, dim=0, r=bs)
-        select_scatter_add(a_st.reshape(1, pair_heads, head_dim), req_idx, dim=0, r=ba)
+        ax.dsl.select_scatter(m_st.reshape(1, pair_heads), req_idx, dim=0, r=bm)
+        ax.dsl.select_scatter(n_st.reshape(1, pair_heads), req_idx, dim=0, r=bs)
+        ax.dsl.select_scatter(a_st.reshape(1, pair_heads, head_dim), req_idx, dim=0, r=ba)
         return (bm, bs, ba, pq, indptr_t, indices_t, vlen_t)
 
     batch_max, batch_sum, batch_acc, *_ = ax.dsl.range(
@@ -1583,6 +1687,7 @@ def batch_decode_split_kv_attention(
     ax.dsl.move(ba_tr.reshape(1, cores_per_kv, query_len, q_heads_per_core, head_dim), r=shared_acc[core_id : core_id + 1])
     for t in (shared_max, shared_sum, shared_acc):
         axd.pub(t)
+    for t in (shared_max, shared_sum, shared_acc):
         axd.sub(t)
 
     # 4. Vectorized cross-pair LSE merge + current 1-token (k, v) self-attention over all B slots in one pass!
@@ -1593,7 +1698,7 @@ def batch_decode_split_kv_attention(
     inv_sqrt_d = ax.dsl.full((1,), dtype=ax.fp32, fill_value=head_dim**-0.5)
     # Current-token self-attention logit: sum(q * k, dim=-1) / sqrt(head_dim) -> [query_len, q_heads_per_core, 1] FP32
     cur_score = ax.dsl.mul(
-        ax.dsl.sum(ax.dsl.mul(q, k, output_dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32),
+        _attn_dot_last_fmr16(q, k),
         inv_sqrt_d,
         output_dtype=ax.fp32,
     )
@@ -1613,6 +1718,239 @@ def batch_decode_split_kv_attention(
         merged_acc = ax.dsl.add(merged_acc, ax.dsl.mul(rc, ax.dsl.cast(ac, dtype=ax.fp32), output_dtype=ax.fp32), output_dtype=ax.fp32)
 
     return ax.dsl.div(merged_acc, merged_sum, output_dtype=q.dtype)
+
+
+def load_kv_all_heads_page_burst(kv_cache, physical_page, burst_toks=32, banks=None):
+    """Load ALL KV heads of one FP8/BF16 page via contiguous multi-KiB bursts + on-chip de-interleave.
+
+    Supports both token-major [P, 2, 256, KVH, HD] (16 KiB bursts for KVH=2, burst_toks=32)
+    and head-major [P, 2, KVH, 256, HD] fallback. Returns (k_all [KVH, 256, HD], v_all [KVH, 256, HD]).
+    """
+    token_major = kv_cache.shape[2] == _KV_PAGE_SIZE and kv_cache.shape[3] < _KV_PAGE_SIZE
+    if token_major:
+        assert _KV_PAGE_SIZE % burst_toks == 0
+        chunks = _KV_PAGE_SIZE // burst_toks
+        kv_heads = kv_cache.shape[3]
+        head_dim = kv_cache.shape[4]
+        flat_kv = kv_cache.reshape(-1, burst_toks * kv_heads * head_dim)
+        page_stride = 2 * chunks
+        stride_dt = ax.uint16 if page_stride <= 65535 else ax.uint32
+        page_base = ax.dsl.mul(
+            physical_page, ax.dsl.full((1,), stride_dt, page_stride), high_precision=True, output_dtype=ax.uint32
+        )
+        k_offs = ax.dsl.from_numpy(np.arange(chunks, dtype=np.int32))
+        v_offs = ax.dsl.from_numpy(np.arange(chunks, 2 * chunks, dtype=np.int32))
+        k_pg = gather_rows(flat_kv, ax.dsl.add(page_base, k_offs, output_dtype=ax.uint32), dim=0, banks=banks).reshape(
+            _KV_PAGE_SIZE, kv_heads, head_dim
+        )
+        v_pg = gather_rows(flat_kv, ax.dsl.add(page_base, v_offs, output_dtype=ax.uint32), dim=0, banks=banks).reshape(
+            _KV_PAGE_SIZE, kv_heads, head_dim
+        )
+        return ax.dsl.transpose(k_pg, perm=(1, 0, 2)), ax.dsl.transpose(v_pg, perm=(1, 0, 2))
+    kv = load_tile(kv_cache, index=physical_page, banks=banks, kv_page=True)
+    kv_heads, page_size, head_dim = kv_cache.shape[2], kv_cache.shape[3], kv_cache.shape[4]
+    return kv[0:1].reshape(kv_heads, page_size, head_dim), kv[1:2].reshape(kv_heads, page_size, head_dim)
+
+
+def _merge_current_decode_kv_fmr16(q_h, cur_k, cur_v, max_state, normalizer, accumulator, out_dtype):
+    """Merge current single-token KV [1, D] into decode online-softmax state using 16-lane FMR dot."""
+    head_dim = q_h.shape[-1]
+    q_heads = q_h.shape[0]
+    cur_score = ax.dsl.cast(_attn_dot_last_fmr16(q_h, cur_k.reshape(1, head_dim)), dtype=q_h.dtype)
+    updated_max = ax.dsl.maximum(max_state, cur_score)
+    shifted_prev = ax.dsl.sub(max_state, updated_max)
+    shifted_cur = ax.dsl.sub(cur_score, updated_max)
+    prev_ratio = ax.dsl.exp(shifted_prev, output_dtype=ax.fp32).reshape(1, q_heads)
+    cur_prob = ax.dsl.exp(shifted_cur)
+    cur_prob_f32 = ax.dsl.exp(shifted_cur, output_dtype=ax.fp32).reshape(1, q_heads)
+    new_norm = ax.dsl.add(
+        ax.dsl.mul(prev_ratio, normalizer, output_dtype=ax.fp32),
+        cur_prob_f32,
+        output_dtype=ax.fp32,
+    )
+    weighted_cur = ax.dsl.mul(
+        cur_prob.reshape(1, q_heads, 1),
+        cur_v.reshape(1, 1, head_dim),
+        output_dtype=accumulator.dtype,
+    )
+    new_acc = ax.dsl.add(
+        ax.dsl.mul(prev_ratio.reshape(1, q_heads, 1), accumulator, output_dtype=ax.fp32),
+        weighted_cur,
+        output_dtype=accumulator.dtype,
+    )
+    return ax.dsl.div(new_acc, new_norm.reshape(1, q_heads, 1), output_dtype=out_dtype)
+
+
+def paged_flash_attn_slotpar(
+    q_s, k_s, v_s, kv_cache, indices, page_start_s, hist_pages_eff, vlen_s, page_unroll, burst_toks, tag, banks=None
+):
+    """All-KV-head causal FlashAttention for ONE owned slot using contiguous K/V page bursts."""
+    slot_tokens, q_heads, head_dim = q_s.shape
+    kv_heads = k_s.shape[1]
+    assert q_heads % kv_heads == 0
+    kv_repeat = q_heads // kv_heads
+    group_rows = slot_tokens * kv_repeat
+
+    active_mask_np = np.zeros((slot_tokens, slot_tokens), dtype=q_s.dtype.nptype)
+    active_mask_np[np.triu_indices(slot_tokens, k=1)] = -3e38
+    group_mask = ax.dsl.from_numpy(np.repeat(active_mask_np, kv_repeat, axis=0))
+
+    slot_positions = ax.dsl.from_numpy(np.arange(_KV_PAGE_SIZE, dtype=np.int32).reshape(1, _KV_PAGE_SIZE))
+    page_size_scalar = ax.dsl.full((1,), ax.int32, _KV_PAGE_SIZE)
+    range_start = ax.dsl.zeros((1,), dtype=ax.int32)
+    range_step = ax.dsl.full((1,), dtype=ax.int32, fill_value=1)
+
+    q_groups = []
+    states = []
+    ws_list = []
+    for h in range(kv_heads):
+        qg = ax.dsl.create_tensor((slot_tokens, kv_repeat, head_dim), dtype=q_s.dtype, name=f"{tag}_qg{h}")
+        ax.dsl.move(q_s[:, h * kv_repeat : (h + 1) * kv_repeat, :], r=qg)
+        q_groups.append(qg.reshape(group_rows, head_dim))
+        states.extend((
+            ax.dsl.full((group_rows, 1), dtype=q_s.dtype, fill_value=-3e38),
+            ax.dsl.zeros((1, group_rows), dtype=ax.fp32),
+            ax.dsl.zeros((1, group_rows, head_dim), dtype=q_s.dtype),
+        ))
+        ws_list.append(
+            ax.dsl.create_tensor((group_rows, 1 + _KV_PAGE_SIZE + 1), dtype=q_s.dtype, name=f"{tag}_ws_h{h}")
+        )
+
+    def _sp_page_body(page_idx, kv_c, kv_indices, p_start, *rest):
+        q_gs = rest[:kv_heads]
+        kv_st = rest[kv_heads:]
+        phys_page = gather_rows(kv_indices, p_start + page_idx, dim=0, banks=banks)
+        k_all, v_all = load_kv_all_heads_page_burst(kv_c, phys_page, burst_toks=burst_toks, banks=banks)
+        tail_mask = _history_tail_mask(page_idx, slot_positions, page_size_scalar, vlen_s, _KV_PAGE_SIZE, q_s.dtype)
+        for h in range(kv_heads):
+            kh = k_all[h : h + 1].reshape(_KV_PAGE_SIZE, head_dim)
+            vh = v_all[h : h + 1].reshape(_KV_PAGE_SIZE, head_dim)
+            ms, ns, acs = kv_st[h * 3 : h * 3 + 3]
+            paged_attn_update(q_gs[h], (kh,), (vh,), ms, ns, acs, ws_list[h], tail_mask=tail_mask)
+        return (kv_c, kv_indices, p_start, *q_gs, *kv_st)
+
+    loop_res = ax.dsl.range(
+        ax.dsl.zeros((1,), dtype=ax.int32),
+        range_start, hist_pages_eff, range_step, _sp_page_body,
+        kv_cache, indices, page_start_s, *q_groups, *states,
+        unroll_factor=page_unroll,
+    )
+    final_states = loop_res[-3 * kv_heads :]
+    head_outs = []
+    for h in range(kv_heads):
+        ms, ns, acs = final_states[h * 3 : h * 3 + 3]
+        cur_ws = ax.dsl.create_tensor((group_rows, 1 + slot_tokens), dtype=q_s.dtype, name=f"{tag}_cws_h{h}")
+        paged_attn_update(
+            q_groups[h],
+            (k_s[:, h : h + 1, :].reshape(slot_tokens, head_dim),),
+            (v_s[:, h : h + 1, :].reshape(slot_tokens, head_dim),),
+            ms, ns, acs, cur_ws, group_mask,
+        )
+        gout = ax.dsl.div(acs, ns.reshape(1, group_rows, 1), output_dtype=q_s.dtype).reshape(
+            slot_tokens, kv_repeat * head_dim
+        )
+        head_outs.append(gout)
+    return head_outs[0] if kv_heads == 1 else ax.dsl.concat(*head_outs, dim=-1)
+
+
+def paged_decode_attn_slotpar(
+    q_s, k_s, v_s, kv_cache, indices, p_start, p_count_eff, vlen_r, page_unroll, burst_toks, tag, banks=None
+):
+    """All-KV-head 1-token decode attention for ONE owned slot using contiguous K/V page bursts."""
+    q_heads, head_dim = q_s.shape
+    kv_heads = k_s.shape[0]
+    assert q_heads % kv_heads == 0
+    kv_repeat = q_heads // kv_heads
+    slot_positions = ax.dsl.from_numpy(np.arange(_KV_PAGE_SIZE, dtype=np.int32).reshape(1, _KV_PAGE_SIZE))
+    page_size_scalar = ax.dsl.full((1,), ax.int32, _KV_PAGE_SIZE)
+    range_start = ax.dsl.zeros((1,), dtype=ax.int32)
+    range_step = ax.dsl.full((1,), dtype=ax.int32, fill_value=1)
+
+    q_groups = []
+    states = []
+    ws_list = []
+    for h in range(kv_heads):
+        qg = ax.dsl.create_tensor((kv_repeat, head_dim), dtype=q_s.dtype, name=f"{tag}_qg{h}")
+        ax.dsl.move(q_s[h * kv_repeat : (h + 1) * kv_repeat, :], r=qg)
+        q_groups.append(qg)
+        states.extend((
+            ax.dsl.full((kv_repeat, 1), dtype=q_s.dtype, fill_value=-3e38),
+            ax.dsl.zeros((1, kv_repeat), dtype=ax.fp32),
+            ax.dsl.zeros((1, kv_repeat, head_dim), dtype=ax.fp32),
+        ))
+        ws_list.append(
+            ax.dsl.create_tensor((kv_repeat, 1 + _KV_PAGE_SIZE + 1), dtype=q_s.dtype, name=f"{tag}_ws_h{h}")
+        )
+
+    def _sp_page_body(page_idx, kv_c, kv_indices, ps, *rest):
+        q_gs = rest[:kv_heads]
+        kv_st = rest[kv_heads:]
+        phys_page = gather_rows(kv_indices, ps + page_idx, dim=0, banks=banks)
+        k_all, v_all = load_kv_all_heads_page_burst(kv_c, phys_page, burst_toks=burst_toks, banks=banks)
+        tail_mask = _history_tail_mask(page_idx, slot_positions, page_size_scalar, vlen_r, _KV_PAGE_SIZE, q_s.dtype)
+        for h in range(kv_heads):
+            kh = k_all[h : h + 1].reshape(_KV_PAGE_SIZE, head_dim)
+            vh = v_all[h : h + 1].reshape(_KV_PAGE_SIZE, head_dim)
+            ms, ns, acs = kv_st[h * 3 : h * 3 + 3]
+            paged_attn_update(q_gs[h], (kh,), (vh,), ms, ns, acs, ws_list[h], tail_mask=tail_mask)
+        return (kv_c, kv_indices, ps, *q_gs, *kv_st)
+
+    loop_res = ax.dsl.range(
+        ax.dsl.zeros((1,), dtype=ax.int32),
+        range_start, p_count_eff, range_step, _sp_page_body,
+        kv_cache, indices, p_start, *q_groups, *states,
+        unroll_factor=page_unroll,
+    )
+    final_states = loop_res[-3 * kv_heads :]
+    outs = []
+    for h in range(kv_heads):
+        ms, ns, acs = final_states[h * 3 : h * 3 + 3]
+        gout = _merge_current_decode_kv_fmr16(
+            q_groups[h], k_s[h : h + 1, :], v_s[h : h + 1, :], ms, ns, acs, q_s.dtype
+        ).reshape(1, kv_repeat * head_dim)
+        outs.append(gout)
+    return outs[0] if kv_heads == 1 else ax.dsl.concat(*outs, dim=-1)
+
+
+def gqa_oproj_shared_nvfp4(
+    attn_sh,
+    w_o,
+    w_scale_o,
+    w_scale2_o,
+    shared_residual,
+    output,
+    core_id,
+    core_num,
+    banks=None,
+    tag="gqao",
+    s2_preloaded=None,
+):
+    """Contiguous full-IC NVFP4 GQA w_o + residual store when attn_sh [R, QH*HD] is in SHARED_OCM (0 barriers!)."""
+    rows = attn_sh.shape[0]
+    hidden = shared_residual.shape[-1]
+    hidden_per_core = hidden // core_num
+    owned_h = slice(core_id * hidden_per_core, (core_id + 1) * hidden_per_core)
+    s2 = s2_preloaded if s2_preloaded is not None else (None if w_scale2_o is None else load_tile(w_scale2_o, banks=banks))
+    o_loc = ax.dsl.create_tensor((rows, hidden_per_core), output.dtype, name=f"{tag}_oloc")
+    oc_tile = 256
+    for off in range(0, hidden_per_core, oc_tile):
+        t_oc = min(oc_tile, hidden_per_core - off)
+        g_sl = slice(core_id * hidden_per_core + off, core_id * hidden_per_core + off + t_oc)
+        wt = load_tile(w_o[g_sl, :], banks=banks)
+        st = None if w_scale_o is None else load_tile(w_scale_o[g_sl, :], banks=banks)
+        ax.dsl.matmul(
+            attn_sh,
+            wt,
+            w_scale=st,
+            w_scale2=s2,
+            transposed=True,
+            output_dtype=output.dtype,
+            r=o_loc[:, off : off + t_oc],
+        )
+    res_out = ax.dsl.add(
+        shared_residual[:, :, owned_h].reshape(rows, hidden_per_core), o_loc, output_dtype=output.dtype
+    )
+    store_tile(res_out.reshape(1, rows, hidden_per_core), r=output[:, :, owned_h], banks=banks)
 
 
 def project_attention_output(

@@ -16,17 +16,19 @@ from axnn.dsl import parallel as axd
 from ax_kernels.config import RUN_MODE
 from ax_kernels.models.bank_access import gather_rows, load_tile, scatter_rows, store_tile
 from ax_kernels.models.weights import block_layer, block_stages
-from ax_kernels.utils.mixed_kernel_helper import select_scatter_add
 
 from kernels.gdn_verify import (
     GDN_MXFP4_DECODE_IC_TILE_WIDTH,
     GDN_MXFP8_DECODE_IC_TILE_WIDTH,
     GDN_NVFP4_BASELINE_PROJECTION_TILE_WIDTH,
     GDN_NVFP4_PROJECTION_TILE_WIDTH,
+    gdn_direct_step_fp32,
     gdn_gate,
+    gdn_oproj_contig_nvfp4,
     gdn_recurrent_step,
     is_nvfp4_weight,
     l2norm_lastdim,
+    l2norm_lastdim_fmr16,
     load_pre_attention_residual,
     load_shared_gate_parameters,
     prepare_projection_folded_rmsnorm,
@@ -34,6 +36,7 @@ from kernels.gdn_verify import (
     project_normed_inputs_unscaled,
     project_normed_pair,
     rmsnorm as gdn_rmsnorm,
+    rmsnorm_fmr16 as gdn_rmsnorm_fmr16,
     slice_fc_scale,
     stateful_causal_depthwise_conv1d_silu,
     store_row_parallel_o_proj_residual_nmc,
@@ -43,17 +46,22 @@ from kernels.flash_attn_fp8 import (
     _KV_PROJECTION_TOKEN_TILE,
     _shared_kv_query_head_range,
     gather_rope_cos_sin,
+    gqa_oproj_shared_nvfp4,
     paged_attention,
     batch_decode_split_kv_attention,
+    paged_decode_attn_slotpar,
     paged_flash_attention_split_kv,
     prepare_shared_projection_input,
+    prepare_shared_projection_input_fmr16,
     project_attention_output,
     project_component,
     rmsnorm as attn_rmsnorm,
+    rmsnorm_fmr16 as attn_rmsnorm_fmr16,
     rope_impl,
     store_paged_kv,
 )
 from kernels.moe_v2_hw_safe import moe_experts
+from kernels.verify_dflash_dyn import _moe_verify_opt, _slot_block_layer
 
 
 GDN_SLOT_FIELDS = (
@@ -79,6 +87,8 @@ def gdn_batch_decode_impl(
     conv_size=4,
     input_norm_eps=1e-6,
     o_norm_eps=1e-6,
+    shared_pre=None,
+    shared_normed=None,
 ):
     """Multi-request 1-token-per-request GDN layer with shared NVFP4 projections.
 
@@ -113,7 +123,9 @@ def gdn_batch_decode_impl(
     slice_value_head = slice(value_head_start, value_head_start + value_heads_per_core)
 
     # Stage 1: Batch-wide once NVFP4 projections across all B rows.
-    pre_attn = load_pre_attention_residual(x, residual_in, core_id, core_num, "gdn_bd_pre_attn", banks=layer_banks)
+    pre_attn = load_pre_attention_residual(
+        x, residual_in, core_id, core_num, "gdn_bd_pre_attn", banks=layer_banks, shared_pre=shared_pre
+    )
     x_scaled, x_rstd = prepare_projection_folded_rmsnorm(
         pre_attn, attn["input_norm_w"], input_norm_eps, banks=layer_banks
     )
@@ -180,11 +192,13 @@ def gdn_batch_decode_impl(
     one = ax.dsl.full((1,), dtype=ax.int32, fill_value=1)
 
     # Zero-initialized OCM output buffer [B, VHc, VD]; inactive rows stay 0.
-    y_all = ax.dsl.zeros((seq_len, value_heads_per_core, value_dim), dtype=x.dtype)
+    y_all = ax.dsl.zeros((seq_len, local_value_width), dtype=x.dtype)
+    use_direct_step = os.environ.get("AXDSL_GDN_DIRECT_STEP", "1") != "0"
+    early_state = os.environ.get("AXDSL_B8_GDN_EARLY_STATE", "0") != "0"
 
     def req_body(req_idx, y_buf, blk_idx, slots_t, q_r, k_r, v_r, a_r, b_r):
         slot = gather_rows(slots_t, req_idx, dim=0)
-        (_, req_attn, _), req_banks = block_layer(
+        (_, req_attn, _), req_banks = _slot_block_layer(
             stage,
             blk_idx,
             input_banks,
@@ -192,6 +206,10 @@ def gdn_batch_decode_impl(
             slot_banks=slot_banks,
             slot_blocks=slot_blocks,
         )
+        if early_state:
+            st = load_tile(req_attn["state_in"][:, slice_value_head, :, :], banks=req_banks).reshape(
+                value_heads_per_core, key_dim, value_dim
+            )
         qr = ax.dsl.index_select(q_r, req_idx, dim=0).reshape(1, 1, local_key_width)
         kr = ax.dsl.index_select(k_r, req_idx, dim=0).reshape(1, 1, local_key_width)
         vr = ax.dsl.index_select(v_r, req_idx, dim=0).reshape(1, 1, local_value_width)
@@ -226,12 +244,12 @@ def gdn_batch_decode_impl(
             banks=req_banks,
         )
 
-        q_tok = ax.dsl.mul(
-            l2norm_lastdim(qc.reshape(1, 1, key_heads_per_core, key_dim)),
-            q_scale,
+        q_tok = l2norm_lastdim_fmr16(
+            qc.reshape(1, 1, key_heads_per_core, key_dim),
+            scale=key_dim**-0.5,
             output_dtype=x.dtype,
         )
-        k_tok = l2norm_lastdim(kc.reshape(1, 1, key_heads_per_core, key_dim))
+        k_tok = l2norm_lastdim_fmr16(kc.reshape(1, 1, key_heads_per_core, key_dim), output_dtype=x.dtype)
         q_tok = ax.dsl.expand(
             q_tok.reshape(key_heads_per_core, 1, key_dim),
             shape=(key_heads_per_core, value_heads_per_key, key_dim),
@@ -242,10 +260,12 @@ def gdn_batch_decode_impl(
         ).reshape(value_heads_per_core, 1, key_dim)
 
         g_tok, beta_tok = gdn_gate(ar, br, a_log_local, dt_bias_local)
-        st = load_tile(req_attn["state_in"][:, slice_value_head, :, :], banks=req_banks).reshape(
-            value_heads_per_core, key_dim, value_dim
-        )
-        yr, next_st = gdn_recurrent_step(
+        if not early_state:
+            st = load_tile(req_attn["state_in"][:, slice_value_head, :, :], banks=req_banks).reshape(
+                value_heads_per_core, key_dim, value_dim
+            )
+        step_fn = gdn_direct_step_fp32 if use_direct_step else gdn_recurrent_step
+        yr, next_st = step_fn(
             q_tok,
             k_tok,
             vc.reshape(value_heads_per_core, 1, value_dim),
@@ -259,9 +279,10 @@ def gdn_batch_decode_impl(
             r=req_attn["state_in"][:, slice_value_head, :, :],
             banks=req_banks,
         )
-        select_scatter_add(yr.reshape(1, value_heads_per_core, value_dim), req_idx, dim=0, r=y_buf)
+        ax.dsl.select_scatter(yr.reshape(1, local_value_width), req_idx, dim=0, r=y_buf)
         return (y_buf, blk_idx, slots_t, q_r, k_r, v_r, a_r, b_r)
 
+    gdn_unroll = int(os.environ.get("AXDSL_B8_GDN_UNROLL", "1"))
     (y_all, *_) = ax.dsl.range(
         ax.dsl.zeros((1,), dtype=ax.int32),
         zero,
@@ -276,29 +297,46 @@ def gdn_batch_decode_impl(
         v_rows,
         a_rows,
         b_rows,
-        unroll_factor=1,
+        unroll_factor=gdn_unroll,
     )
 
     # Stage 3: Batch-wide once Gated RMSNorm + w_o + residual across all B rows.
     core_outputs = y_all.reshape(batch, seq_len, value_heads_per_core, value_dim)
     o_norm_scale = load_tile(attn["o_norm_w"], banks=layer_banks).reshape(1, 1, 1, value_dim)
-    normed = gdn_rmsnorm(core_outputs, o_norm_scale, eps=o_norm_eps, output_dtype=ax.fp32)
+    normed = gdn_rmsnorm_fmr16(core_outputs, o_norm_scale, eps=o_norm_eps, output_dtype=ax.fp32)
     normed = ax.dsl.mul(normed, ax.dsl.silu(z, output_dtype=ax.fp32), output_dtype=x.dtype)
-    store_row_parallel_o_proj_residual_nmc(
-        normed.reshape(batch * seq_len, local_value_width),
-        attn["w_o"],
-        attn.get("w_o_scale"),
-        attn.get("w_o_scale2"),
-        pre_attn,
-        output,
-        residual_out,
-        slice_value,
-        core_id,
-        core_num,
-        name_prefix="gdn_bd",
-        ic_tile=512 if is_nvfp4_weight(attn["w_o"]) else None,
-        banks=layer_banks,
-    )
+    if os.environ.get("AXDSL_GDN_OPROJ_CONTIG", "1") != "0":
+        gdn_oproj_contig_nvfp4(
+            normed.reshape(batch * seq_len, local_value_width),
+            attn["w_o"],
+            attn.get("w_o_scale"),
+            attn.get("w_o_scale2"),
+            pre_attn,
+            output,
+            residual_out,
+            slice_value,
+            core_id,
+            core_num,
+            banks=layer_banks,
+            tag="gdn_bd",
+            normed_sh=shared_normed,
+        )
+    else:
+        store_row_parallel_o_proj_residual_nmc(
+            normed.reshape(batch * seq_len, local_value_width),
+            attn["w_o"],
+            attn.get("w_o_scale"),
+            attn.get("w_o_scale2"),
+            pre_attn,
+            output,
+            residual_out,
+            slice_value,
+            core_id,
+            core_num,
+            name_prefix="gdn_bd",
+            ic_tile=512 if is_nvfp4_weight(attn["w_o"]) else None,
+            banks=layer_banks,
+        )
 
 
 def flash_attn_batch_decode_impl(
@@ -319,13 +357,18 @@ def flash_attn_batch_decode_impl(
     partial_rotary_factor=0.25,
     attn_output_gate=True,
     block_tag="",
+    paged_kv_caches=None,
+    block_index=None,
+    shared_pre=None,
+    shared_q=None,
 ):
-    """Multi-request 1-token-per-request FP8 split-KV GQA with shared NVFP4 projections."""
+    """Multi-request 1-token-per-request FP8 GQA with shared NVFP4 projections + Slot-Parallel option."""
     core_id = ax.program_id(0)
     core_count = ax.num_programs(0)
     batch_size, query_len, hidden_dim = x.shape
     assert batch_size == 1 and query_len in (4, 8, 16)
-    head_dim = paged_kv_cache.shape[-1]
+    kv_ref = paged_kv_caches[0] if paged_kv_caches is not None else paged_kv_cache
+    head_dim = kv_ref.shape[-1]
     rotary_dim = int(head_dim * partial_rotary_factor)
     q_gate_row_factor = 2 if attn_output_gate else 1
     w_q = attn["w_q"]
@@ -356,9 +399,9 @@ def flash_attn_batch_decode_impl(
     )
     hidden_dim_per_core = hidden_dim // core_count
 
-    # Stage 1: Batch-wide once RMSNorm + Q/Gate/K/V NVFP4 projections + QK-Norm + M-RoPE.
-    shared_output, shared_x_scaled, shared_x_rms = prepare_shared_projection_input(
-        x, attn["w_norm_attn"], query_row_slice, None, None, None, output, banks=banks
+    # Stage 1: Batch-wide once FMR16 RMSNorm + Q/Gate/K/V NVFP4 projections + QK-Norm + M-RoPE.
+    shared_output, shared_x_scaled, shared_x_rms, is_rstd = prepare_shared_projection_input_fmr16(
+        x, attn["w_norm_attn"], query_row_slice, output, banks=banks, tag=f"bd_gqa_in{block_tag}", shared_out_buf=shared_pre
     )
     q_gate_dim_slice = slice(
         q_head_start * q_gate_row_factor * head_dim,
@@ -373,6 +416,7 @@ def flash_attn_batch_decode_impl(
     indices_ocm = load_tile(indices, banks=banks) if indices.memory_type == ax.MemoryType.DDR else indices
     vlen_ocm = load_tile(valid_kv_len, banks=banks) if valid_kv_len.memory_type == ax.MemoryType.DDR else valid_kv_len
     req_stop = load_tile(request_count) if request_count.memory_type == ax.MemoryType.DDR else request_count
+    cloc_ocm = load_tile(cache_location, banks=banks) if cache_location.memory_type == ax.MemoryType.DDR else cache_location
 
     rope_cos, rope_sin = gather_rope_cos_sin(
         attn.get("cos"),
@@ -397,6 +441,7 @@ def flash_attn_batch_decode_impl(
         query_len,
         "q_gate" if attn_output_gate else "q",
         banks=banks,
+        is_rstd=is_rstd,
     )
     if attn_output_gate:
         projected_q_gate = projected_q_gate.reshape(query_len, q_heads_per_core, 2 * head_dim)
@@ -405,6 +450,171 @@ def flash_attn_batch_decode_impl(
     else:
         projected_q = projected_q_gate.reshape(query_len, q_heads_per_core, head_dim)
         gate = None
+
+    use_slotpar = (
+        os.environ.get("AXDSL_B8_ATTN_SLOTPAR", "1") != "0"
+        and query_len % core_count == 0
+    )
+
+    if use_slotpar:
+        # Slot-Parallel FP8 Full Attention: Core c owns slots {c, c+4, ...} across ALL KV heads!
+        normalized_q = attn_rmsnorm_fmr16(projected_q, q_norm_w)
+        q = ax.dsl.create_tensor(normalized_q.shape, dtype=ax.bf16, name=f"bd_q{block_tag}")
+        rope_impl(normalized_q, rope_cos, rope_sin, r=q, rotary_dim=rotary_dim, banks=banks)
+
+        q_sh_flat = (
+            shared_q
+            if shared_q is not None and shared_q.shape == (query_len, q_head_count * head_dim)
+            else ax.dsl.create_tensor((query_len, q_head_count * head_dim), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"bd_sp_q{block_tag}")
+        )
+        k_sh = ax.dsl.create_tensor((query_len, kv_head_count, head_dim), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"bd_sp_k{block_tag}")
+        v_sh = ax.dsl.create_tensor((query_len, kv_head_count, head_dim), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"bd_sp_v{block_tag}")
+        q_flat_sl = slice(q_head_start * head_dim, (q_head_start + q_heads_per_core) * head_dim)
+        ax.dsl.move(q.reshape(query_len, q_heads_per_core * head_dim), r=q_sh_flat[:, q_flat_sl])
+
+        k_priv = None
+        v_priv = None
+        if not shared_kv_projection or pair_rank == 0:
+            proj_k_loc = project_component(
+                shared_x_scaled, shared_x_rms, w_k, attn.get("w_scale_k"), attn.get("w_scale2_k"),
+                kv_dim_slice.start, kv_heads_per_core * head_dim, min(_KV_PROJECTION_TOKEN_TILE, query_len), "k",
+                banks=banks, is_rstd=is_rstd,
+            ).reshape(query_len, kv_heads_per_core, head_dim)
+            v_priv = project_component(
+                shared_x_scaled, shared_x_rms, w_v, attn.get("w_scale_v"), attn.get("w_scale2_v"),
+                kv_dim_slice.start, kv_heads_per_core * head_dim, min(_KV_PROJECTION_TOKEN_TILE, query_len), "v",
+                banks=banks, is_rstd=is_rstd,
+            ).reshape(query_len, kv_heads_per_core, head_dim)
+            norm_k_loc = attn_rmsnorm_fmr16(proj_k_loc, k_norm_w)
+            k_priv = ax.dsl.create_tensor(proj_k_loc.shape, dtype=ax.bf16, name=f"bd_k_sp{block_tag}")
+            rope_impl(norm_k_loc, rope_cos, rope_sin, r=k_priv, rotary_dim=rotary_dim, banks=banks)
+            ax.dsl.move(k_priv, r=k_sh[:, kv_head_start : kv_head_start + kv_heads_per_core, :])
+            ax.dsl.move(v_priv, r=v_sh[:, kv_head_start : kv_head_start + kv_heads_per_core, :])
+
+        if gate is not None:
+            gate_sig = ax.dsl.sigmoid(gate, output_dtype=x.dtype)
+            gate_sh = ax.dsl.create_tensor((query_len, q_head_count, head_dim), x.dtype, ax.MemoryType.SHARED_OCM, name=f"bd_sp_g{block_tag}")
+            ax.dsl.move(gate_sig, r=gate_sh[:, q_head_start : q_head_start + q_heads_per_core, :])
+            axd.pub(q_sh_flat); axd.pub(k_sh); axd.pub(v_sh); axd.pub(gate_sh)
+            axd.sub(q_sh_flat); axd.sub(k_sh); axd.sub(v_sh); axd.sub(gate_sh)
+        else:
+            gate_sh = None
+            axd.pub(q_sh_flat); axd.pub(k_sh); axd.pub(v_sh)
+            axd.sub(q_sh_flat); axd.sub(k_sh); axd.sub(v_sh)
+
+        num_passes = query_len // core_count
+        sp_unroll = int(os.environ.get("AXDSL_B8_ATTN_SP_UNROLL", "1"))
+        burst_toks = int(os.environ.get("AXDSL_KV_BURST_TOKS", "32"))
+
+        q_my, k_my, v_my, g_my = [], [], [], []
+        p_starts, p_counts_eff, vlens, act_bfs = [], [], [], []
+        for pass_i in range(num_passes):
+            s = core_id + pass_i * core_count
+            qm = ax.dsl.create_tensor((q_head_count, head_dim), ax.bf16, name=f"bd_sp_qm{pass_i}{block_tag}")
+            km = ax.dsl.create_tensor((kv_head_count, head_dim), ax.bf16, name=f"bd_sp_km{pass_i}{block_tag}")
+            vm = ax.dsl.create_tensor((kv_head_count, head_dim), ax.bf16, name=f"bd_sp_vm{pass_i}{block_tag}")
+            ax.dsl.move(q_sh_flat[s : s + 1, :], r=qm.reshape(1, q_head_count * head_dim))
+            ax.dsl.move(k_sh[s : s + 1].reshape(kv_head_count, head_dim), r=km)
+            ax.dsl.move(v_sh[s : s + 1].reshape(kv_head_count, head_dim), r=vm)
+            q_my.append(qm); k_my.append(km); v_my.append(vm)
+            if gate_sh is not None:
+                gm = ax.dsl.create_tensor((1, q_head_count * head_dim), x.dtype, name=f"bd_sp_gm{pass_i}{block_tag}")
+                ax.dsl.move(gate_sh[s : s + 1].reshape(1, q_head_count * head_dim), r=gm)
+                g_my.append(gm)
+            s_i = ax.dsl.full((1,), ax.int32, s)
+            s_next = ax.dsl.full((1,), ax.int32, s + 1)
+            is_act = ax.dsl.clip(ax.dsl.sub(req_stop, s_i, output_dtype=ax.int32), min=0, max=1)
+            ps = ax.dsl.index_select(indptr_ocm, s_i, dim=0)
+            pe = ax.dsl.index_select(indptr_ocm, s_next, dim=0)
+            pc = ax.dsl.mul(ax.dsl.sub(pe, ps, output_dtype=ax.int32), is_act, output_dtype=ax.int32)
+            vl = ax.dsl.index_select(vlen_ocm, s_i, dim=0)
+            p_starts.append(ps); p_counts_eff.append(pc); vlens.append(vl)
+            act_bfs.append(ax.dsl.cast(is_act, dtype=x.dtype).reshape(1, 1))
+
+        if paged_kv_caches is not None and block_index is not None:
+            att_my = [
+                ax.dsl.create_tensor((1, q_head_count * head_dim), x.dtype, name=f"bd_sp_attm{pass_i}")
+                for pass_i in range(num_passes)
+            ]
+
+            def _make_attn_case(kv_c, bi):
+                def _case(*args):
+                    for pass_i in range(num_passes):
+                        att_s = paged_decode_attn_slotpar(
+                            q_my[pass_i], k_my[pass_i], v_my[pass_i],
+                            kv_c, indices_ocm, p_starts[pass_i], p_counts_eff[pass_i], vlens[pass_i],
+                            sp_unroll, burst_toks, tag=f"bdsp_b{bi}_p{pass_i}",
+                        )
+                        if gate_sh is not None:
+                            att_s = ax.dsl.mul(att_s, g_my[pass_i], output_dtype=x.dtype)
+                        ax.dsl.mul(att_s, act_bfs[pass_i], output_dtype=x.dtype, r=att_my[pass_i])
+                    return tuple(att_my)
+                return _case
+
+            sw_ops = [*q_my, *k_my, *v_my, *g_my, indices_ocm, *p_starts, *p_counts_eff, *vlens, *act_bfs, *att_my]
+            ax.dsl.switch(
+                block_index,
+                {bi: _make_attn_case(kv_c, bi) for bi, kv_c in enumerate(paged_kv_caches)},
+                *sw_ops,
+            )
+        else:
+            att_my = []
+            for pass_i in range(num_passes):
+                att_s = paged_decode_attn_slotpar(
+                    q_my[pass_i], k_my[pass_i], v_my[pass_i],
+                    paged_kv_cache, indices_ocm, p_starts[pass_i], p_counts_eff[pass_i], vlens[pass_i],
+                    sp_unroll, burst_toks, tag=f"bdsp_p{pass_i}{block_tag}", banks=banks,
+                )
+                if gate_sh is not None:
+                    att_s = ax.dsl.mul(att_s, g_my[pass_i], output_dtype=x.dtype)
+                att_my.append(ax.dsl.mul(att_s, act_bfs[pass_i], output_dtype=x.dtype))
+
+        # Same-Block pub_sub (Playbook Rule #5): move ALL owned slot outputs right before pub/sub!
+        attn_sh = ax.dsl.create_tensor((query_len, q_head_count * head_dim), x.dtype, ax.MemoryType.SHARED_OCM, name=f"bd_sp_att{block_tag}")
+        for pass_i in range(num_passes):
+            s = core_id + pass_i * core_count
+            ax.dsl.move(att_my[pass_i], r=attn_sh[s : s + 1, :])
+        axd.pub(attn_sh)
+        s2_o = None if attn.get("w_scale2_o") is None else load_tile(attn["w_scale2_o"], banks=banks)
+        axd.sub(attn_sh)
+
+        # Post-barrier K/V scatter (every core has finished ALL history reads before attn_sh sub!).
+        attn_done_zero = ax.dsl.clip(
+            ax.dsl.cast(ax.dsl.clip(attn_sh[0:1, 0:1], min=0.0, max=0.0), dtype=ax.int32),
+            min=0, max=0,
+        )
+        cache_loc_ordered = ax.dsl.add(cloc_ocm, attn_done_zero, output_dtype=ax.int32)
+        if paged_kv_caches is not None and block_index is not None:
+            sc_dummy = ax.dsl.zeros((1,), ax.int32)
+
+            def _make_scatter_case(kv_c):
+                def _case(*args):
+                    if not shared_kv_projection or pair_rank == 0:
+                        store_paged_kv(k_priv, kv_c, cache_loc_ordered, 0, kv_head_start, banks=None, valid_tokens=req_stop)
+                        store_paged_kv(v_priv, kv_c, cache_loc_ordered, 1, kv_head_start, banks=None, valid_tokens=req_stop)
+                    return (sc_dummy,)
+                return _case
+
+            sc_ops = [sc_dummy, cache_loc_ordered, req_stop]
+            if not shared_kv_projection or pair_rank == 0:
+                sc_ops.extend([k_priv, v_priv])
+            ax.dsl.switch(
+                block_index,
+                {bi: _make_scatter_case(kv_c) for bi, kv_c in enumerate(paged_kv_caches)},
+                *sc_ops,
+            )
+        else:
+            if not shared_kv_projection or pair_rank == 0:
+                store_paged_kv(k_priv, paged_kv_cache, cache_loc_ordered, 0, kv_head_start, banks=banks, valid_tokens=req_stop)
+                store_paged_kv(v_priv, paged_kv_cache, cache_loc_ordered, 1, kv_head_start, banks=banks, valid_tokens=req_stop)
+
+        gqa_oproj_shared_nvfp4(
+            attn_sh,
+            attn["w_o"], attn.get("w_scale_o"), attn.get("w_scale2_o"),
+            shared_output, output, core_id, core_count,
+            banks=banks, tag=f"bd_gqao_sp{block_tag}", s2_preloaded=s2_o,
+        )
+        return
 
     if shared_kv_projection:
         shared_k = [
@@ -419,12 +629,12 @@ def flash_attn_batch_decode_impl(
             project_component(
                 shared_x_scaled, shared_x_rms, w_k, attn.get("w_scale_k"), attn.get("w_scale2_k"),
                 kv_dim_slice.start, head_dim, min(_KV_PROJECTION_TOKEN_TILE, query_len), "k",
-                banks=banks, r=shared_k[kv_head_start],
+                banks=banks, r=shared_k[kv_head_start], is_rstd=is_rstd,
             )
             project_component(
                 shared_x_scaled, shared_x_rms, w_v, attn.get("w_scale_v"), attn.get("w_scale2_v"),
                 kv_dim_slice.start, head_dim, min(_KV_PROJECTION_TOKEN_TILE, query_len), "v",
-                banks=banks, r=shared_v[kv_head_start],
+                banks=banks, r=shared_v[kv_head_start], is_rstd=is_rstd,
             )
         for t in (*shared_k, *shared_v):
             axd.pub(t)
@@ -436,16 +646,16 @@ def flash_attn_batch_decode_impl(
         projected_k = project_component(
             shared_x_scaled, shared_x_rms, w_k, attn.get("w_scale_k"), attn.get("w_scale2_k"),
             kv_dim_slice.start, kv_heads_per_core * head_dim, min(_KV_PROJECTION_TOKEN_TILE, query_len), "k",
-            banks=banks,
+            banks=banks, is_rstd=is_rstd,
         ).reshape(query_len, kv_heads_per_core, head_dim)
         v = project_component(
             shared_x_scaled, shared_x_rms, w_v, attn.get("w_scale_v"), attn.get("w_scale2_v"),
             kv_dim_slice.start, kv_heads_per_core * head_dim, min(_KV_PROJECTION_TOKEN_TILE, query_len), "v",
-            banks=banks,
+            banks=banks, is_rstd=is_rstd,
         ).reshape(query_len, kv_heads_per_core, head_dim)
 
-    normalized_k = attn_rmsnorm(projected_k.reshape(query_len, kv_heads_per_core, head_dim), k_norm_w)
-    normalized_q = attn_rmsnorm(projected_q, q_norm_w)
+    normalized_k = attn_rmsnorm_fmr16(projected_k.reshape(query_len, kv_heads_per_core, head_dim), k_norm_w)
+    normalized_q = attn_rmsnorm_fmr16(projected_q, q_norm_w)
     k = ax.dsl.create_tensor(normalized_k.shape, dtype=ax.bf16, name="bd_k")
     rope_impl(normalized_k, rope_cos, rope_sin, r=k, rotary_dim=rotary_dim, banks=banks)
     q = ax.dsl.create_tensor(normalized_q.shape, dtype=ax.bf16, name="bd_q")
@@ -506,7 +716,7 @@ def flash_attn_batch_decode_impl(
                 vlen_r,
                 banks=banks,
             )
-            select_scatter_add(req_out, req_idx, dim=0, r=out_buf)
+            ax.dsl.select_scatter(req_out, req_idx, dim=0, r=out_buf)
             return (out_buf, q_t, k_t, v_t, indptr_t, indices_t, vlen_t)
 
         (attn_all, *_) = ax.dsl.range(
@@ -669,7 +879,33 @@ def batch_decode_qwen36_blocks(
     stages = block_stages(layout, banks)
     blocks = stages[0][2]["input_norm_w"].shape[0]
 
-    def block_body(block, kv_override=None, block_tag=""):
+    def block_body(block, kv_override=None, kv_switch_list=None, block_tag=""):
+        hoist_shocm = os.environ.get("AXDSL_HOIST_SHOCM", "1") != "0"
+        (_, _attn0, _mlp0), _ = block_layer(stages[0], block, input_banks)
+        sh_attn_pre = (
+            ax.dsl.create_tensor((1, rows, hidden_size), x.dtype, ax.MemoryType.SHARED_OCM, name=f"bd_sh_pre{block_tag}")
+            if hoist_shocm
+            else None
+        )
+        gdn_v_total = _attn0["state_in"].shape[1] * _attn0["state_in"].shape[3]
+        sh_attn_v = (
+            ax.dsl.create_tensor((rows, gdn_v_total), x.dtype, ax.MemoryType.SHARED_OCM, name=f"bd_sh_v{block_tag}")
+            if hoist_shocm and (os.environ.get("AXDSL_GDN_OPROJ_CONTIG", "1") != "0" or os.environ.get("AXDSL_B8_ATTN_SLOTPAR", "1") != "0")
+            else None
+        )
+        sh_moe = None
+        if hoist_shocm and os.environ.get("AXDSL_MOE_OPT", "1") != "0":
+            num_exp = _mlp0["w_route"].shape[0]
+            moe_inter = _mlp0["w_down"].shape[-1]
+            sh_moe = dict(
+                normed=ax.dsl.create_tensor((rows, hidden_size), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"bd_moeo_norm{block_tag}"),
+                shared_gate=ax.dsl.create_tensor((rows, 1), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"bd_moeo_sg{block_tag}"),
+                router=ax.dsl.create_tensor((rows, num_exp), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"bd_moeo_rt{block_tag}"),
+                token_map=ax.dsl.create_tensor((rows, num_exp), ax.uint8, ax.MemoryType.SHARED_OCM, name=f"bd_moeo_tm{block_tag}"),
+                weight_map=ax.dsl.create_tensor((rows, num_exp), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"bd_moeo_wm{block_tag}"),
+                activation=ax.dsl.create_tensor((rows, moe_inter), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"bd_moeo_act{block_tag}"),
+                reduce_buf=ax.dsl.create_tensor((cores, rows, hidden_size), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"bd_moeo_red{block_tag}"),
+            )
         for phase, stage in enumerate(stages):
             (kv, attn, mlp), layer_banks = block_layer(stage, block, input_banks)
             if phase < 3:
@@ -684,6 +920,8 @@ def batch_decode_qwen36_blocks(
                     slot_blocks=blocks,
                     output=output.reshape(1, rows, hidden_size),
                     residual_out=output.reshape(1, rows, hidden_size),
+                    shared_pre=sh_attn_pre,
+                    shared_normed=sh_attn_v,
                 )
             else:
                 kv_use = kv_override if kv_override is not None else kv
@@ -701,30 +939,66 @@ def batch_decode_qwen36_blocks(
                     banks=layer_banks,
                     mrope_section=mrope_section,
                     block_tag=block_tag,
+                    paged_kv_caches=kv_switch_list,
+                    block_index=block,
+                    shared_pre=sh_attn_pre,
+                    shared_q=sh_attn_v,
                 )
             axd.pub(output)
             axd.sub(output)
 
-            mlp_fused = dict(mlp)
-            mlp_fused.setdefault("w_up", mlp["w_gate"])
-            mlp_fused.setdefault("w_scale_up", mlp["w_scale_gate"])
-            mlp_fused.setdefault("w_scale2_up", mlp["w_scale2_gate"])
-            moe_experts(
-                output,
-                output_ax=x,
-                top_k=8,
-                num_experts=mlp["w_route"].shape[0],
-                norm_topk_prob=True,
-                fused_gate_up=True,
-                add_residual=True,
-                valid_tokens=request_count,
-                banks=layer_banks,
-                **mlp_fused,
-            )
+            if os.environ.get("AXDSL_MOE_OPT", "1") != "0":
+                _moe_verify_opt(
+                    output,
+                    output_ax=x,
+                    top_k=8,
+                    num_experts=mlp["w_route"].shape[0],
+                    norm_topk_prob=True,
+                    add_residual=True,
+                    valid_tokens=request_count,
+                    banks=layer_banks,
+                    shared_bufs=sh_moe,
+                    **mlp,
+                )
+            else:
+                mlp_fused = dict(mlp)
+                mlp_fused.setdefault("w_up", mlp["w_gate"])
+                mlp_fused.setdefault("w_scale_up", mlp["w_scale_gate"])
+                mlp_fused.setdefault("w_scale2_up", mlp["w_scale2_gate"])
+                moe_experts(
+                    output,
+                    output_ax=x,
+                    top_k=8,
+                    num_experts=mlp["w_route"].shape[0],
+                    norm_topk_prob=True,
+                    fused_gate_up=True,
+                    add_residual=True,
+                    valid_tokens=request_count,
+                    banks=layer_banks,
+                    **mlp_fused,
+                )
             axd.pub(x)
             axd.sub(x)
 
-    if len(b3_kvs) > 0:
+    compact_b8 = (
+        len(b3_kvs) > 0
+        and os.environ.get("AXDSL_B8_COMPACT_LOOP", "1") != "0"
+        and os.environ.get("AXDSL_B8_ATTN_SLOTPAR", "1") != "0"
+        and rows % cores == 0
+    )
+    if compact_b8:
+        assert len(b3_kvs) == blocks, f"Expected {blocks} split b3_kv tensors, got {len(b3_kvs)}"
+        zero = ax.dsl.zeros((1,), ax.int32)
+        one = ax.dsl.full((1,), ax.int32, 1)
+        stop = ax.dsl.full((1,), ax.int32, blocks)
+        st0 = ax.dsl.zeros((1,), ax.int32)
+
+        def _loop_compact(blk, st):
+            block_body(blk, kv_switch_list=b3_kvs)
+            return (st,)
+
+        ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, stop, one, _loop_compact, st0, unroll_factor=1)
+    elif len(b3_kvs) > 0:
         assert len(b3_kvs) == blocks, f"Expected {blocks} split b3_kv tensors, got {len(b3_kvs)}"
         for bi in range(blocks):
             block_body(ax.dsl.full((1,), ax.int32, bi), kv_override=b3_kvs[bi], block_tag=f"_b{bi}")
