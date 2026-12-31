@@ -2250,8 +2250,9 @@ def _prefill_routed_experts(
     local_input = x[:, hs] if prefetch_input else load_tile(x[:, hs], banks=banks)
     shared_input = ax.dsl.create_tensor((row_tile, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     activated = ax.dsl.create_tensor((row_tile, intermediate), ax.bf16, ax.MemoryType.SHARED_OCM)
+    epoch_tiles = ((row_tile + 63) // 64) * ((hidden_width + 255) // 256)
     epoch = ax.dsl.create_tensor(
-        (cores, ((row_tile + 63) // 64) * ((hidden_width + 255) // 256)),
+        (cores, max(32, epoch_tiles)),
         ax.bf16,
         ax.MemoryType.SHARED_OCM,
     )
@@ -2345,11 +2346,32 @@ def _prefill_routed_experts(
                 r=result[m:m_stop],
             )
         ax.dsl.index_add(result, rows, dim=0, r=total)
-        # Publish a completion value from every physical output tile.
+        # Publish a completion value from every physical output tile and consume
+        # all cores' markers into the sentinel row of total so axnn emits a real
+        # cross-core GSYNC before the next iteration overwrites shared_input/activated.
         completed = [result[m : m + 1, o : o + 1] for m in range(0, row_tile, 64) for o in range(0, hidden_width, 256)]
-        ax.dsl.concat(*completed, dim=1, r=epoch[core : core + 1])
+        ax.dsl.concat(*completed, dim=1, r=epoch[core : core + 1, :epoch_tiles])
         axd.pub(epoch)
         axd.sub(epoch)
+        epoch_zero = ax.dsl.cast(
+            ax.dsl.clip(
+                ax.dsl.sum(
+                    ax.dsl.sum(epoch[:, :epoch_tiles], dim=1, output_dtype=ax.fp32),
+                    dim=0,
+                    keepdim=True,
+                    output_dtype=ax.fp32,
+                ),
+                min=0.0,
+                max=0.0,
+            ),
+            dtype=ax.bf16,
+        ).reshape(1, 1)
+        ax.dsl.add(
+            total[tokens : tokens + 1, :1],
+            epoch_zero,
+            output_dtype=ax.bf16,
+            r=total[tokens : tokens + 1, :1],
+        )
         return (
             indices,
             count,
@@ -2578,6 +2600,7 @@ def _large_prefill_moe(
     ax.dsl.expand(zero_bf16, shape=(1, hidden // cores), r=accumulated[tokens : tokens + 1])
     normed = ax.dsl.create_tensor((row_tile, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     router = ax.dsl.create_tensor((row_tile, experts), ax.bf16, ax.MemoryType.SHARED_OCM)
+    prep_epoch = ax.dsl.create_tensor((cores, 32), ax.bf16, ax.MemoryType.SHARED_OCM)
     if shared_expert_gate is not None:
         activation = ax.dsl.create_tensor((row_tile, intermediate), ax.bf16, ax.MemoryType.SHARED_OCM)
         shared_gate = ax.dsl.create_tensor((row_tile, 1), ax.bf16, ax.MemoryType.SHARED_OCM)
@@ -2722,8 +2745,35 @@ def _large_prefill_moe(
             )
         scatter_rows(result, rows, dim=0, r=total, banks=banks)
         # Both input and shared-expert scratch are reused by the next tile.
-        axd.pub(normed)
-        axd.sub(normed)
+        # Publish completion markers and consume all cores' markers into the
+        # carried sentinel row so axnn emits a real cross-core GSYNC.
+        ax.dsl.concat(
+            result[-1:, -1:],
+            values[-1:, -1:],
+            dim=1,
+            r=prep_epoch[core : core + 1, :2],
+        )
+        axd.pub(prep_epoch)
+        axd.sub(prep_epoch)
+        prep_zero = ax.dsl.cast(
+            ax.dsl.clip(
+                ax.dsl.sum(
+                    ax.dsl.sum(prep_epoch[:, :2], dim=1, output_dtype=ax.fp32),
+                    dim=0,
+                    keepdim=True,
+                    output_dtype=ax.fp32,
+                ),
+                min=0.0,
+                max=0.0,
+            ),
+            dtype=ax.bf16,
+        ).reshape(1, 1)
+        ax.dsl.add(
+            total[tokens : tokens + 1, :1],
+            prep_zero,
+            output_dtype=ax.bf16,
+            r=total[tokens : tokens + 1, :1],
+        )
         return loop_map, loop_weights, total, normalized_input, router_weight, router_scale, *shared_operands
 
     prepared = prepare_tile(

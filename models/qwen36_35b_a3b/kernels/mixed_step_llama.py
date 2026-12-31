@@ -254,7 +254,7 @@ def flash_attn_mixed_fp8(
     def req_body(req_idx, attn_buf, l_one, l_lut, l_qo, l_ip, l_vlen, l_q, l_k, l_v, l_g, l_idx):
         seg_start = ax.dsl.index_select(l_qo, req_idx, dim=0)
         seg_end = ax.dsl.index_select(l_qo, ax.dsl.add(req_idx, l_one, output_dtype=ax.int32), dim=0)
-        seg_len = ax.dsl.sub(seg_end, seg_start, output_dtype=ax.int32)
+        seg_len = ax.dsl.clip(ax.dsl.sub(seg_end, seg_start, output_dtype=ax.int32), min=0, max=chunk)
         page_first = ax.dsl.index_select(l_ip, req_idx, dim=0)
         page_end = ax.dsl.index_select(l_ip, ax.dsl.add(req_idx, l_one, output_dtype=ax.int32), dim=0)
         history = ax.dsl.sub(page_end, page_first, output_dtype=ax.int32)
@@ -408,10 +408,6 @@ def mixed_step_qwen36_t256_blocks(
         else:
             stages.append((kv, attn, mlp))
 
-    tap_slots_ocm = ax.dsl.load(dflash_tap_slot)
-    four = ax.dsl.full((1,), ax.int32, 4)
-    zero = ax.dsl.zeros((1,), ax.int32)
-
     if block_index is not None and paged_kv_cache is not None:
         run_blocks = [(ax.dsl.load(block_index), paged_kv_cache)]
     else:
@@ -428,7 +424,7 @@ def mixed_step_qwen36_t256_blocks(
                     x.reshape(1, rows, hidden_size),
                     residual_out=output.reshape(1, rows, hidden_size),
                     qo_indptr=qo_indptr, request_count=request_count, mamba_slots=mamba_slots,
-                    query_offset=zero, stage=stage, block_index=block, input_banks=input_banks, slot_blocks=blocks,
+                    query_offset=ax.dsl.zeros((1,), ax.int32), stage=stage, block_index=block, input_banks=input_banks, slot_blocks=blocks,
                 )
             else:
                 flash_attn_mixed_fp8(
@@ -460,13 +456,36 @@ def mixed_step_qwen36_t256_blocks(
             axd.pub(x)
             axd.sub(x)
 
-            hidden_shard = ax.dsl.load(x[:, owned])
-            il = ax.dsl.add(ax.dsl.mul(block, four), ax.dsl.full((1,), ax.int32, phase))
-            slot = ax.dsl.index_select(tap_slots_ocm, il, dim=0)
-            ax.dsl.select_scatter(
-                hidden_shard.reshape(1, rows, width),
-                slot, dim=0, r=dflash_taps[:, :, owned],
+            # Keep tap scalars local to the top-level post-MoE region so they are never live
+            # across gdn_mixed / flash_attn / moe_experts control flow (avoiding conditional ddr_swap).
+            blk_cur = ax.dsl.load(block_index) if (block_index is not None and paged_kv_cache is not None) else block
+            il = ax.dsl.add(
+                ax.dsl.mul(blk_cur, ax.dsl.full((1,), ax.int32, 4), output_dtype=ax.int32),
+                ax.dsl.full((1,), ax.int32, phase),
+                output_dtype=ax.int32,
             )
+            slot = ax.dsl.index_select(ax.dsl.load(dflash_tap_slot), il, dim=0)
+            tap_zero = ax.dsl.zeros((1,), ax.int32)
+            tap_one = ax.dsl.full((1,), ax.int32, 1)
+            tap_limit = ax.dsl.full((1,), ax.int32, dflash_taps.shape[0] - 1)
+            ge_zero = ax.dsl.minimum(ax.dsl.maximum(ax.dsl.add(slot, tap_one, output_dtype=ax.int32), tap_zero), tap_one)
+            lt_limit = ax.dsl.minimum(ax.dsl.maximum(ax.dsl.sub(tap_limit, slot, output_dtype=ax.int32), tap_zero), tap_one)
+            is_tap = ax.dsl.mul(ge_zero, lt_limit, output_dtype=ax.int32)
+
+            def _write_dflash_tap(_cond, _slot, _x, _taps):
+                shard = ax.dsl.load(_x[:, owned])
+                safe_slot = ax.dsl.clip(_slot, min=0, max=dflash_taps.shape[0] - 2)
+                ax.dsl.dynamic_st(
+                    shard.reshape(1, rows, width),
+                    ax.dsl.zeros((1,), ax.int32),
+                    safe_slot,
+                    ax.dsl.full((1,), ax.int32, 1),
+                    dim=(0,),
+                    r=_taps[:, :, owned],
+                )
+                return (_taps,)
+
+            ax.dsl.if_op(is_tap, None, _write_dflash_tap, None, is_tap, slot, x, dflash_taps)
 
     ax.dsl.move(x[:, owned], r=output[:, owned])
     axd.pub(output)

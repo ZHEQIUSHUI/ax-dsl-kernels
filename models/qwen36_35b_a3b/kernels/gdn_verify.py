@@ -123,6 +123,214 @@ def is_mxfp4_weight(weight, scale) -> bool:
     return dtype in (ax.nvfp4, ax.mxfp4)
 
 
+def fmr16_enabled() -> bool:
+    return os.environ.get("AXDSL_FMR16_NORM", "1") != "0"
+
+
+def sum_sq_last_fmr16(x):
+    """Compute sum(x^2, dim=-1, keepdim=True) in FP32 via 16-lane non-innermost FMR."""
+    width = x.shape[-1]
+    if fmr16_enabled() and width % 16 == 0 and width > 16:
+        xm = x.reshape(*x.shape[:-1], width // 16, 16)
+        sq = ax.dsl.mul(xm, xm, output_dtype=ax.fp32)
+        p16 = ax.dsl.sum(sq, dim=-2, keepdim=False, output_dtype=ax.fp32)
+        return ax.dsl.sum(p16, dim=-1, keepdim=True, output_dtype=ax.fp32)
+    return ax.dsl.sum(ax.dsl.mul(x, x, output_dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32)
+
+
+def dot_last_fmr16(x, y):
+    """Compute sum(x * y, dim=-1, keepdim=True) in FP32 via 16-lane non-innermost FMR."""
+    width = x.shape[-1]
+    if fmr16_enabled() and width % 16 == 0 and width > 16:
+        xm = x.reshape(*x.shape[:-1], width // 16, 16)
+        ym = y.reshape(*y.shape[:-1], width // 16, 16)
+        prod = ax.dsl.mul(xm, ym, output_dtype=ax.fp32)
+        p16 = ax.dsl.sum(prod, dim=-2, keepdim=False, output_dtype=ax.fp32)
+        return ax.dsl.sum(p16, dim=-1, keepdim=True, output_dtype=ax.fp32)
+    return ax.dsl.sum(ax.dsl.mul(x, y, output_dtype=ax.fp32), dim=-1, keepdim=True, output_dtype=ax.fp32)
+
+
+def rmsnorm_sqrt_fmr16(x, eps=1e-6, r=None):
+    """Compute RMS denominator sqrt(mean(x^2) + eps) in FP32 using 16-lane FMR."""
+    if not fmr16_enabled():
+        return rmsnorm_sqrt(x, eps=eps, r=r)
+    width = x.shape[-1]
+    sq = sum_sq_last_fmr16(x)
+    mean_sq = ax.dsl.mul(sq, ax.dsl.full((1,), ax.fp32, 1.0 / float(width)), output_dtype=ax.fp32)
+    return ax.dsl.sqrt(
+        ax.dsl.add(mean_sq, ax.dsl.full((1,), ax.fp32, eps), output_dtype=ax.fp32),
+        output_dtype=ax.fp32,
+        r=r,
+    )
+
+
+def rmsnorm_fmr16(x, weight, eps=1e-6, output_dtype=None, r=None):
+    """RMSNorm along last dim in FP32 accelerated with 16-lane non-innermost FMR."""
+    out_dt = x.dtype if output_dtype is None else output_dtype
+    if not fmr16_enabled():
+        return rmsnorm(x, weight, eps=eps, output_dtype=out_dt, r=r)
+    width = x.shape[-1]
+    sq = sum_sq_last_fmr16(x)
+    mean_sq = ax.dsl.mul(sq, ax.dsl.full((1,), ax.fp32, 1.0 / float(width)), output_dtype=ax.fp32)
+    inv = ax.dsl.reciprocal(
+        ax.dsl.sqrt(ax.dsl.add(mean_sq, ax.dsl.full((1,), ax.fp32, eps), output_dtype=ax.fp32), output_dtype=ax.fp32),
+        output_dtype=ax.fp32,
+    )
+    return ax.dsl.mul(ax.dsl.mul(x, inv, output_dtype=ax.fp32), weight, output_dtype=out_dt, r=r)
+
+
+def l2norm_lastdim_fmr16(x, eps=1e-6, scale=1.0, output_dtype=None):
+    """L2Norm along last dim in FP32 accelerated with 16-lane FMR + optional fused scalar scale."""
+    out_dt = x.dtype if output_dtype is None else output_dtype
+    sq = sum_sq_last_fmr16(x)
+    denom = ax.dsl.sqrt(
+        ax.dsl.add(sq, ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=eps), output_dtype=ax.fp32),
+        output_dtype=ax.fp32,
+    )
+    if fmr16_enabled():
+        inv = ax.dsl.reciprocal(denom, output_dtype=ax.fp32)
+        if scale != 1.0:
+            inv = ax.dsl.mul(inv, ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=scale), output_dtype=ax.fp32)
+        return ax.dsl.mul(x, inv, output_dtype=out_dt)
+    normed = ax.dsl.div(x, denom, output_dtype=out_dt)
+    if scale != 1.0:
+        normed = ax.dsl.mul(normed, ax.dsl.full(shape=(1,), dtype=ax.fp32, fill_value=scale), output_dtype=out_dt)
+    return normed
+
+
+def small_matmul_fp32_fmr(a, b):
+    """Exact small FP32 batched matmul on TENG via non-innermost dim=-2 FMR (zero DAU transpose)."""
+    prods = ax.dsl.mul(
+        a.reshape(a.shape[0], a.shape[1], a.shape[2], 1),
+        b.reshape(b.shape[0], 1, b.shape[1], b.shape[2]),
+        output_dtype=ax.fp32,
+    )
+    return ax.dsl.sum(prods, dim=-2, output_dtype=ax.fp32)
+
+
+def inverse_unit_lower_fp32(neg_lower):
+    """Exact pure-FP32 (I - neg_lower)^(-1) for strictly lower-triangular 4x4 or 8x8 via TENG FMR."""
+    batches, size, _ = neg_lower.shape
+    eye4 = ax.dsl.from_numpy(np.eye(4, dtype=np.float32).reshape(1, 4, 4))
+    if size == 4:
+        n2 = small_matmul_fp32_fmr(neg_lower, neg_lower)
+        p1 = ax.dsl.add(neg_lower, eye4, output_dtype=ax.fp32)
+        p2 = ax.dsl.add(n2, eye4, output_dtype=ax.fp32)
+        return small_matmul_fp32_fmr(p1, p2)
+    half = size // 2
+    diag = ax.dsl.concat(neg_lower[:, :half, :half], neg_lower[:, half:, half:], dim=0)
+    inv_d = inverse_unit_lower_fp32(diag)
+    top = inv_d[:batches]
+    bottom = inv_d[batches:]
+    off = neg_lower[:, half:, :half]
+    prod = small_matmul_fp32_fmr(off, top)
+    lower = small_matmul_fp32_fmr(bottom, prod)
+    zero_blk = ax.dsl.zeros((batches, half, half), ax.fp32)
+    row0 = ax.dsl.concat(top, zero_blk, dim=-1)
+    row1 = ax.dsl.concat(lower, bottom, dim=-1)
+    return ax.dsl.concat(row0, row1, dim=1)
+
+
+def gdn_direct_step_fp32(q_scaled, k, v, g, beta, state, output_dtype):
+    """Direct-State Pure-FP32 GDN step: single state BF16 cast + single [H, 2, K]@[H, K, V] matmul."""
+    exp_g = ax.dsl.exp(g, output_dtype=ax.fp32)
+    st_bf16 = ax.dsl.cast(state, dtype=ax.bf16)
+    kq = ax.dsl.concat(k, q_scaled, dim=1)
+    kq_s = ax.dsl.matmul(kq, st_bf16, output_dtype=ax.fp32)
+    pred = ax.dsl.mul(kq_s[:, 0:1, :], exp_g, output_dtype=ax.fp32)
+    err = ax.dsl.mul(
+        ax.dsl.sub(ax.dsl.cast(v, dtype=ax.fp32), pred, output_dtype=ax.fp32),
+        beta,
+        output_dtype=ax.fp32,
+    )
+    qk = dot_last_fmr16(q_scaled, k)
+    out = ax.dsl.add(
+        ax.dsl.mul(kq_s[:, 1:2, :], exp_g, output_dtype=ax.fp32),
+        ax.dsl.mul(qk, err, output_dtype=ax.fp32),
+        output_dtype=output_dtype,
+    )
+    state_dec = ax.dsl.mul(exp_g, state, output_dtype=ax.fp32)
+    next_st = ax.dsl.add(
+        state_dec,
+        ax.dsl.mul(k.reshape(k.shape[0], k.shape[-1], 1), err, output_dtype=ax.fp32),
+        output_dtype=ax.fp32,
+    )
+    return out, next_st
+
+
+def gdn_oproj_contig_nvfp4(
+    normed_local,
+    w_o,
+    w_o_scale,
+    w_o_scale2,
+    pre_attn,
+    output,
+    residual_out,
+    slice_value,
+    core_id,
+    core_num,
+    banks=None,
+    tag="gdno",
+    normed_sh=None,
+):
+    """Contiguous full-IC NVFP4 GDN o_proj + residual store (1 barrier vs 5 in NMC rotation!)."""
+    if not is_nvfp4_weight(w_o) or w_o_scale is None:
+        store_row_parallel_o_proj_residual_nmc(
+            normed_local,
+            w_o,
+            w_o_scale,
+            w_o_scale2,
+            pre_attn,
+            output,
+            residual_out,
+            slice_value,
+            core_id,
+            core_num,
+            name_prefix=tag,
+            ic_tile=512 if is_nvfp4_weight(w_o) else None,
+            banks=banks,
+        )
+        return
+    batch, seq_len, hidden = pre_attn.shape
+    rows = batch * seq_len
+    local_v = normed_local.shape[-1]
+    total_v = local_v * core_num
+    hidden_per_core = hidden // core_num
+    owned_h = slice(core_id * hidden_per_core, (core_id + 1) * hidden_per_core)
+
+    if normed_sh is None:
+        normed_sh = ax.dsl.create_tensor((rows, total_v), pre_attn.dtype, ax.MemoryType.SHARED_OCM, name=f"{tag}_nsh")
+    ax.dsl.move(normed_local.reshape(rows, local_v), r=normed_sh[:, slice_value])
+    axd.pub(normed_sh)
+    s2 = None if w_o_scale2 is None else load_tile(w_o_scale2, banks=banks)
+    axd.sub(normed_sh)
+
+    o_loc = ax.dsl.create_tensor((rows, hidden_per_core), output.dtype, name=f"{tag}_oloc")
+    oc_tile = 256
+    for off in range(0, hidden_per_core, oc_tile):
+        t_oc = min(oc_tile, hidden_per_core - off)
+        g_sl = slice(core_id * hidden_per_core + off, core_id * hidden_per_core + off + t_oc)
+        wt = load_tile(w_o[g_sl, :], banks=banks)
+        st = load_tile(w_o_scale[g_sl, :], banks=banks)
+        ax.dsl.matmul(
+            normed_sh,
+            wt,
+            w_scale=st,
+            w_scale2=s2,
+            transposed=True,
+            output_dtype=output.dtype,
+            r=o_loc[:, off : off + t_oc],
+        )
+    res_out = ax.dsl.add(
+        pre_attn[:, :, owned_h].reshape(rows, hidden_per_core), o_loc, output_dtype=output.dtype
+    )
+    res_3d = res_out.reshape(batch, seq_len, hidden_per_core)
+    if residual_out is not None and residual_out.memory_type == ax.MemoryType.DDR:
+        store_tile(res_3d, r=residual_out[:, :, owned_h], banks=banks)
+    if output is not None and output != residual_out:
+        store_tile(res_3d, r=output[:, :, owned_h], banks=banks)
+
+
 def prepare_projection_folded_rmsnorm(pre_attn, input_norm_weight, eps, banks=None):
     """Prepare the scaled input and reciprocal RMS denominator shared by projections.
 
@@ -133,7 +341,7 @@ def prepare_projection_folded_rmsnorm(pre_attn, input_norm_weight, eps, banks=No
     input_scale = load_tile(input_norm_weight, banks=banks).reshape(1, 1, hidden)
     # mul: pre_attn [B,T,H] BF16 * input_scale [1,1,H] BF16 -> [B,T,H] BF16.
     x_scaled = ax.dsl.mul(pre_attn, input_scale, output_dtype=pre_attn.dtype)
-    x_sqrt = rmsnorm_sqrt(pre_attn, eps=eps)
+    x_sqrt = rmsnorm_sqrt_fmr16(pre_attn, eps=eps)
     # reciprocal: RMS denominator [B,T,1] FP32 -> [B,T,1] FP32.
     return x_scaled, ax.dsl.reciprocal(x_sqrt, output_dtype=ax.fp32)
 
@@ -353,7 +561,7 @@ def balanced_aligned_tile_slices(length, max_tile, alignment):
     return slices
 
 
-def load_pre_attention_residual(x, residual_in, core_id, core_num, name, token_indices=None, banks=None):
+def load_pre_attention_residual(x, residual_in, core_id, core_num, name, token_indices=None, banks=None, shared_pre=None):
     """Assemble shared [1,S,H] BF16 input from disjoint hidden shards."""
     if x.memory_type != ax.MemoryType.DDR and residual_in is None and token_indices is None:
         # The fused producer already published the complete shared activation.
@@ -363,7 +571,11 @@ def load_pre_attention_residual(x, residual_in, core_id, core_num, name, token_i
     hidden_per_core = hidden // core_num
     hidden_slice = slice(core_id * hidden_per_core, (core_id + 1) * hidden_per_core)
     memory_type = ax.MemoryType.SHARED_OCM
-    pre_attn = ax.dsl.create_tensor((batch, seq_len, hidden), x.dtype, memory_type, name=name)
+    pre_attn = (
+        shared_pre
+        if shared_pre is not None
+        else ax.dsl.create_tensor((batch, seq_len, hidden), x.dtype, memory_type, name=name)
+    )
     destination = pre_attn[:, :, hidden_slice]
 
     if token_indices is None:
@@ -1054,7 +1266,9 @@ def load_shared_gate_parameters(a_log, dt_bias, core_id, banks=None):
 
 
 def l2norm_lastdim(x, eps=1e-6):
-    """Record the GDN direct-divide L2Norm formulation."""
+    """Record the GDN L2Norm formulation (16-lane FMR when AXDSL_FMR16_NORM=1)."""
+    if fmr16_enabled():
+        return l2norm_lastdim_fmr16(x, eps=eps)
     # mul: x x.shape/x.dtype, x x.shape/x.dtype -> x.shape/FP32.
     x_square = ax.dsl.mul(x, x, output_dtype=ax.fp32)
     # sum: x_square x.shape/FP32 -> reduce(x.shape, axis=-1, keepdim=True)/FP32.

@@ -595,20 +595,19 @@ def _verify_routed_experts_ep4(
     one = ax.dsl.full((1,), ax.int32, fill_value=1)
     two = ax.dsl.full((1,), ax.int32, fill_value=2)
     four = ax.dsl.full((1,), ax.int32, fill_value=4)
-    four_f32 = ax.dsl.full((1,), ax.fp32, fill_value=4.0)
-    two_f32 = ax.dsl.full((1,), ax.fp32, fill_value=2.0)
     core_const = ax.dsl.full((1,), ax.int32, fill_value=core)
 
     counts = ax.dsl.sum(token_map, dim=0, output_dtype=ax.int32)
     weight_map_et = ax.dsl.transpose(weight_map, perm=(1, 0))
     active_ids, active_count = ax.dsl.nonzero(counts)
     active_i32 = ax.dsl.add(active_count, zero, output_dtype=ax.int32)
-    last_valid = ax.dsl.sub(active_i32, one, output_dtype=ax.int32)
+    has_active = ax.dsl.clip(active_i32, min=0, max=1)
+    last_valid = ax.dsl.maximum(ax.dsl.sub(active_i32, one, output_dtype=ax.int32), zero)
     n_waves = ax.dsl.cast(
         ax.dsl.floor(
-            ax.dsl.div(
+            ax.dsl.mul(
                 ax.dsl.add(active_count, ax.dsl.full((1,), ax.fp32, fill_value=3.0), output_dtype=ax.fp32),
-                four_f32,
+                ax.dsl.full((1,), ax.fp32, fill_value=0.25),
                 output_dtype=ax.fp32,
             )
         ),
@@ -684,43 +683,68 @@ def _verify_routed_experts_ep4(
         dout = ax.dsl.mul(dout, w_row, output_dtype=ax.bf16)
         return ax.dsl.add(acc, dout, output_dtype=ax.fp32)
 
-    gw_a = ax.dsl.create_tensor((intermediate, hidden), w_gate.dtype)
-    gs_a = ax.dsl.create_tensor((intermediate, w_scale_gate.shape[-1]), w_scale_gate.dtype)
-    gw_b = ax.dsl.create_tensor((intermediate, hidden), w_gate.dtype)
-    gs_b = ax.dsl.create_tensor((intermediate, w_scale_gate.shape[-1]), w_scale_gate.dtype)
+    def _run_all_waves(_, acc):
+        gw_a = ax.dsl.create_tensor((intermediate, hidden), w_gate.dtype)
+        gs_a = ax.dsl.create_tensor((intermediate, w_scale_gate.shape[-1]), w_scale_gate.dtype)
+        gw_b = ax.dsl.create_tensor((intermediate, hidden), w_gate.dtype)
+        gs_b = ax.dsl.create_tensor((intermediate, w_scale_gate.shape[-1]), w_scale_gate.dtype)
 
-    load_gate_for_wave(zero, gw_a, gs_a)
-    load_gate_for_wave(one, gw_b, gs_b)
-    local_acc = run_wave(zero, local_acc, gw_a, gs_a, None, None, None)
+        load_gate_for_wave(zero, gw_a, gs_a)
+        load_gate_for_wave(one, gw_b, gs_b)
+        acc = run_wave(zero, acc, gw_a, gs_a, None, None, None)
 
-    pairs = ax.dsl.cast(
-        ax.dsl.floor(
-            ax.dsl.div(ax.dsl.cast(ax.dsl.sub(n_waves, two, output_dtype=ax.int32), dtype=ax.fp32), two_f32, output_dtype=ax.fp32)
-        ),
-        dtype=ax.int32,
+        pairs = ax.dsl.maximum(
+            ax.dsl.cast(
+                ax.dsl.floor(
+                    ax.dsl.mul(
+                        ax.dsl.cast(ax.dsl.sub(n_waves, two, output_dtype=ax.int32), dtype=ax.fp32),
+                        ax.dsl.full((1,), ax.fp32, fill_value=0.5),
+                        output_dtype=ax.fp32,
+                    )
+                ),
+                dtype=ax.int32,
+            ),
+            zero,
+        )
+
+        def pair_body(p, acc_p, ga, sa, gb, sb):
+            w1 = ax.dsl.add(ax.dsl.mul(p, two, output_dtype=ax.int32), one, output_dtype=ax.int32)
+            w2 = ax.dsl.add(w1, one, output_dtype=ax.int32)
+            w3 = ax.dsl.add(w2, one, output_dtype=ax.int32)
+            acc_p = run_wave(w1, acc_p, gb, sb, w2, ga, sa)
+            acc_p = run_wave(w2, acc_p, ga, sa, w3, gb, sb)
+            return (acc_p, ga, sa, gb, sb)
+
+        acc, gw_a, gs_a, gw_b, gs_b = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero, pairs, one, pair_body, acc, gw_a, gs_a, gw_b, gs_b, unroll_factor=1
+        )
+
+        w_rem = ax.dsl.add(ax.dsl.mul(pairs, two, output_dtype=ax.int32), one, output_dtype=ax.int32)
+        has_rem = ax.dsl.clip(ax.dsl.sub(n_waves, one, output_dtype=ax.int32), min=0, max=1)
+        has_two = ax.dsl.clip(
+            ax.dsl.sub(ax.dsl.sub(n_waves, w_rem, output_dtype=ax.int32), one, output_dtype=ax.int32),
+            min=0,
+            max=1,
+        )
+        w_last = ax.dsl.add(w_rem, one, output_dtype=ax.int32)
+
+        def tail1(_, acc1, ga, sa, gb, sb):
+            acc1 = run_wave(w_rem, acc1, gb, sb, w_last, ga, sa)
+            return (acc1, ga, sa, gb, sb)
+
+        acc, gw_a, gs_a, gw_b, gs_b = ax.dsl.range(
+            ax.dsl.zeros((1,), ax.int32), zero, has_rem, one, tail1, acc, gw_a, gs_a, gw_b, gs_b, unroll_factor=1
+        )
+
+        def tail2(_, acc2):
+            return (run_wave(w_last, acc2, gw_a, gs_a, None, None, None),)
+
+        (acc,) = ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, has_two, one, tail2, acc, unroll_factor=1)
+        return (acc,)
+
+    (local_acc,) = ax.dsl.range(
+        ax.dsl.zeros((1,), ax.int32), zero, has_active, one, _run_all_waves, local_acc, unroll_factor=1
     )
-
-    def pair_body(p, acc, ga, sa, gb, sb):
-        w1 = ax.dsl.add(ax.dsl.mul(p, two, output_dtype=ax.int32), one, output_dtype=ax.int32)
-        w2 = ax.dsl.add(w1, one, output_dtype=ax.int32)
-        w3 = ax.dsl.add(w2, one, output_dtype=ax.int32)
-        acc = run_wave(w1, acc, gb, sb, w2, ga, sa)
-        acc = run_wave(w2, acc, ga, sa, w3, gb, sb)
-        return (acc, ga, sa, gb, sb)
-
-    local_acc, gw_a, gs_a, gw_b, gs_b = ax.dsl.range(
-        ax.dsl.zeros((1,), ax.int32), zero, pairs, one, pair_body, local_acc, gw_a, gs_a, gw_b, gs_b, unroll_factor=1
-    )
-
-    w_rem = ax.dsl.add(ax.dsl.mul(pairs, two, output_dtype=ax.int32), one, output_dtype=ax.int32)
-    has_two = ax.dsl.sub(ax.dsl.sub(n_waves, w_rem, output_dtype=ax.int32), one, output_dtype=ax.int32)
-    w_last = ax.dsl.add(w_rem, one, output_dtype=ax.int32)
-    local_acc = run_wave(w_rem, local_acc, gw_b, gs_b, w_last, gw_a, gs_a)
-
-    def tail2(_, acc):
-        return (run_wave(w_last, acc, gw_a, gs_a, None, None, None),)
-
-    (local_acc,) = ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, has_two, one, tail2, local_acc, unroll_factor=1)
 
     reduce_buf = ax.dsl.create_tensor((cores, tokens, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     ax.dsl.cast(local_acc, dtype=ax.bf16, r=reduce_buf[core : core + 1].reshape(tokens, hidden))
@@ -781,8 +805,10 @@ def _prefill_routed_experts(
     local_input = x[:, hs] if prefetch_input else load_tile(x[:, hs], banks=banks)
     shared_input = ax.dsl.create_tensor((row_tile, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     activated = ax.dsl.create_tensor((row_tile, intermediate), ax.bf16, ax.MemoryType.SHARED_OCM)
+    epoch_tiles = ((row_tile + 63) // 64) * ((hidden_width + 255) // 256)
+    # Pad each core's SHARED_OCM epoch row to >= 64 bytes (32 BF16) so cores never share a 32B line.
     epoch = ax.dsl.create_tensor(
-        (cores, ((row_tile + 63) // 64) * ((hidden_width + 255) // 256)),
+        (cores, max(32, epoch_tiles)),
         ax.bf16,
         ax.MemoryType.SHARED_OCM,
     )
@@ -878,11 +904,32 @@ def _prefill_routed_experts(
             )
         # index_add: result [R,D]/BF16, rows [R]/INT32 -> total [T+1,D]/BF16.
         ax.dsl.index_add(result, rows, dim=0, r=total)
-        # Publish a completion value from every physical output tile.
+        # Publish a completion value from every physical output tile and consume
+        # all cores' markers into the sentinel row of total so axnn emits a real
+        # cross-core GSYNC before the next iteration overwrites shared_input/activated.
         completed = [result[m : m + 1, o : o + 1] for m in range(0, row_tile, 64) for o in range(0, hidden_width, 256)]
-        ax.dsl.concat(*completed, dim=1, r=epoch[core : core + 1])
+        ax.dsl.concat(*completed, dim=1, r=epoch[core : core + 1, :epoch_tiles])
         axd.pub(epoch)
         axd.sub(epoch)
+        epoch_zero = ax.dsl.cast(
+            ax.dsl.clip(
+                ax.dsl.sum(
+                    ax.dsl.sum(epoch[:, :epoch_tiles], dim=1, output_dtype=ax.fp32),
+                    dim=0,
+                    keepdim=True,
+                    output_dtype=ax.fp32,
+                ),
+                min=0.0,
+                max=0.0,
+            ),
+            dtype=ax.bf16,
+        ).reshape(1, 1)
+        ax.dsl.add(
+            total[tokens : tokens + 1, :1],
+            epoch_zero,
+            output_dtype=ax.bf16,
+            r=total[tokens : tokens + 1, :1],
+        )
         return (
             indices,
             count,
@@ -946,7 +993,12 @@ def _prefill_routed_experts(
             prepared=prepared if prefetch_input else None,
         )
         # Only immutable next-expert data is prepared ahead of computation.
-        next_expert = gather_rows(active_ids, expert_index + one, dim=0, banks=banks).reshape(1)
+        next_idx = ax.dsl.minimum(ax.dsl.add(expert_index, one, output_dtype=ax.int32), active_stop)
+        next_expert = ax.dsl.clip(
+            gather_rows(active_ids, next_idx, dim=0, banks=banks).reshape(1),
+            min=0,
+            max=experts - 1,
+        )
         next_routes = load_routes(next_expert)
         next_weights = load_weights(next_expert)
         next_prepared = prepare_tokens(*next_routes, positions) if prefetch_input else ()
@@ -960,12 +1012,15 @@ def _prefill_routed_experts(
     counts = ax.dsl.sum(token_map, dim=1, output_dtype=ax.int32)
     # nonzero: counts [E]/INT32 -> active_ids [E]/INT32, active_count [1]/UINT32.
     active_ids, active_count = ax.dsl.nonzero(counts)
-    # Counts fit in [1,E]. Produce the signed Range bound in the subtraction.
-    # sub: active_count [1]/UINT32, one [1]/INT32 -> active_stop [1]/INT32.
-    active_stop = ax.dsl.sub(active_count, one, output_dtype=ax.int32)
-    # Nonempty tokens with top_k >= 1 always select an expert. Keep routing
-    # and collective pub/sub in this scope instead of an unreachable If.
-    expert = gather_rows(active_ids, zero, dim=0, banks=banks).reshape(1)
+    # Guard active_count == 0 so active_ids[0] / token_map are never read OOB.
+    active_i32 = ax.dsl.add(active_count, zero, output_dtype=ax.int32)
+    has_active = ax.dsl.clip(active_i32, min=0, max=1)
+    active_stop = ax.dsl.maximum(ax.dsl.sub(active_i32, one, output_dtype=ax.int32), zero)
+    expert = ax.dsl.clip(
+        ax.dsl.mul(gather_rows(active_ids, zero, dim=0, banks=banks).reshape(1), has_active, output_dtype=ax.int32),
+        min=0,
+        max=experts - 1,
+    )
     routes = load_routes(expert)
     cached_weights = load_weights(expert)
     prepared = prepare_tokens(*routes, positions) if prefetch_input else ()
@@ -1131,6 +1186,11 @@ def _prefill_moe(
     ax.dsl.expand(zero_bf16, shape=(1, hidden // cores), r=accumulated[tokens : tokens + 1])
     normed = ax.dsl.create_tensor((row_tile, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     router = ax.dsl.create_tensor((row_tile, experts), router_dtype, ax.MemoryType.SHARED_OCM)
+    prep_epoch = (
+        ax.dsl.create_tensor((cores, 32), ax.bf16, ax.MemoryType.SHARED_OCM)
+        if not single_verify_tile
+        else None
+    )
     if shared_expert_gate is not None:
         activation = ax.dsl.create_tensor((row_tile, intermediate), ax.bf16, ax.MemoryType.SHARED_OCM)
         shared_gate = ax.dsl.create_tensor((row_tile, 1), ax.bf16, ax.MemoryType.SHARED_OCM)
@@ -1348,8 +1408,35 @@ def _prefill_moe(
         scatter_rows(result, rows, dim=0, r=total, banks=banks)
         if not single_verify_tile:
             # Both input and shared-expert scratch are reused by the next tile.
-            axd.pub(normed)
-            axd.sub(normed)
+            # Publish completion markers and consume all cores' markers into the
+            # carried sentinel row so axnn emits a real cross-core GSYNC.
+            ax.dsl.concat(
+                result[-1:, -1:],
+                values[-1:, -1:],
+                dim=1,
+                r=prep_epoch[core : core + 1, :2],
+            )
+            axd.pub(prep_epoch)
+            axd.sub(prep_epoch)
+            prep_zero = ax.dsl.cast(
+                ax.dsl.clip(
+                    ax.dsl.sum(
+                        ax.dsl.sum(prep_epoch[:, :2], dim=1, output_dtype=ax.fp32),
+                        dim=0,
+                        keepdim=True,
+                        output_dtype=ax.fp32,
+                    ),
+                    min=0.0,
+                    max=0.0,
+                ),
+                dtype=ax.bf16,
+            ).reshape(1, 1)
+            ax.dsl.add(
+                total[tokens : tokens + 1, :1],
+                prep_zero,
+                output_dtype=ax.bf16,
+                r=total[tokens : tokens + 1, :1],
+            )
         return (
             loop_map,
             loop_weights,
