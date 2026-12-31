@@ -42,7 +42,7 @@ _NPU_ROOT = Path(os.environ.get("NPU_CODEBASE_DIR", str(_REPO_ROOT.parent / "npu
 BASE_DIR = Path(os.environ.get("AX_FUSED_OUT_DIR", str(_REPO_ROOT / "models/deepseek_v4_1_flash/output/neulink_fused_aot")))
 STAGE1_DIR = Path(os.environ.get("AX_FUSED_STAGE_DIR", str(BASE_DIR / "stage")))
 PATCH_AXMODEL_BIN = Path(os.environ.get("AX_PATCH_AXMODEL_BIN", str(STAGE1_DIR / "patch_axmodel")))
-CMODEL_OUT_OF_TREE = Path(os.environ.get("AX_CMODEL_SO", str(STAGE1_DIR / "ax8860_cmodel.so")))
+CMODEL_OUT_OF_TREE = Path(os.environ.get("AX_CMODEL_SO", ""))
 DEFAULT_TMPDIR = Path(os.environ.get("TMPDIR", tempfile.gettempdir()))
 
 for _p in (
@@ -101,10 +101,10 @@ STANDALONE_ROWS = (8, 16, 32, 64, 128, 256, 2048)
 
 
 def patch_cmodel_so() -> None:
-    """Load the out-of-tree multi-chip ax8860_cmodel.so without modifying npu-codebase."""
+    """Load an optional out-of-tree simulator shared library when AX_CMODEL_SO is set."""
     from axnn.backend.ax8860 import helper
 
-    if CMODEL_OUT_OF_TREE.exists():
+    if str(CMODEL_OUT_OF_TREE) and CMODEL_OUT_OF_TREE.is_file():
         helper.cmodel_so = CMODEL_OUT_OF_TREE
         helper.lib = helper.ffi.dlopen(str(CMODEL_OUT_OF_TREE))
 

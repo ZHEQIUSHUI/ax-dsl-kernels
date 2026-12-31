@@ -350,12 +350,6 @@ def compile_worker(role: str, npu_dir: Path, legacy_npu_dir: Path | None,
 
     ax.init(chip_num=1)
 
-    if use_c3_hole and spec.get("c3_hole"):
-        sys.path.insert(0, str(TOOLS_DIR))
-        import c3_guard
-
-        c3_guard.install(enable=True, target=role)
-
     if spec.get("install_mixed"):
         install_mixed()
 
@@ -437,7 +431,6 @@ def run_worker(role: str, args: argparse.Namespace, toolchain: Path | None,
         "--npu-dir", str(args.npu_dir.resolve()),
         "--out-dir", str(args.out_dir.resolve()),
         "--manifest", str(args.manifest.resolve()),
-        "--c3-hole" if args.c3_hole else "--no-c3-hole",
     ]
     if args.legacy_npu_dir is not None:
         cmd += ["--legacy-npu-dir", str(args.legacy_npu_dir.resolve())]
@@ -565,8 +558,6 @@ def main() -> int:
                     help="npu-codebase checkout at 7913a059 for vit")
     ap.add_argument("--python", default=None,
                     help="Python 3.12 interpreter for all toolchains (release used 3.12.15)")
-    ap.add_argument("--c3-hole", action=argparse.BooleanOptionalAction, default=True,
-                    help="Apply the Core 3 [0x210000,0x211000) OCM guard hole (default: yes)")
     ap.add_argument("--summary-json", type=Path, default=None)
     ap.add_argument("--worker-role", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -577,7 +568,7 @@ def main() -> int:
             raise RuntimeError("vit is not compiled by the text-kernel worker")
         result = compile_worker(role, args.npu_dir.resolve(), args.legacy_npu_dir,
                                 args.out_dir.resolve(), args.manifest.resolve(),
-                                args.c3_hole)
+                                False)
         print("RESULT_JSON " + json.dumps(result), flush=True)
         return 0
 

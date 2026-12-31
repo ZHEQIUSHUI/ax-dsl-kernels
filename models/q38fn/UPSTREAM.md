@@ -12,21 +12,8 @@
   that were modified in the release working tree copied verbatim
   (`layered_gdn.py`, `layered_split.py`, `model.py`, `verify.py`).
 - **Compiler / Python**: all published text kernels were built with Python
-  `3.12.15`.  The producer strings in the `.axmodel` files identify four
-  toolchain commits:
-  - `6f539383-dirty` for `dec_loop48_256k`, `head`, `dec_head`;
-  - `93a62412` for `ple`, `pre_moe_256/1024/2048`, `pre_qsa_256k`;
-  - `2daa91b3` for `pre_gdn`;
-  - `7913a059` for `vit`.
-- The `6f539383-dirty` tree differs from `6f539383b0` only by the env-gated
-  `AX8860_NO_INTER_CHUNK_PREFETCH` knob in
-  `axnn/axnn/backend/ax8860/eu_chunk_generator.py` (default behaviour is
-  unchanged).  The patch is preserved in
-  `toolchain/6f539383-dirty-eu_chunk_generator.patch`.
-- Native compiler artifacts (`axnn/axnn/dsl/libax_dsl.so` and
-  `axnn/axnn/backend/ax8860/ax8860_cmodel.so`) are not tracked in the
-  npu-codebase git tree.  See `toolchain/README.md` for the exact hashes and
-  how to seed a clean worktree.
+  `3.12.15` and the matching Pulsar2 / AXDSL toolchain release.  See
+  `toolchain/README.md` for the environment layout expected by `build_q38fn.py`.
 
 ## Applying the overlay
 
