@@ -25,7 +25,7 @@ import numpy as np
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
 
-_DF2_KDIR = str(__import__("pathlib").Path(__file__).resolve().parents[2] / "dflash2" / "kernels")
+_DF2_KDIR = str(__import__("pathlib").Path(__file__).resolve().parent)
 if _DF2_KDIR not in sys.path:
     sys.path.insert(0, _DF2_KDIR)
 
@@ -71,6 +71,7 @@ from q38fn_verify8_ops import (
     apply_partial_rope_neox,
     capture_hc_mean_tap,
     hc_read_bp_nvfp4,
+    hc_read_bp_nvfp4_prefetch,
     hc_write_bp,
     l2norm_lastdim,
     ld_dyn0,
@@ -227,6 +228,7 @@ def gdn_8x4_layer(
     w_o, w_o_s, w_o_s2,
     core,
     tag,
+    prefetched=None,
 ):
     """Shared NVFP4 QKVZ/ab/W_o across 32 rows + per-slot FP32 delta-replay & 4-step WY GDN."""
     rows = ROWS_8X4
@@ -237,10 +239,13 @@ def gdn_8x4_layer(
     ck_sl = slice(GDN_Q_WIDTH + core * 512, GDN_Q_WIDTH + (core + 1) * 512)
     cv_sl = slice(2 * GDN_Q_WIDTH + core * 1536, 2 * GDN_Q_WIDTH + (core + 1) * 1536)
 
-    # 1) Shared NVFP4 Projections across ALL 32 rows ONCE with DMA prefetch overlap
-    wv_c = ld_dyn0(w_v[:, v_sl, :], gdn_idx)
-    wvs_c = ld_dyn0(w_v_s[:, v_sl, :], gdn_idx)
-    wvs2 = ld_dyn0(w_v_s2, gdn_idx)
+    # 1) Shared NVFP4 Projections across ALL 32 rows ONCE (consume red2_sh prefetched w_v!)
+    if prefetched is not None:
+        wv_c, wvs_c, wvs2 = prefetched
+    else:
+        wv_c = ld_dyn0(w_v[:, v_sl, :], gdn_idx)
+        wvs_c = ld_dyn0(w_v_s[:, v_sl, :], gdn_idx)
+        wvs2 = ld_dyn0(w_v_s2, gdn_idx)
     wz_c = ld_dyn0(w_z[:, v_sl, :], gdn_idx)
     wzs_c = ld_dyn0(w_z_s[:, v_sl, :], gdn_idx)
     wzs2 = ld_dyn0(w_z_s2, gdn_idx)
@@ -490,6 +495,7 @@ def qsa_8x4_layer(
     q_norm, k_norm, index_q_norm, index_k_norm,
     core,
     tag,
+    prefetched=None,
 ):
     """Slot-Parallel QSA for Verify 8x4: Core c owns slots {c, c+4} across ALL 24 Q heads (12/KV head)."""
     rows = ROWS_8X4
@@ -513,25 +519,26 @@ def qsa_8x4_layer(
     quarter_f = ax.dsl.full((1,), ax.fp32, 0.25)
     neg_inf = ax.dsl.full((1,), ax.fp32, MASK_NEG_INF)
     scale_f = ax.dsl.full((1,), ax.fp32, QSA_D ** -0.5)
-    idx_scale = ax.dsl.full((1,), ax.fp32, QSA_IDX_D ** -0.5)
     thresh_f = ax.dsl.full((1,), ax.fp32, 1.0e20)
     layer_page_off = ax.dsl.mul(qsa_idx, ppl_i, output_dtype=ax.int32)
 
     q_cos_3d = q_cos.reshape(rows, 1, QSA_ROTARY // 2)
     q_sin_3d = q_sin.reshape(rows, 1, QSA_ROTARY // 2)
 
-    s2_vec = ld_dyn0(qsa_scales2, qsa_idx)
+    # 1) Shared Q + Gate projection across ALL 32 rows ONCE (consume red2_sh prefetched wq0+wq1!)
+    sl0 = slice(core * 3072, core * 3072 + 1024)
+    sl1 = slice(core * 3072 + 1024, core * 3072 + 2048)
+    sl2 = slice(core * 3072 + 2048, core * 3072 + 3072)
+    if prefetched is not None:
+        s2_vec, wq0, wqs0, wq1, wqs1 = prefetched
+    else:
+        s2_vec = ld_dyn0(qsa_scales2, qsa_idx)
+        wq0, wqs0 = ld_dyn0(w_q[:, sl0, :], qsa_idx), ld_dyn0(w_q_s[:, sl0, :], qsa_idx)
+        wq1, wqs1 = ld_dyn0(w_q[:, sl1, :], qsa_idx), ld_dyn0(w_q_s[:, sl1, :], qsa_idx)
     s2_q = s2_vec[8:9]
     s2_k = s2_vec[9:10]
     s2_v = s2_vec[10:11]
     s2_o = s2_vec[11:12]
-
-    # 1) Shared Q + Gate projection across ALL 32 rows ONCE (3 tiles of 1024, 2-ahead prefetch!)
-    sl0 = slice(core * 3072, core * 3072 + 1024)
-    sl1 = slice(core * 3072 + 1024, core * 3072 + 2048)
-    sl2 = slice(core * 3072 + 2048, core * 3072 + 3072)
-    wq0, wqs0 = ld_dyn0(w_q[:, sl0, :], qsa_idx), ld_dyn0(w_q_s[:, sl0, :], qsa_idx)
-    wq1, wqs1 = ld_dyn0(w_q[:, sl1, :], qsa_idx), ld_dyn0(w_q_s[:, sl1, :], qsa_idx)
     qg0 = _mm_nvfp4(x_mixed, wq0, wqs0, s2_q, out_dtype=ax.bf16)
     wq2, wqs2 = ld_dyn0(w_q[:, sl2, :], qsa_idx), ld_dyn0(w_q_s[:, sl2, :], qsa_idx)
     qg1 = _mm_nvfp4(x_mixed, wq1, wqs1, s2_q, out_dtype=ax.bf16)
@@ -554,25 +561,29 @@ def qsa_8x4_layer(
     ).reshape(S_MAX_8X4, T_8X4, QSA_D)
     v_cur = _mm_nvfp4(x_mixed, wv_c, wvs_c, s2_v, out_dtype=ax.bf16).reshape(S_MAX_8X4, T_8X4, QSA_D)
 
-    # 3) Parallel BF16 Indexer Q (Core 0) & K (Core 1) + batched 4-tensor SHARED_OCM exchange
+    # 3) 4-way split BF16 Indexer Q ([128, 2560]/core) & K ([32, 2560]/core) + batched 4-tensor exchange!
+    ik_ch_c = QSA_IDX_D // CORES  # 32
+    iq_sl = slice(core * QSA_IDX_D, (core + 1) * QSA_IDX_D)
+    ik_sl = slice(512 + core * ik_ch_c, 512 + (core + 1) * ik_ch_c)
     q_sh = ax.dsl.create_tensor((S_MAX_8X4, T_8X4, QSA_HQ, QSA_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"qsa_8x4_sp_q_{tag}")
     kv_cur_sh = ax.dsl.create_tensor((2, S_MAX_8X4, T_8X4, QSA_HKV, QSA_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"qsa_8x4_sp_kv_{tag}")
     iq_sh = ax.dsl.create_tensor((S_MAX_8X4, T_8X4, QSA_IDX_H, QSA_IDX_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"qsa_8x4_sp_iq_{tag}")
     ik_sh = ax.dsl.create_tensor((S_MAX_8X4, T_8X4, QSA_IDX_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"qsa_8x4_sp_ik_{tag}")
 
+    wiq_c = ld_dyn0(w_index_qk[:, iq_sl, :], qsa_idx)
+    wik_c = ld_dyn0(w_index_qk[:, ik_sl, :], qsa_idx)
+    iqn_g = ax.dsl.add(ld_dyn0(index_q_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, 1, QSA_IDX_D)
+    iq_raw_c = ax.dsl.matmul(x_mixed, wiq_c, transposed=True, output_dtype=ax.bf16).reshape(rows, 1, QSA_IDX_D)
+    iq_rot_c = apply_partial_rope_neox(rmsnorm_fp32(iq_raw_c, iqn_g, eps=1e-6, out_dtype=ax.bf16), q_cos_3d, q_sin_3d).reshape(S_MAX_8X4, T_8X4, 1, QSA_IDX_D)
+    ik_raw_c = ax.dsl.matmul(x_mixed, wik_c, transposed=True, output_dtype=ax.bf16).reshape(S_MAX_8X4, T_8X4, ik_ch_c)
+
     ax.dsl.move(q_rot, r=q_sh[:, :, qh_sl, :])
+    ax.dsl.move(iq_rot_c, r=iq_sh[:, :, core : core + 1, :])
+    ax.dsl.move(ik_raw_c, r=ik_sh[:, :, core * ik_ch_c : (core + 1) * ik_ch_c])
     if core == 0:
         ax.dsl.move(k_cur.reshape(1, S_MAX_8X4, T_8X4, 1, QSA_D), r=kv_cur_sh[0:1, :, :, 0:1, :])
-        wiq = ld_dyn0(w_index_qk[:, 0:512, :], qsa_idx)
-        iqn_g = ax.dsl.add(ld_dyn0(index_q_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, 1, QSA_IDX_D)
-        iq_raw = ax.dsl.matmul(x_mixed, wiq, transposed=True, output_dtype=ax.bf16).reshape(rows, QSA_IDX_H, QSA_IDX_D)
-        iq_rot = apply_partial_rope_neox(rmsnorm_fp32(iq_raw, iqn_g, eps=1e-6, out_dtype=ax.bf16), q_cos_3d, q_sin_3d).reshape(S_MAX_8X4, T_8X4, QSA_IDX_H, QSA_IDX_D)
-        ax.dsl.move(iq_rot, r=iq_sh)
     elif core == 1:
         ax.dsl.move(v_cur.reshape(1, S_MAX_8X4, T_8X4, 1, QSA_D), r=kv_cur_sh[1:2, :, :, 0:1, :])
-        wik = ld_dyn0(w_index_qk[:, 512:640, :], qsa_idx)
-        ik_raw = ax.dsl.matmul(x_mixed, wik, transposed=True, output_dtype=ax.bf16).reshape(S_MAX_8X4, T_8X4, QSA_IDX_D)
-        ax.dsl.move(ik_raw, r=ik_sh)
     elif core == 2:
         ax.dsl.move(k_cur.reshape(1, S_MAX_8X4, T_8X4, 1, QSA_D), r=kv_cur_sh[0:1, :, :, 1:2, :])
     else:
@@ -706,8 +717,8 @@ def qsa_8x4_layer(
             p_ids = ax.dsl.minimum(ax.dsl.add(p_base, p_lanes_w, output_dtype=ax.int32), max_p)
             phys_slots = ax.dsl.index_select(layer_pages_s, p_ids, dim=0)
             k_win = ax.dsl.index_select(qsa_index_cache, phys_slots, dim=0).reshape(win_blocks, QSA_IDX_D)
-            raw_s = ax.dsl.mul(ax.dsl.matmul(iq_s, k_win, transposed=True, output_dtype=ax.fp32), idx_scale, output_dtype=ax.fp32)
-            w_sc = ax.dsl.sum(ax.dsl.maximum(raw_s, ax.dsl.zeros((1,), ax.fp32), output_dtype=ax.fp32).reshape(T_8X4, QSA_IDX_H, win_blocks), dim=1, keepdim=False, output_dtype=ax.fp32)
+            raw_s = ax.dsl.matmul(iq_s, k_win, transposed=True, output_dtype=ax.fp32)
+            w_sc = ax.dsl.lut_relu_sum(raw_s.reshape(T_8X4, QSA_IDX_H, win_blocks), shift=11)
             b_base = ax.dsl.mul(w_idx, win_b_i, output_dtype=ax.int32)
             b_gids = ax.dsl.add(b_base, b_lanes_w, output_dtype=ax.int32)
             b_valid = ax.dsl.clip(ax.dsl.sub(hist_blocks, b_gids, output_dtype=ax.int32), min=0, max=1)
@@ -979,6 +990,7 @@ def moe_8x4_layer(
     w_exp_gu, w_exp_gu_s, w_exp_gu_s2,
     w_exp_dn, w_exp_dn_s, w_exp_dn_s2,
     core, tag,
+    prefetched=None,
 ):
     """EP-4 MoE across 32 rows (512 experts, top-10, zero-spill 2-expert software pipeline)."""
     rows = ROWS_8X4
@@ -987,13 +999,16 @@ def moe_8x4_layer(
     sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))  # 160
     h_sl = slice(core * HIDDEN_PER_CORE, (core + 1) * HIDDEN_PER_CORE)  # 640
 
-    wr_c = ld_dyn0(w_route[:, e_sl, :], bank_idx)
-    wrs_c = ld_dyn0(w_route_s[:, e_sl, :], bank_idx).reshape(1, e_per_core)
-    wrs2 = ld_dyn0(w_route_s2, bank_idx)
-    sh_gp_w = ld_dyn0(w_sh_gp[:, sh_sl, :], bank_idx)
-    sh_gp_s = ld_dyn0(w_sh_gp_s[:, sh_sl, :], bank_idx)
-    sh_up_w = ld_dyn0(w_sh_up[:, sh_sl, :], bank_idx)
-    sh_up_s = ld_dyn0(w_sh_up_s[:, sh_sl, :], bank_idx)
+    if prefetched is not None:
+        wr_c, wrs_c, wrs2, sh_gp_w, sh_gp_s, sh_up_w, sh_up_s = prefetched
+    else:
+        wr_c = ld_dyn0(w_route[:, e_sl, :], bank_idx)
+        wrs_c = ld_dyn0(w_route_s[:, e_sl, :], bank_idx).reshape(1, e_per_core)
+        wrs2 = ld_dyn0(w_route_s2, bank_idx)
+        sh_gp_w = ld_dyn0(w_sh_gp[:, sh_sl, :], bank_idx)
+        sh_gp_s = ld_dyn0(w_sh_gp_s[:, sh_sl, :], bank_idx)
+        sh_up_w = ld_dyn0(w_sh_up[:, sh_sl, :], bank_idx)
+        sh_up_s = ld_dyn0(w_sh_up_s[:, sh_sl, :], bank_idx)
     r_sc = ax.dsl.mul(wrs_c, wrs2, output_dtype=ax.fp32)
     r_loc = ax.dsl.mul(ax.dsl.matmul(x_mixed, wr_c, transposed=True, output_dtype=ax.fp32), r_sc, output_dtype=ax.fp32)
 

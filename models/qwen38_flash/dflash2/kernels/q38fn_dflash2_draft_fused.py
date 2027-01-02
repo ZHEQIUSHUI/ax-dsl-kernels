@@ -150,7 +150,6 @@ def _apply_conv_local(x_loc, dyn_t0, dyn_t1, base_t0, base_t1):
 def _streaming_head_top16(h7_ocm, lm_head_w, lm_head_s, lm_head_s2, core, top16_vals_out, top16_ids_out):
     vocab = lm_head_w.shape[0]
     total_tiles = math.ceil(vocab / HEAD_TILE_N)
-    total_groups = total_tiles // HEAD_UNROLL_N
 
     s2 = ax.dsl.load(lm_head_s2) if lm_head_s2 is not None else None
 
@@ -173,30 +172,22 @@ def _streaming_head_top16(h7_ocm, lm_head_w, lm_head_s, lm_head_s2, core, top16_
         merged = ax.dsl.add(ax.dsl.mul(old_gid, is_old, output_dtype=ax.int32), ax.dsl.mul(new_gid, is_new, output_dtype=ax.int32), output_dtype=ax.int32)
         ax.dsl.move(merged, r=run_id)
 
-    for g_idx in range(core, total_groups, CORES):
-        base = g_idx * HEAD_UNROLL_N * HEAD_TILE_N
-        w_tiles = []
-        s_tiles = []
-        starts = []
-        for u in range(HEAD_UNROLL_N):
-            off = base + u * HEAD_TILE_N
-            end = min(vocab, off + HEAD_TILE_N)
-            starts.append(off)
-            w_tiles.append(ax.dsl.load(lm_head_w[off:end, :]))
-            s_tiles.append(ax.dsl.load(lm_head_s[off:end, :]) if lm_head_s is not None else None)
-        for u in range(HEAD_UNROLL_N):
-            sc = _mm(h7_ocm, w_tiles[u], s_tiles[u], s2, out_dtype=ax.fp32)
-            _merge_tile(sc, starts[u])
-
-    for t_idx in range(total_groups * HEAD_UNROLL_N, total_tiles):
-        if t_idx % CORES != core:
-            continue
+    # 1-ahead double-buffered streaming across all 61 owned vocab tiles (peak = 2 tiles = 2.94 MiB, 60/61 overlapped!)
+    my_tiles = list(range(core, total_tiles, CORES))
+    off0 = my_tiles[0] * HEAD_TILE_N
+    end0 = min(vocab, off0 + HEAD_TILE_N)
+    w_cur = ax.dsl.load(lm_head_w[off0:end0, :])
+    s_cur = ax.dsl.load(lm_head_s[off0:end0, :]) if lm_head_s is not None else None
+    for idx, t_idx in enumerate(my_tiles):
         off = t_idx * HEAD_TILE_N
-        end = min(vocab, off + HEAD_TILE_N)
-        wt = ax.dsl.load(lm_head_w[off:end, :])
-        st = ax.dsl.load(lm_head_s[off:end, :]) if lm_head_s is not None else None
-        sc = _mm(h7_ocm, wt, st, s2, out_dtype=ax.fp32)
-        _merge_tile(sc, off)
+        if idx + 1 < len(my_tiles):
+            nxt_off = my_tiles[idx + 1] * HEAD_TILE_N
+            nxt_end = min(vocab, nxt_off + HEAD_TILE_N)
+            w_nxt = ax.dsl.load(lm_head_w[nxt_off:nxt_end, :])
+            s_nxt = ax.dsl.load(lm_head_s[nxt_off:nxt_end, :]) if lm_head_s is not None else None
+        _merge_tile(_mm(h7_ocm, w_cur, s_cur, s2, out_dtype=ax.fp32), off)
+        if idx + 1 < len(my_tiles):
+            w_cur, s_cur = w_nxt, s_nxt
 
     sh_v = ax.dsl.create_tensor((DRAFT_ROWS, CORES * SEL_TOPK), ax.fp32, ax.MemoryType.SHARED_OCM, name="df2_top16_sh_v")
     sh_i = ax.dsl.create_tensor((DRAFT_ROWS, CORES * SEL_TOPK), ax.int32, ax.MemoryType.SHARED_OCM, name="df2_top16_sh_i")

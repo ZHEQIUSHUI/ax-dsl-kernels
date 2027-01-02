@@ -158,7 +158,7 @@ def _mm_nvfp4(x, w, ws, ws2, out_dtype=ax.bf16):
 # 1. Branch-Parallel Hyper-Connections (NVFP4 banks from dense.bin) & PLE
 # ---------------------------------------------------------------------------
 
-def hc_read_bp_nvfp4(
+def hc_read_bp_nvfp4_prefetch(
     x_branch,          # [T, 2560] FP32 in core-private OCM (Core c owns branch c)
     w_norm_bank,       # [L, 4, 2560] FP32 (or [4, 2560] FP32 if layer_idx is None)
     w_down_bank,       # [L, 320, 10240] NVFP4 (or [320, 10240])
@@ -175,6 +175,7 @@ def hc_read_bp_nvfp4(
     core,
     tag,
     rows=T,
+    prefetch_fn=None,
 ):
     col_sl = slice(core * HIDDEN, (core + 1) * HIDDEN)
     s_sl = slice(core * (HIDDEN // 16), (core + 1) * (HIDDEN // 16))  # 160
@@ -251,13 +252,29 @@ def hc_read_bp_nvfp4(
 
     red2_sh = ax.dsl.create_tensor((CORES, rows, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"hc_r2_{tag}")
     ax.dsl.move(gated_c.reshape(1, rows, HIDDEN), r=red2_sh[core : core + 1, :, :])
-    red2_sh = pub_sub(red2_sh)
+    axd.pub(red2_sh)
+    # Overlap next-sublayer weight prefetch with red2_sh cross-core sync!
+    prefetched = prefetch_fn() if prefetch_fn is not None else None
+    red2_sh = axd.sub(red2_sh)
     red2_loc = ax.dsl.create_tensor((CORES, rows, HIDDEN), ax.bf16)
     ax.dsl.move(red2_sh, r=red2_loc)
     mixed_full = ax.dsl.mul(
         ax.dsl.sum(ax.dsl.cast(red2_loc, dtype=ax.fp32), dim=0, keepdim=False, output_dtype=ax.fp32),
         inv4,
         output_dtype=ax.bf16,
+    )
+    return mixed_full, w_inj_c, prefetched
+
+
+def hc_read_bp_nvfp4(
+    x_branch, w_norm_bank, w_down_bank, w_down_s_bank, w_up_bank, w_up_s_bank,
+    w_write_bank, w_write_s_bank, scales2_bank, s2_idx_down, s2_idx_up, s2_idx_write,
+    layer_idx, core, tag, rows=T,
+):
+    mixed_full, w_inj_c, _ = hc_read_bp_nvfp4_prefetch(
+        x_branch, w_norm_bank, w_down_bank, w_down_s_bank, w_up_bank, w_up_s_bank,
+        w_write_bank, w_write_s_bank, scales2_bank, s2_idx_down, s2_idx_up, s2_idx_write,
+        layer_idx, core, tag, rows=rows, prefetch_fn=None,
     )
     return mixed_full, w_inj_c
 
@@ -430,6 +447,7 @@ def gdn_verify8_layer(
     core,
     tag,
     rows=T,
+    prefetched=None,
 ):
     q_sl = slice(core * 512, (core + 1) * 512)
     v_sl = slice(core * 1536, (core + 1) * 1536)
@@ -438,18 +456,20 @@ def gdn_verify8_layer(
     ck_sl = slice(GDN_Q_WIDTH + core * 512, GDN_Q_WIDTH + (core + 1) * 512)
     cv_sl = slice(2 * GDN_Q_WIDTH + core * 1536, 2 * GDN_Q_WIDTH + (core + 1) * 1536)
 
-    # 1) NVFP4 projections with DMA/compute prefetch overlap (matching Round 3A prefetch_vz + prefetch_gdn_panels)
+    # 1) NVFP4 projections with DMA/compute prefetch overlap (consuming red2_sh prefetched s0_raw+w_v!)
     n_gdn = gdn_state.shape[0]
     hv_i = ax.dsl.full((1,), ax.int32, GDN_HV)
     head_offs = ax.dsl.from_numpy(np.arange(core * GDN_HV_PER_CORE, (core + 1) * GDN_HV_PER_CORE, dtype=np.int32))
     state_r_idx = ax.dsl.add(ax.dsl.mul(gdn_idx, hv_i, output_dtype=ax.int32), head_offs, output_dtype=ax.int32)
     gdn_state_2d = gdn_state.reshape(n_gdn * GDN_HV, GDN_D * GDN_D)
 
-    # Issue s0_raw (0.79 MB) + w_v (1.96 MB) together, then prefetch w_z while v_raw computes
-    s0_raw = ax.dsl.index_select(gdn_state_2d, state_r_idx, dim=0).reshape(GDN_HV_PER_CORE, GDN_D, GDN_D)
-    wv_c = ld_dyn0(w_v[:, v_sl, :], gdn_idx)
-    wvs_c = ld_dyn0(w_v_s[:, v_sl, :], gdn_idx)
-    wvs2 = ld_dyn0(w_v_s2, gdn_idx)
+    if prefetched is not None:
+        s0_raw, wv_c, wvs_c, wvs2 = prefetched
+    else:
+        s0_raw = ax.dsl.index_select(gdn_state_2d, state_r_idx, dim=0).reshape(GDN_HV_PER_CORE, GDN_D, GDN_D)
+        wv_c = ld_dyn0(w_v[:, v_sl, :], gdn_idx)
+        wvs_c = ld_dyn0(w_v_s[:, v_sl, :], gdn_idx)
+        wvs2 = ld_dyn0(w_v_s2, gdn_idx)
     wz_c = ld_dyn0(w_z[:, v_sl, :], gdn_idx)
     wzs_c = ld_dyn0(w_z_s[:, v_sl, :], gdn_idx)
     wzs2 = ld_dyn0(w_z_s2, gdn_idx)
@@ -697,6 +717,7 @@ def qsa_verify8_layer(
     w_index_qk,
     q_norm, k_norm, index_q_norm, index_k_norm,
     core, tag, rows=T,
+    prefetched=None,
 ):
     kv_head = core // 2
     kv_sl = slice(kv_head * QSA_D, (kv_head + 1) * QSA_D)
@@ -715,18 +736,20 @@ def qsa_verify8_layer(
     q_cos_3d = q_cos.reshape(rows, 1, QSA_ROTARY // 2)
     q_sin_3d = q_sin.reshape(rows, 1, QSA_ROTARY // 2)
 
-    s2_vec = ld_dyn0(qsa_scales2, qsa_idx)  # [18] FP32
+    # 1) Q + Gate projection (3 tiles of 1024 = 1.41 MiB each; consume red2_sh prefetched wq0+wq1!)
+    sl0 = slice(core * 3072, core * 3072 + 1024)
+    sl1 = slice(core * 3072 + 1024, core * 3072 + 2048)
+    sl2 = slice(core * 3072 + 2048, core * 3072 + 3072)
+    if prefetched is not None:
+        s2_vec, wq0, wqs0, wq1, wqs1 = prefetched
+    else:
+        s2_vec = ld_dyn0(qsa_scales2, qsa_idx)
+        wq0, wqs0 = ld_dyn0(w_q[:, sl0, :], qsa_idx), ld_dyn0(w_q_s[:, sl0, :], qsa_idx)
+        wq1, wqs1 = ld_dyn0(w_q[:, sl1, :], qsa_idx), ld_dyn0(w_q_s[:, sl1, :], qsa_idx)
     s2_q = s2_vec[8:9]
     s2_k = s2_vec[9:10]
     s2_v = s2_vec[10:11]
     s2_o = s2_vec[11:12]
-
-    # 1) Q + Gate projection (3 tiles of 1024 = 1.28 MB each, 2-ahead DMA prefetch overlap!)
-    sl0 = slice(core * 3072, core * 3072 + 1024)
-    sl1 = slice(core * 3072 + 1024, core * 3072 + 2048)
-    sl2 = slice(core * 3072 + 2048, core * 3072 + 3072)
-    wq0, wqs0 = ld_dyn0(w_q[:, sl0, :], qsa_idx), ld_dyn0(w_q_s[:, sl0, :], qsa_idx)
-    wq1, wqs1 = ld_dyn0(w_q[:, sl1, :], qsa_idx), ld_dyn0(w_q_s[:, sl1, :], qsa_idx)
     qg0 = _mm_nvfp4(x_mixed, wq0, wqs0, s2_q, out_dtype=ax.bf16)
     wq2, wqs2 = ld_dyn0(w_q[:, sl2, :], qsa_idx), ld_dyn0(w_q_s[:, sl2, :], qsa_idx)
     qg1 = _mm_nvfp4(x_mixed, wq1, wqs1, s2_q, out_dtype=ax.bf16)
@@ -750,25 +773,31 @@ def qsa_verify8_layer(
     ).reshape(rows, QSA_D)
     v_cur = _mm_nvfp4(x_mixed, wv_c, wvs_c, s2_v, out_dtype=ax.bf16).reshape(rows, QSA_D)
 
-    # 3) Core 0 runs BF16 indexer Q/K projection & updates qsa_index_cache + qsa_tail_rows_out
+    # 3) 4-way split BF16 Indexer Q ([128, 2560]/core) & K ([32, 2560]/core) across ALL 4 cores!
+    #    qsa_index_cache remains 100% READ-ONLY during attention; Core 0 scatters post-barrier!
+    ik_ch_c = QSA_IDX_D // CORES  # 32
+    iq_sl = slice(core * QSA_IDX_D, (core + 1) * QSA_IDX_D)
+    ik_sl = slice(512 + core * ik_ch_c, 512 + (core + 1) * ik_ch_c)
     iq_sh = ax.dsl.create_tensor((rows, QSA_IDX_H, QSA_IDX_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"qsa_iq_{tag}")
-    if core == 0:
-        wiq = ld_dyn0(w_index_qk[:, 0:512, :], qsa_idx)
-        wik = ld_dyn0(w_index_qk[:, 512:640, :], qsa_idx)
-        iqn_g = ax.dsl.add(ld_dyn0(index_q_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, 1, QSA_IDX_D)
-        ikn_g = ax.dsl.add(ld_dyn0(index_k_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, QSA_IDX_D)
-        iq_raw = ax.dsl.matmul(x_mixed, wiq, transposed=True, output_dtype=ax.bf16).reshape(rows, QSA_IDX_H, QSA_IDX_D)
-        iq_rot = apply_partial_rope_neox(rmsnorm_fp32(iq_raw, iqn_g, eps=1e-6, out_dtype=ax.bf16), q_cos_3d, q_sin_3d)
-        ax.dsl.move(iq_rot, r=iq_sh)
-        ik_raw = ax.dsl.matmul(x_mixed, wik, transposed=True, output_dtype=ax.bf16).reshape(rows, QSA_IDX_D)
-        _qsa_index_update_core0(
-            ik_raw, qsa_index_cache, qsa_raw_tail, qsa_tail_rows_out,
-            layer_pages, cache_location, index_cos, index_sin, cos_block_base,
-            ikn_g, qsa_idx, valid_tokens, rows=rows,
-        )
-    kv_length = sync_before_cf((iq_sh, qsa_index_cache), kv_length)
+    ik_sh = ax.dsl.create_tensor((rows, QSA_IDX_D), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"qsa_ik_{tag}")
+    wiq_c = ld_dyn0(w_index_qk[:, iq_sl, :], qsa_idx)
+    wik_c = ld_dyn0(w_index_qk[:, ik_sl, :], qsa_idx)
+    iqn_g = ax.dsl.add(ld_dyn0(index_q_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, 1, QSA_IDX_D)
+    iq_raw_c = ax.dsl.matmul(x_mixed, wiq_c, transposed=True, output_dtype=ax.bf16).reshape(rows, 1, QSA_IDX_D)
+    iq_rot_c = apply_partial_rope_neox(rmsnorm_fp32(iq_raw_c, iqn_g, eps=1e-6, out_dtype=ax.bf16), q_cos_3d, q_sin_3d)
+    ik_raw_c = ax.dsl.matmul(x_mixed, wik_c, transposed=True, output_dtype=ax.bf16)  # [rows, 32]
+    ax.dsl.move(iq_rot_c, r=iq_sh[:, core : core + 1, :])
+    ax.dsl.move(ik_raw_c, r=ik_sh[:, core * ik_ch_c : (core + 1) * ik_ch_c])
+    axd.pub(iq_sh)
+    axd.pub(ik_sh)
+    iq_sh = axd.sub(iq_sh)
+    ik_sh = axd.sub(ik_sh)
     iq_loc = ax.dsl.create_tensor((rows, QSA_IDX_H, QSA_IDX_D), ax.bf16)
     ax.dsl.move(iq_sh, r=iq_loc)
+    ik_loc = None
+    if core == 0:
+        ik_loc = ax.dsl.create_tensor((rows, QSA_IDX_D), ax.bf16)
+        ax.dsl.move(ik_sh, r=ik_loc)
 
     # 4) Historical Attention (Dense <=2048 + 4-core Parallel Exact 256K Sparse >2048)
     c0_pos = positions[0:1]
@@ -816,9 +845,8 @@ def qsa_verify8_layer(
         _dense_page_body, m_init, l_init, o_init, unroll_factor=2,
     )
 
-    # Sparse branch (> 2048 tokens)
+    # Sparse branch (> 2048 tokens) with hardware lut_relu_sum(shift=11) + topk(indices_only=True)
     hist_blocks = ax.dsl.floor(ax.dsl.mul(c0_pos, ax.dsl.full((1,), ax.fp32, 0.25), output_dtype=ax.fp32))
-    idx_scale = ax.dsl.full((1,), ax.fp32, QSA_IDX_D ** -0.5)
     iq_flat = iq_loc.reshape(rows * QSA_IDX_H, QSA_IDX_D)
 
     win_pages = QSA_INDEX_WIN_PAGES
@@ -826,8 +854,9 @@ def qsa_verify8_layer(
     n_wins = ax.dsl.floor(ax.dsl.mul(ax.dsl.add(hist_pages, ax.dsl.full((1,), ax.int32, win_pages - 1), output_dtype=ax.int32), ax.dsl.full((1,), ax.fp32, 1.0 / win_pages), output_dtype=ax.fp32))
     core_wins_raw = ax.dsl.maximum(ax.dsl.floor(ax.dsl.mul(ax.dsl.add(n_wins, ax.dsl.full((1,), ax.int32, CORES - 1 - core), output_dtype=ax.int32), ax.dsl.full((1,), ax.fp32, 1.0 / CORES), output_dtype=ax.fp32)), zero_i)
     core_wins = ax.dsl.mul(sparse_sel, core_wins_raw, output_dtype=ax.int32)
+    sentinel_blk = 1 << 28
     run_sc = ax.dsl.full((rows, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
-    run_id = ax.dsl.zeros((rows, QSA_TOPK_BLOCKS), ax.int32)
+    run_id = ax.dsl.full((rows, QSA_TOPK_BLOCKS), ax.int32, sentinel_blk)
     p_lanes_w = ax.dsl.from_numpy(np.arange(win_pages, dtype=np.int32))
     b_lanes_w = ax.dsl.from_numpy(np.arange(win_blocks, dtype=np.int32))
     max_p = ax.dsl.maximum(ax.dsl.sub(hist_pages, one_i, output_dtype=ax.int32), zero_i)
@@ -843,9 +872,8 @@ def qsa_verify8_layer(
         p_ids = ax.dsl.minimum(ax.dsl.add(p_base, p_lanes_w, output_dtype=ax.int32), max_p)
         phys_slots = ax.dsl.index_select(layer_pages, p_ids, dim=0)
         k_win = ax.dsl.index_select(qsa_index_cache, phys_slots, dim=0).reshape(win_blocks, QSA_IDX_D)
-        raw_s = ax.dsl.mul(ax.dsl.matmul(iq_flat, k_win, transposed=True, output_dtype=ax.fp32), idx_scale, output_dtype=ax.fp32)
-        rect_s = ax.dsl.maximum(raw_s, ax.dsl.zeros((1,), ax.fp32), output_dtype=ax.fp32).reshape(rows, QSA_IDX_H, win_blocks)
-        w_sc = ax.dsl.sum(rect_s, dim=1, keepdim=False, output_dtype=ax.fp32)
+        raw_s = ax.dsl.matmul(iq_flat, k_win, transposed=True, output_dtype=ax.fp32)
+        w_sc = ax.dsl.lut_relu_sum(raw_s.reshape(rows, QSA_IDX_H, win_blocks), shift=11)
 
         b_base = ax.dsl.mul(w_idx, win_b_i, output_dtype=ax.int32)
         b_gids = ax.dsl.add(b_base, b_lanes_w, output_dtype=ax.int32)
@@ -883,29 +911,21 @@ def qsa_verify8_layer(
     c_id_4 = ax.dsl.create_tensor((CORES, r_per_c, QSA_TOPK_BLOCKS), ax.int32)
     ax.dsl.move(sc_sh[:, r_sl, :], r=c_sc_4)
     ax.dsl.move(id_sh[:, r_sl, :], r=c_id_4)
-    g_sc_init = ax.dsl.full((r_per_c, QSA_TOPK_BLOCKS), ax.fp32, MASK_NEG_INF)
-    g_id_init = ax.dsl.zeros((r_per_c, QSA_TOPK_BLOCKS), ax.int32)
+    g_id_init = ax.dsl.full((r_per_c, QSA_TOPK_BLOCKS), ax.int32, sentinel_blk)
 
-    def _merge_once(_i, _sc_in, _id_in):
+    def _merge_once(_i, _id_in):
         m_sc_in = ax.dsl.transpose(c_sc_4, perm=(1, 0, 2)).reshape(r_per_c, CORES * QSA_TOPK_BLOCKS)
         m_id_in = ax.dsl.transpose(c_id_4, perm=(1, 0, 2)).reshape(r_per_c, CORES * QSA_TOPK_BLOCKS)
-        g_sc_c, g_pick = ax.dsl.topk(m_sc_in, k=QSA_TOPK_BLOCKS, dim=-1)
+        g_pick = ax.dsl.topk(m_sc_in, k=QSA_TOPK_BLOCKS, dim=-1, indices_only=True)
         g_id_c = ax.dsl.gather(m_id_in, g_pick, dim=-1)
-        return g_sc_c, g_id_c
+        return (g_id_c,)
 
-    g_sc_c, g_id_c = ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero_i, sparse_sel, one_i, _merge_once, g_sc_init, g_id_init, unroll_factor=1)
+    (g_id_c,) = ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero_i, sparse_sel, one_i, _merge_once, g_id_init, unroll_factor=1)
 
-    g_sc_sh = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.fp32, ax.MemoryType.SHARED_OCM, name=f"qsa_gsc_{tag}")
     g_id_sh = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.int32, ax.MemoryType.SHARED_OCM, name=f"qsa_gid_{tag}")
-    ax.dsl.move(g_sc_c, r=g_sc_sh[r_sl, :])
     ax.dsl.move(g_id_c, r=g_id_sh[r_sl, :])
-    axd.pub(g_sc_sh)
-    axd.pub(g_id_sh)
-    g_sc_sh = axd.sub(g_sc_sh)
-    g_id_sh = axd.sub(g_id_sh)
-    best_sc_all = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.fp32)
+    g_id_sh = pub_sub(g_id_sh)
     best_id_all = ax.dsl.create_tensor((rows, QSA_TOPK_BLOCKS), ax.int32)
-    ax.dsl.move(g_sc_sh, r=best_sc_all)
     ax.dsl.move(g_id_sh, r=best_id_all)
 
     bank_blks = QSA_SPARSE_MAX_BLOCKS // CORES
@@ -922,15 +942,13 @@ def qsa_verify8_layer(
         base_i = ax.dsl.full((1,), ax.int32, bank_base)
         blks_i = ax.dsl.full((1,), ax.int32, bank_blks)
         sent_i = ax.dsl.full((1,), ax.int32, bank_blks)
-        thresh_f = ax.dsl.full((1,), ax.fp32, 1.0e20)
         for r in range(rows):
-            sc_r = best_sc_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
             id_r = best_id_all[r : r + 1, :].reshape(QSA_TOPK_BLOCKS)
             rel_r = ax.dsl.sub(id_r, base_i, output_dtype=ax.int32)
             in_lo = ax.dsl.clip(ax.dsl.add(rel_r, one_i, output_dtype=ax.int32), min=0, max=1)
             in_hi = ax.dsl.clip(ax.dsl.sub(blks_i, rel_r, output_dtype=ax.int32), min=0, max=1)
-            v_sc = ax.dsl.cast(ax.dsl.clip(ax.dsl.add(sc_r, thresh_f, output_dtype=ax.fp32), min=0.0, max=1.0), dtype=ax.int32)
-            v_i = ax.dsl.mul(ax.dsl.mul(in_lo, in_hi, output_dtype=ax.int32), v_sc, output_dtype=ax.int32)
+            in_hist = ax.dsl.clip(ax.dsl.sub(hist_blocks, id_r, output_dtype=ax.int32), min=0, max=1)
+            v_i = ax.dsl.mul(ax.dsl.mul(in_lo, in_hi, output_dtype=ax.int32), in_hist, output_dtype=ax.int32)
             inv_vi = ax.dsl.sub(one_i, v_i, output_dtype=ax.int32)
             safe_rel = ax.dsl.clip(rel_r, min=0, max=bank_blks - 1)
             idx_r = ax.dsl.add(ax.dsl.mul(safe_rel, v_i, output_dtype=ax.int32), ax.dsl.mul(sent_i, inv_vi, output_dtype=ax.int32), output_dtype=ax.int32)
@@ -1078,7 +1096,7 @@ def qsa_verify8_layer(
     qsa_out = ax.dsl.create_tensor((rows, HIDDEN), ax.bf16)
     ax.dsl.move(wo_sh, r=qsa_out)
 
-    # 7) Deferred post-barrier scatter of current T=8 K/V into qsa_cache
+    # 7) Deferred post-barrier scatter of current T=8 K/V + Core 0 index_cache / tail_rows update
     if core == 0 or core == 2:
         zero_gate = ax.dsl.clip(ax.dsl.sub(qsa_out[0:1, 0:1], qsa_out[0:1, 0:1], output_dtype=ax.bf16), min=0.0, max=0.0)
         tok_r = ax.dsl.from_numpy(np.arange(rows, dtype=np.int32))
@@ -1095,6 +1113,14 @@ def qsa_verify8_layer(
         v_idx = ax.dsl.add(k_idx, val_off_i, output_dtype=ax.int32)
         ax.dsl.select_scatter(ks_w, k_idx, dim=0, r=flat_cache)
         ax.dsl.select_scatter(vs_w, v_idx, dim=0, r=flat_cache)
+        if core == 0:
+            ikn_g = ax.dsl.add(ld_dyn0(index_k_norm, qsa_idx), one_f, output_dtype=ax.fp32).reshape(1, QSA_IDX_D)
+            _qsa_index_update_core0(
+                ax.dsl.add(ik_loc, zero_gate, output_dtype=ax.bf16),
+                qsa_index_cache, qsa_raw_tail, qsa_tail_rows_out,
+                layer_pages, cache_location, index_cos, index_sin, cos_block_base,
+                ikn_g, qsa_idx, valid_tokens, rows=rows,
+            )
 
     return qsa_out
 
@@ -1117,20 +1143,24 @@ def moe_verify8_layer(
     w_exp_gu, w_exp_gu_s, w_exp_gu_s2,
     w_exp_dn, w_exp_dn_s, w_exp_dn_s2,
     core, tag, rows=T,
+    prefetched=None,
 ):
     e_per_core = MOE_EXPERTS // CORES  # 128
     e_sl = slice(core * e_per_core, (core + 1) * e_per_core)
     sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))  # 160
     h_sl = slice(core * HIDDEN_PER_CORE, (core + 1) * HIDDEN_PER_CORE)  # 640
 
-    # 1) Router [T, 128] + Shared Gate/Up [T, 160] (overlap sh_gp/sh_up loads with router matmul!)
-    wr_c = ld_dyn0(w_route[:, e_sl, :], bank_idx)
-    wrs_c = ld_dyn0(w_route_s[:, e_sl, :], bank_idx).reshape(1, e_per_core)
-    wrs2 = ld_dyn0(w_route_s2, bank_idx)
-    sh_gp_w = ld_dyn0(w_sh_gp[:, sh_sl, :], bank_idx)
-    sh_gp_s = ld_dyn0(w_sh_gp_s[:, sh_sl, :], bank_idx)
-    sh_up_w = ld_dyn0(w_sh_up[:, sh_sl, :], bank_idx)
-    sh_up_s = ld_dyn0(w_sh_up_s[:, sh_sl, :], bank_idx)
+    # 1) Router [T, 128] + Shared Gate/Up [T, 160] (consume red2_sh prefetched weights!)
+    if prefetched is not None:
+        wr_c, wrs_c, wrs2, sh_gp_w, sh_gp_s, sh_up_w, sh_up_s = prefetched
+    else:
+        wr_c = ld_dyn0(w_route[:, e_sl, :], bank_idx)
+        wrs_c = ld_dyn0(w_route_s[:, e_sl, :], bank_idx).reshape(1, e_per_core)
+        wrs2 = ld_dyn0(w_route_s2, bank_idx)
+        sh_gp_w = ld_dyn0(w_sh_gp[:, sh_sl, :], bank_idx)
+        sh_gp_s = ld_dyn0(w_sh_gp_s[:, sh_sl, :], bank_idx)
+        sh_up_w = ld_dyn0(w_sh_up[:, sh_sl, :], bank_idx)
+        sh_up_s = ld_dyn0(w_sh_up_s[:, sh_sl, :], bank_idx)
     r_sc = ax.dsl.mul(wrs_c, wrs2, output_dtype=ax.fp32)
     r_loc = ax.dsl.mul(ax.dsl.matmul(x_mixed, wr_c, transposed=True, output_dtype=ax.fp32), r_sc, output_dtype=ax.fp32)
 

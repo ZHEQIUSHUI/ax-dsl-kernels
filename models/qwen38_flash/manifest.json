@@ -1,0 +1,7493 @@
+{
+  "format": 1,
+  "model": "qwen38_flash",
+  "context": 262144,
+  "cores": 4,
+  "params": {},
+  "kernels": {
+    "decode": {
+      "file": "decode.axmodel",
+      "in": [
+        {
+          "name": "positions",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "cache",
+          "bytes": 6442450944,
+          "dtype": 16,
+          "shape": [
+            12288,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "pages",
+          "bytes": 4096,
+          "dtype": 6,
+          "shape": [
+            1024
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "index_cache",
+          "bytes": 201326592,
+          "dtype": 16,
+          "shape": [
+            12288,
+            64,
+            128
+          ]
+        },
+        {
+          "name": "raw_tail",
+          "bytes": 12582912,
+          "dtype": 16,
+          "shape": [
+            12288,
+            4,
+            128
+          ]
+        },
+        {
+          "name": "cos",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "sin",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "block_cos",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "block_sin",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "gdn_attn_norm",
+          "bytes": 184320,
+          "dtype": 2,
+          "shape": [
+            36,
+            4,
+            1280
+          ]
+        },
+        {
+          "name": "gdn_attn_down",
+          "bytes": 58982400,
+          "dtype": 23,
+          "shape": [
+            36,
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gdn_attn_up",
+          "bytes": 58982400,
+          "dtype": 23,
+          "shape": [
+            36,
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gdn_attn_write",
+          "bytes": 737280,
+          "dtype": 23,
+          "shape": [
+            36,
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "gdn_mlp_norm",
+          "bytes": 184320,
+          "dtype": 2,
+          "shape": [
+            36,
+            4,
+            1280
+          ]
+        },
+        {
+          "name": "gdn_mlp_down",
+          "bytes": 58982400,
+          "dtype": 23,
+          "shape": [
+            36,
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gdn_mlp_up",
+          "bytes": 58982400,
+          "dtype": 23,
+          "shape": [
+            36,
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gdn_mlp_write",
+          "bytes": 737280,
+          "dtype": 23,
+          "shape": [
+            36,
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "gdn_state_in",
+          "bytes": 113246208,
+          "dtype": 1,
+          "shape": [
+            36,
+            1,
+            48,
+            128,
+            128
+          ]
+        },
+        {
+          "name": "gdn_q_conv_state_in",
+          "bytes": 442368,
+          "dtype": 16,
+          "shape": [
+            36,
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "gdn_k_conv_state_in",
+          "bytes": 442368,
+          "dtype": 16,
+          "shape": [
+            36,
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "gdn_v_conv_state_in",
+          "bytes": 1327104,
+          "dtype": 16,
+          "shape": [
+            36,
+            1,
+            3,
+            6144
+          ]
+        },
+        {
+          "name": "gdn_w_q",
+          "bytes": 94371840,
+          "dtype": 23,
+          "shape": [
+            36,
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_k",
+          "bytes": 94371840,
+          "dtype": 23,
+          "shape": [
+            36,
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_v",
+          "bytes": 283115520,
+          "dtype": 23,
+          "shape": [
+            36,
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_z",
+          "bytes": 283115520,
+          "dtype": 23,
+          "shape": [
+            36,
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_a",
+          "bytes": 2211840,
+          "dtype": 23,
+          "shape": [
+            36,
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_b",
+          "bytes": 2211840,
+          "dtype": 23,
+          "shape": [
+            36,
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_q_conv",
+          "bytes": 147456,
+          "dtype": 2,
+          "shape": [
+            36,
+            2048,
+            1,
+            2
+          ]
+        },
+        {
+          "name": "gdn_w_k_conv",
+          "bytes": 147456,
+          "dtype": 2,
+          "shape": [
+            36,
+            2048,
+            1,
+            2
+          ]
+        },
+        {
+          "name": "gdn_w_v_conv",
+          "bytes": 442368,
+          "dtype": 2,
+          "shape": [
+            36,
+            6144,
+            1,
+            2
+          ]
+        },
+        {
+          "name": "gdn_a_log",
+          "bytes": 864,
+          "dtype": 2,
+          "shape": [
+            36,
+            24
+          ]
+        },
+        {
+          "name": "gdn_dt_bias",
+          "bytes": 864,
+          "dtype": 2,
+          "shape": [
+            36,
+            24
+          ]
+        },
+        {
+          "name": "gdn_o_norm_w",
+          "bytes": 2304,
+          "dtype": 2,
+          "shape": [
+            36,
+            64
+          ]
+        },
+        {
+          "name": "gdn_w_o",
+          "bytes": 283115520,
+          "dtype": 23,
+          "shape": [
+            36,
+            2560,
+            6144
+          ]
+        },
+        {
+          "name": "gdn_w_route",
+          "bytes": 94371840,
+          "dtype": 16,
+          "shape": [
+            36,
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_scale_route",
+          "bytes": 73728,
+          "dtype": 1,
+          "shape": [
+            36,
+            512,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_scale2_route",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_scale_gate",
+          "bytes": 3774873600,
+          "dtype": 17,
+          "shape": [
+            36,
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "gdn_w_scale2_gate",
+          "bytes": 147456,
+          "dtype": 1,
+          "shape": [
+            36,
+            512,
+            2
+          ]
+        },
+        {
+          "name": "gdn_w_scale_down",
+          "bytes": 1887436800,
+          "dtype": 17,
+          "shape": [
+            36,
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "gdn_w_scale2_down",
+          "bytes": 73728,
+          "dtype": 1,
+          "shape": [
+            36,
+            512
+          ]
+        },
+        {
+          "name": "qsa_attn_norm",
+          "bytes": 61440,
+          "dtype": 2,
+          "shape": [
+            12,
+            4,
+            1280
+          ]
+        },
+        {
+          "name": "qsa_attn_down",
+          "bytes": 19660800,
+          "dtype": 23,
+          "shape": [
+            12,
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "qsa_attn_up",
+          "bytes": 19660800,
+          "dtype": 23,
+          "shape": [
+            12,
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "qsa_attn_write",
+          "bytes": 245760,
+          "dtype": 23,
+          "shape": [
+            12,
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "qsa_mlp_norm",
+          "bytes": 61440,
+          "dtype": 2,
+          "shape": [
+            12,
+            4,
+            1280
+          ]
+        },
+        {
+          "name": "qsa_mlp_down",
+          "bytes": 19660800,
+          "dtype": 23,
+          "shape": [
+            12,
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "qsa_mlp_up",
+          "bytes": 19660800,
+          "dtype": 23,
+          "shape": [
+            12,
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "qsa_mlp_write",
+          "bytes": 245760,
+          "dtype": 23,
+          "shape": [
+            12,
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "qsa_w_q",
+          "bytes": 188743680,
+          "dtype": 23,
+          "shape": [
+            12,
+            12288,
+            2560
+          ]
+        },
+        {
+          "name": "qsa_w_k",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            12,
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "qsa_w_v",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            12,
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "qsa_w_index_qk",
+          "bytes": 39321600,
+          "dtype": 16,
+          "shape": [
+            12,
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "qsa_w_q_norm",
+          "bytes": 1536,
+          "dtype": 2,
+          "shape": [
+            12,
+            128
+          ]
+        },
+        {
+          "name": "qsa_w_k_norm",
+          "bytes": 1536,
+          "dtype": 2,
+          "shape": [
+            12,
+            128
+          ]
+        },
+        {
+          "name": "qsa_w_index_q_norm",
+          "bytes": 6144,
+          "dtype": 1,
+          "shape": [
+            12,
+            128
+          ]
+        },
+        {
+          "name": "qsa_w_index_k_norm",
+          "bytes": 6144,
+          "dtype": 1,
+          "shape": [
+            12,
+            128
+          ]
+        },
+        {
+          "name": "qsa_w_o",
+          "bytes": 94371840,
+          "dtype": 23,
+          "shape": [
+            12,
+            4,
+            6,
+            640,
+            1024
+          ]
+        },
+        {
+          "name": "qsa_w_route",
+          "bytes": 31457280,
+          "dtype": 16,
+          "shape": [
+            12,
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "qsa_w_scale_route",
+          "bytes": 24576,
+          "dtype": 1,
+          "shape": [
+            12,
+            512,
+            1
+          ]
+        },
+        {
+          "name": "qsa_w_scale2_route",
+          "bytes": 48,
+          "dtype": 1,
+          "shape": [
+            12,
+            1
+          ]
+        },
+        {
+          "name": "qsa_w_scale_gate",
+          "bytes": 1258291200,
+          "dtype": 17,
+          "shape": [
+            12,
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "qsa_w_scale2_gate",
+          "bytes": 49152,
+          "dtype": 1,
+          "shape": [
+            12,
+            512,
+            2
+          ]
+        },
+        {
+          "name": "qsa_w_scale_down",
+          "bytes": 629145600,
+          "dtype": 17,
+          "shape": [
+            12,
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "qsa_w_scale2_down",
+          "bytes": 24576,
+          "dtype": 1,
+          "shape": [
+            12,
+            512
+          ]
+        },
+        {
+          "name": "qsa_w_shared_gate",
+          "bytes": 9830400,
+          "dtype": 23,
+          "shape": [
+            12,
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "qsa_w_shared_up",
+          "bytes": 9830400,
+          "dtype": 23,
+          "shape": [
+            12,
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "qsa_w_shared_down",
+          "bytes": 9830400,
+          "dtype": 23,
+          "shape": [
+            12,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "qsa_w_shared_router",
+          "bytes": 15360,
+          "dtype": 23,
+          "shape": [
+            12,
+            1,
+            2560
+          ]
+        },
+        {
+          "name": "expert_gate_0_0",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_0_0",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_0_1",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_0_1",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_0_2",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_0_2",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_0_3",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_0_3",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_1_0",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_1_0",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_1_1",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_1_1",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_1_2",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_1_2",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_1_3",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_1_3",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_2_0",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_2_0",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_2_1",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_2_1",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_2_2",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_2_2",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "expert_gate_2_3",
+          "bytes": 3355443200,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "expert_down_2_3",
+          "bytes": 1677721600,
+          "dtype": 23,
+          "shape": [
+            4,
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "gdn_w_q_scale",
+          "bytes": 11796480,
+          "dtype": 17,
+          "shape": [
+            36,
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "gdn_w_q_scale2",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_k_scale",
+          "bytes": 11796480,
+          "dtype": 17,
+          "shape": [
+            36,
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "gdn_w_k_scale2",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_v_scale",
+          "bytes": 35389440,
+          "dtype": 17,
+          "shape": [
+            36,
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "gdn_w_v_scale2",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_z_scale",
+          "bytes": 35389440,
+          "dtype": 17,
+          "shape": [
+            36,
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "gdn_w_z_scale2",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_a_scale",
+          "bytes": 276480,
+          "dtype": 17,
+          "shape": [
+            36,
+            48,
+            160
+          ]
+        },
+        {
+          "name": "gdn_w_a_scale2",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_b_scale",
+          "bytes": 276480,
+          "dtype": 17,
+          "shape": [
+            36,
+            48,
+            160
+          ]
+        },
+        {
+          "name": "gdn_w_b_scale2",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_o_scale",
+          "bytes": 35389440,
+          "dtype": 17,
+          "shape": [
+            36,
+            2560,
+            384
+          ]
+        },
+        {
+          "name": "gdn_w_o_scale2",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_shared_expert_gate",
+          "bytes": 46080,
+          "dtype": 23,
+          "shape": [
+            36,
+            1,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_shared_expert_mlp_gate",
+          "bytes": 29491200,
+          "dtype": 23,
+          "shape": [
+            36,
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_scale_shared_expert_mlp_gate",
+          "bytes": 3686400,
+          "dtype": 17,
+          "shape": [
+            36,
+            640,
+            160
+          ]
+        },
+        {
+          "name": "gdn_w_scale2_shared_expert_mlp_gate",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_shared_expert_mlp_up",
+          "bytes": 29491200,
+          "dtype": 23,
+          "shape": [
+            36,
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "gdn_w_scale_shared_expert_mlp_up",
+          "bytes": 3686400,
+          "dtype": 17,
+          "shape": [
+            36,
+            640,
+            160
+          ]
+        },
+        {
+          "name": "gdn_w_scale2_shared_expert_mlp_up",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "gdn_w_shared_expert_mlp_down",
+          "bytes": 29491200,
+          "dtype": 23,
+          "shape": [
+            36,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "gdn_w_scale_shared_expert_mlp_down",
+          "bytes": 3686400,
+          "dtype": 17,
+          "shape": [
+            36,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "gdn_w_scale2_shared_expert_mlp_down",
+          "bytes": 144,
+          "dtype": 1,
+          "shape": [
+            36,
+            1
+          ]
+        },
+        {
+          "name": "ple_embedding",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            1,
+            2560
+          ]
+        },
+        {
+          "name": "ple_state",
+          "bytes": 184320,
+          "dtype": 16,
+          "shape": [
+            9,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "ple_key",
+          "bytes": 52428800,
+          "dtype": 16,
+          "shape": [
+            10240,
+            2560
+          ]
+        },
+        {
+          "name": "ple_value",
+          "bytes": 13107200,
+          "dtype": 16,
+          "shape": [
+            2560,
+            2560
+          ]
+        },
+        {
+          "name": "ple_key_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "ple_query_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "ple_conv_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "ple_conv_weight",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            2560,
+            4
+          ]
+        },
+        {
+          "name": "token_ids",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "embedding_weight",
+          "bytes": 1271398400,
+          "dtype": 16,
+          "shape": [
+            248320,
+            2560
+          ]
+        },
+        {
+          "name": "hidden_buffer",
+          "bytes": 40960,
+          "dtype": 16,
+          "shape": [
+            8,
+            2560
+          ]
+        },
+        {
+          "name": "final_gr_norm",
+          "bytes": 5120,
+          "dtype": 2,
+          "shape": [
+            4,
+            1280
+          ]
+        },
+        {
+          "name": "final_gr_down",
+          "bytes": 1638400,
+          "dtype": 23,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "final_gr_up",
+          "bytes": 1638400,
+          "dtype": 23,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "lm_norm_weight",
+          "bytes": 10240,
+          "dtype": 1,
+          "shape": [
+            2560
+          ]
+        },
+        {
+          "name": "lm_head_weight",
+          "bytes": 317849600,
+          "dtype": 23,
+          "shape": [
+            248320,
+            2560
+          ]
+        },
+        {
+          "name": "lm_head_scale",
+          "bytes": 39731200,
+          "dtype": 17,
+          "shape": [
+            248320,
+            160
+          ]
+        },
+        {
+          "name": "lm_head_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_attn_norm",
+          "bytes": 23040,
+          "dtype": 17,
+          "shape": [
+            36,
+            4,
+            160
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_attn_down",
+          "bytes": 7372800,
+          "dtype": 17,
+          "shape": [
+            36,
+            320,
+            640
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_attn_up",
+          "bytes": 7372800,
+          "dtype": 17,
+          "shape": [
+            36,
+            10240,
+            20
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_attn_write",
+          "bytes": 92160,
+          "dtype": 17,
+          "shape": [
+            36,
+            4,
+            640
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_mlp_norm",
+          "bytes": 23040,
+          "dtype": 17,
+          "shape": [
+            36,
+            4,
+            160
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_mlp_down",
+          "bytes": 7372800,
+          "dtype": 17,
+          "shape": [
+            36,
+            320,
+            640
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_mlp_up",
+          "bytes": 7372800,
+          "dtype": 17,
+          "shape": [
+            36,
+            10240,
+            20
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_mlp_write",
+          "bytes": 92160,
+          "dtype": 17,
+          "shape": [
+            36,
+            4,
+            640
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_w_q_conv",
+          "bytes": 18432,
+          "dtype": 17,
+          "shape": [
+            36,
+            512
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_w_k_conv",
+          "bytes": 18432,
+          "dtype": 17,
+          "shape": [
+            36,
+            512
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_w_v_conv",
+          "bytes": 55296,
+          "dtype": 17,
+          "shape": [
+            36,
+            1536
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_a_log",
+          "bytes": 108,
+          "dtype": 17,
+          "shape": [
+            36,
+            3
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_dt_bias",
+          "bytes": 108,
+          "dtype": 17,
+          "shape": [
+            36,
+            3
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_o_norm_w",
+          "bytes": 288,
+          "dtype": 17,
+          "shape": [
+            36,
+            8
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scale_shared_expert_gate",
+          "bytes": 5760,
+          "dtype": 17,
+          "shape": [
+            36,
+            1,
+            160
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_attn_norm",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            12,
+            4,
+            160
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_attn_down",
+          "bytes": 2457600,
+          "dtype": 17,
+          "shape": [
+            12,
+            320,
+            640
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_attn_up",
+          "bytes": 2457600,
+          "dtype": 17,
+          "shape": [
+            12,
+            10240,
+            20
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_attn_write",
+          "bytes": 30720,
+          "dtype": 17,
+          "shape": [
+            12,
+            4,
+            640
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_mlp_norm",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            12,
+            4,
+            160
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_mlp_down",
+          "bytes": 2457600,
+          "dtype": 17,
+          "shape": [
+            12,
+            320,
+            640
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_mlp_up",
+          "bytes": 2457600,
+          "dtype": 17,
+          "shape": [
+            12,
+            10240,
+            20
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_mlp_write",
+          "bytes": 30720,
+          "dtype": 17,
+          "shape": [
+            12,
+            4,
+            640
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_q",
+          "bytes": 23592960,
+          "dtype": 17,
+          "shape": [
+            12,
+            12288,
+            160
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_k",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            12,
+            512,
+            160
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_v",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            12,
+            512,
+            160
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_o",
+          "bytes": 11796480,
+          "dtype": 17,
+          "shape": [
+            12,
+            4,
+            6,
+            640,
+            64
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_q_norm",
+          "bytes": 192,
+          "dtype": 17,
+          "shape": [
+            12,
+            16
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_k_norm",
+          "bytes": 192,
+          "dtype": 17,
+          "shape": [
+            12,
+            16
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_shared_gate",
+          "bytes": 1228800,
+          "dtype": 17,
+          "shape": [
+            12,
+            640,
+            160
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_shared_up",
+          "bytes": 1228800,
+          "dtype": 17,
+          "shape": [
+            12,
+            640,
+            160
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_shared_down",
+          "bytes": 1228800,
+          "dtype": 17,
+          "shape": [
+            12,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scale_w_shared_router",
+          "bytes": 1920,
+          "dtype": 17,
+          "shape": [
+            12,
+            1,
+            160
+          ]
+        },
+        {
+          "name": "final_gr_nvfp4_scale_norm",
+          "bytes": 640,
+          "dtype": 17,
+          "shape": [
+            4,
+            160
+          ]
+        },
+        {
+          "name": "final_gr_nvfp4_scale_down",
+          "bytes": 204800,
+          "dtype": 17,
+          "shape": [
+            320,
+            640
+          ]
+        },
+        {
+          "name": "final_gr_nvfp4_scale_up",
+          "bytes": 204800,
+          "dtype": 17,
+          "shape": [
+            10240,
+            20
+          ]
+        },
+        {
+          "name": "gdn_nvfp4_scales2",
+          "bytes": 2160,
+          "dtype": 1,
+          "shape": [
+            36,
+            15
+          ]
+        },
+        {
+          "name": "qsa_nvfp4_scales2",
+          "bytes": 864,
+          "dtype": 1,
+          "shape": [
+            12,
+            18
+          ]
+        },
+        {
+          "name": "final_gr_nvfp4_scales2",
+          "bytes": 12,
+          "dtype": 1,
+          "shape": [
+            3
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 7946240,
+          "dtype": 1,
+          "shape": [
+            8,
+            248320
+          ]
+        },
+        {
+          "name": "next_token_ids",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        }
+      ]
+    },
+    "vit": {
+      "file": "vit.axmodel",
+      "in": [
+        {
+          "name": "px",
+          "bytes": 4718592,
+          "dtype": 9,
+          "shape": [
+            3072,
+            768
+          ]
+        },
+        {
+          "name": "pos",
+          "bytes": 7077888,
+          "dtype": 9,
+          "shape": [
+            3072,
+            1152
+          ]
+        },
+        {
+          "name": "cos",
+          "bytes": 221184,
+          "dtype": 9,
+          "shape": [
+            3072,
+            36
+          ]
+        },
+        {
+          "name": "sin",
+          "bytes": 221184,
+          "dtype": 9,
+          "shape": [
+            3072,
+            36
+          ]
+        },
+        {
+          "name": "kmask",
+          "bytes": 3145728,
+          "dtype": 9,
+          "shape": [
+            12,
+            512,
+            256
+          ]
+        },
+        {
+          "name": "nblk",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_patch",
+          "bytes": 1769472,
+          "dtype": 9,
+          "shape": [
+            1152,
+            768
+          ]
+        },
+        {
+          "name": "b_patch",
+          "bytes": 2304,
+          "dtype": 9,
+          "shape": [
+            1152
+          ]
+        },
+        {
+          "name": "ln1_w",
+          "bytes": 62208,
+          "dtype": 9,
+          "shape": [
+            27,
+            1152
+          ]
+        },
+        {
+          "name": "ln1_b",
+          "bytes": 62208,
+          "dtype": 9,
+          "shape": [
+            27,
+            1152
+          ]
+        },
+        {
+          "name": "w_qkv",
+          "bytes": 214990848,
+          "dtype": 9,
+          "shape": [
+            27,
+            3456,
+            1152
+          ]
+        },
+        {
+          "name": "b_qkv",
+          "bytes": 186624,
+          "dtype": 9,
+          "shape": [
+            27,
+            3456
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 71663616,
+          "dtype": 9,
+          "shape": [
+            27,
+            1152,
+            1152
+          ]
+        },
+        {
+          "name": "b_o",
+          "bytes": 62208,
+          "dtype": 9,
+          "shape": [
+            27,
+            1152
+          ]
+        },
+        {
+          "name": "ln2_w",
+          "bytes": 62208,
+          "dtype": 9,
+          "shape": [
+            27,
+            1152
+          ]
+        },
+        {
+          "name": "ln2_b",
+          "bytes": 62208,
+          "dtype": 9,
+          "shape": [
+            27,
+            1152
+          ]
+        },
+        {
+          "name": "w_up",
+          "bytes": 267743232,
+          "dtype": 9,
+          "shape": [
+            27,
+            4304,
+            1152
+          ]
+        },
+        {
+          "name": "b_up",
+          "bytes": 232416,
+          "dtype": 9,
+          "shape": [
+            27,
+            4304
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 267743232,
+          "dtype": 9,
+          "shape": [
+            27,
+            1152,
+            4304
+          ]
+        },
+        {
+          "name": "b_down",
+          "bytes": 62208,
+          "dtype": 9,
+          "shape": [
+            27,
+            1152
+          ]
+        },
+        {
+          "name": "post_w",
+          "bytes": 2304,
+          "dtype": 9,
+          "shape": [
+            1152
+          ]
+        },
+        {
+          "name": "post_b",
+          "bytes": 2304,
+          "dtype": 9,
+          "shape": [
+            1152
+          ]
+        },
+        {
+          "name": "w0",
+          "bytes": 42467328,
+          "dtype": 9,
+          "shape": [
+            4608,
+            4608
+          ]
+        },
+        {
+          "name": "b0",
+          "bytes": 9216,
+          "dtype": 9,
+          "shape": [
+            4608
+          ]
+        },
+        {
+          "name": "w2",
+          "bytes": 23592960,
+          "dtype": 9,
+          "shape": [
+            2560,
+            4608
+          ]
+        },
+        {
+          "name": "b2",
+          "bytes": 5120,
+          "dtype": 9,
+          "shape": [
+            2560
+          ]
+        },
+        {
+          "name": "xr",
+          "bytes": 28311552,
+          "dtype": 9,
+          "shape": [
+            4,
+            3072,
+            1152
+          ]
+        },
+        {
+          "name": "qo",
+          "bytes": 7077888,
+          "dtype": 9,
+          "shape": [
+            4,
+            3072,
+            288
+          ]
+        },
+        {
+          "name": "ko",
+          "bytes": 7077888,
+          "dtype": 9,
+          "shape": [
+            4,
+            3072,
+            288
+          ]
+        },
+        {
+          "name": "vo",
+          "bytes": 7077888,
+          "dtype": 9,
+          "shape": [
+            4,
+            3072,
+            288
+          ]
+        },
+        {
+          "name": "ao",
+          "bytes": 7077888,
+          "dtype": 9,
+          "shape": [
+            4,
+            3072,
+            288
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "out",
+          "bytes": 7864320,
+          "dtype": 3,
+          "shape": [
+            768,
+            2560
+          ]
+        },
+        {
+          "name": "xo",
+          "bytes": 7077888,
+          "dtype": 9,
+          "shape": [
+            3072,
+            1152
+          ]
+        }
+      ]
+    },
+    "embed": {
+      "file": "embed.axmodel",
+      "in": [
+        {
+          "name": "token_ids",
+          "bytes": 16384,
+          "dtype": 6,
+          "shape": [
+            4096
+          ]
+        },
+        {
+          "name": "weight",
+          "bytes": 1271398400,
+          "dtype": 16,
+          "shape": [
+            248320,
+            2560
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "ple": {
+      "file": "ple.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "embedding",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            4096,
+            2560
+          ]
+        },
+        {
+          "name": "conv_state",
+          "bytes": 184320,
+          "dtype": 16,
+          "shape": [
+            9,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "key_weight",
+          "bytes": 52428800,
+          "dtype": 16,
+          "shape": [
+            10240,
+            2560
+          ]
+        },
+        {
+          "name": "value_weight",
+          "bytes": 13107200,
+          "dtype": 16,
+          "shape": [
+            2560,
+            2560
+          ]
+        },
+        {
+          "name": "key_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "query_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "conv_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "conv_weight",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            2560,
+            4
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r256.moe_gdn": {
+      "file": "r256.moe_gdn.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            256,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_gate",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_gate",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_up",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_up",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_down",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_down",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 1310720,
+          "dtype": 16,
+          "shape": [
+            256,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 2048,
+          "dtype": 16,
+          "shape": [
+            256,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 1310720,
+          "dtype": 16,
+          "shape": [
+            256,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            256,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r512.moe_gdn": {
+      "file": "r512.moe_gdn.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            512,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_gate",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_gate",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_up",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_up",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_down",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_down",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 4096,
+          "dtype": 16,
+          "shape": [
+            512,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            512,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r1024.moe_gdn": {
+      "file": "r1024.moe_gdn.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_gate",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_gate",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_up",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_up",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_down",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_down",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            1024,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 8192,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            1024,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r2048.moe_gdn": {
+      "file": "r2048.moe_gdn.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 41943040,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_gate",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_gate",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_up",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_up",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_down",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_down",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            2048,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 41943040,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "moe_gdn": {
+      "file": "moe_gdn.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_gate",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_gate",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_up",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            640,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_up",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 819200,
+          "dtype": 23,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_shared_expert_mlp_down",
+          "bytes": 102400,
+          "dtype": 17,
+          "shape": [
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_shared_expert_mlp_down",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            4096,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 32768,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            4096,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r256.moe_qsa": {
+      "file": "r256.moe_qsa.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            256,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 1310720,
+          "dtype": 16,
+          "shape": [
+            256,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 2048,
+          "dtype": 16,
+          "shape": [
+            256,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 1310720,
+          "dtype": 16,
+          "shape": [
+            256,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            256,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r512.moe_qsa": {
+      "file": "r512.moe_qsa.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            512,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 4096,
+          "dtype": 16,
+          "shape": [
+            512,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            512,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r1024.moe_qsa": {
+      "file": "r1024.moe_qsa.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            1024,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 8192,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            1024,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r2048.moe_qsa": {
+      "file": "r2048.moe_qsa.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 41943040,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            2048,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 41943040,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "moe_qsa": {
+      "file": "moe_qsa.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "w_route",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_route",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512,
+            1
+          ]
+        },
+        {
+          "name": "w_scale2_route",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_gate",
+          "bytes": 838860800,
+          "dtype": 23,
+          "shape": [
+            512,
+            1280,
+            2560
+          ]
+        },
+        {
+          "name": "w_scale_gate",
+          "bytes": 104857600,
+          "dtype": 17,
+          "shape": [
+            512,
+            1280,
+            160
+          ]
+        },
+        {
+          "name": "w_scale2_gate",
+          "bytes": 4096,
+          "dtype": 1,
+          "shape": [
+            512,
+            2
+          ]
+        },
+        {
+          "name": "w_down",
+          "bytes": 419430400,
+          "dtype": 23,
+          "shape": [
+            512,
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "w_scale_down",
+          "bytes": 52428800,
+          "dtype": 17,
+          "shape": [
+            512,
+            2560,
+            40
+          ]
+        },
+        {
+          "name": "w_scale2_down",
+          "bytes": 2048,
+          "dtype": 1,
+          "shape": [
+            512
+          ]
+        },
+        {
+          "name": "shared_expert_gate",
+          "bytes": 5120,
+          "dtype": 16,
+          "shape": [
+            2560,
+            1
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_gate",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_up",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_shared_expert_mlp_down",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            2560,
+            640
+          ]
+        },
+        {
+          "name": "gr_mixed",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            4096,
+            2560
+          ]
+        },
+        {
+          "name": "gr_injection",
+          "bytes": 32768,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4
+          ]
+        },
+        {
+          "name": "gr_branch",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            4096,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output_ax",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "head": {
+      "file": "head.axmodel",
+      "in": [
+        {
+          "name": "residual",
+          "bytes": 20480,
+          "dtype": 16,
+          "shape": [
+            1,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "scratch",
+          "bytes": 40960,
+          "dtype": 16,
+          "shape": [
+            8,
+            2560
+          ]
+        },
+        {
+          "name": "norm",
+          "bytes": 10240,
+          "dtype": 1,
+          "shape": [
+            2560
+          ]
+        },
+        {
+          "name": "weights",
+          "bytes": 317849600,
+          "dtype": 23,
+          "shape": [
+            248320,
+            2560
+          ]
+        },
+        {
+          "name": "scale",
+          "bytes": 39731200,
+          "dtype": 17,
+          "shape": [
+            248320,
+            160
+          ]
+        },
+        {
+          "name": "scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "logits",
+          "bytes": 7946240,
+          "dtype": 1,
+          "shape": [
+            8,
+            248320
+          ]
+        },
+        {
+          "name": "token",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        }
+      ]
+    },
+    "qsa.dense": {
+      "file": "qsa.dense.axmodel",
+      "in": [
+        {
+          "name": "cos",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "sin",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "positions",
+          "bytes": 8192,
+          "dtype": 6,
+          "shape": [
+            2048
+          ]
+        },
+        {
+          "name": "w_q",
+          "bytes": 62914560,
+          "dtype": 16,
+          "shape": [
+            12288,
+            2560
+          ]
+        },
+        {
+          "name": "w_k",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_v",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_index_qk",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_q_norm",
+          "bytes": 1024,
+          "dtype": 1,
+          "shape": [
+            256
+          ]
+        },
+        {
+          "name": "w_k_norm",
+          "bytes": 1024,
+          "dtype": 1,
+          "shape": [
+            256
+          ]
+        },
+        {
+          "name": "w_index_q_norm",
+          "bytes": 512,
+          "dtype": 1,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "cache",
+          "bytes": 536870912,
+          "dtype": 16,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "pages",
+          "bytes": 4096,
+          "dtype": 6,
+          "shape": [
+            1024
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "index_cache",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            1024,
+            64,
+            128
+          ]
+        },
+        {
+          "name": "raw_tail",
+          "bytes": 1048576,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            128
+          ]
+        },
+        {
+          "name": "w_index_k_norm",
+          "bytes": 512,
+          "dtype": 1,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "block_cos",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "block_sin",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 31457280,
+          "dtype": 16,
+          "shape": [
+            4,
+            6,
+            640,
+            1024
+          ]
+        },
+        {
+          "name": "residual",
+          "bytes": 41943040,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 41943040,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "qsa.sparse": {
+      "file": "qsa.sparse.axmodel",
+      "in": [
+        {
+          "name": "cos",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "sin",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "positions",
+          "bytes": 16384,
+          "dtype": 6,
+          "shape": [
+            4096
+          ]
+        },
+        {
+          "name": "w_q",
+          "bytes": 62914560,
+          "dtype": 16,
+          "shape": [
+            12288,
+            2560
+          ]
+        },
+        {
+          "name": "w_k",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_v",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_index_qk",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_q_norm",
+          "bytes": 1024,
+          "dtype": 1,
+          "shape": [
+            256
+          ]
+        },
+        {
+          "name": "w_k_norm",
+          "bytes": 1024,
+          "dtype": 1,
+          "shape": [
+            256
+          ]
+        },
+        {
+          "name": "w_index_q_norm",
+          "bytes": 512,
+          "dtype": 1,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "cache",
+          "bytes": 536870912,
+          "dtype": 16,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "pages",
+          "bytes": 4096,
+          "dtype": 6,
+          "shape": [
+            1024
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "index_cache",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            1024,
+            64,
+            128
+          ]
+        },
+        {
+          "name": "raw_tail",
+          "bytes": 1048576,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            128
+          ]
+        },
+        {
+          "name": "w_index_k_norm",
+          "bytes": 512,
+          "dtype": 1,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "block_cos",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "block_sin",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 31457280,
+          "dtype": 16,
+          "shape": [
+            4,
+            6,
+            640,
+            1024
+          ]
+        },
+        {
+          "name": "residual",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r256.gdn": {
+      "file": "r256.gdn.axmodel",
+      "in": [
+        {
+          "name": "x",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            256,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "kv_last_page_len",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "state_in",
+          "bytes": 3145728,
+          "dtype": 1,
+          "shape": [
+            1,
+            48,
+            128,
+            128
+          ]
+        },
+        {
+          "name": "q_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "k_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "v_conv_state_in",
+          "bytes": 36864,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            6144
+          ]
+        },
+        {
+          "name": "w_q",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_q_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_q_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_q_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_k",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_k_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_k_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_k_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_v",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_v_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_v_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_v_conv",
+          "bytes": 49152,
+          "dtype": 16,
+          "shape": [
+            6144,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_z",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_z_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_z_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_a",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_a_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_a_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_b",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_b_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_b_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "o_norm_w",
+          "bytes": 256,
+          "dtype": 16,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            2560,
+            6144
+          ]
+        },
+        {
+          "name": "w_o_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            2560,
+            384
+          ]
+        },
+        {
+          "name": "w_o_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "a_log",
+          "bytes": 192,
+          "dtype": 1,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "dt_bias",
+          "bytes": 96,
+          "dtype": 16,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "gr_mixed_workspace",
+          "bytes": 1310720,
+          "dtype": 16,
+          "shape": [
+            256,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            256,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r512.gdn": {
+      "file": "r512.gdn.axmodel",
+      "in": [
+        {
+          "name": "x",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            512,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "kv_last_page_len",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "state_in",
+          "bytes": 3145728,
+          "dtype": 1,
+          "shape": [
+            1,
+            48,
+            128,
+            128
+          ]
+        },
+        {
+          "name": "q_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "k_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "v_conv_state_in",
+          "bytes": 36864,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            6144
+          ]
+        },
+        {
+          "name": "w_q",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_q_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_q_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_q_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_k",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_k_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_k_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_k_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_v",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_v_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_v_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_v_conv",
+          "bytes": 49152,
+          "dtype": 16,
+          "shape": [
+            6144,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_z",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_z_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_z_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_a",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_a_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_a_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_b",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_b_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_b_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "o_norm_w",
+          "bytes": 256,
+          "dtype": 16,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            2560,
+            6144
+          ]
+        },
+        {
+          "name": "w_o_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            2560,
+            384
+          ]
+        },
+        {
+          "name": "w_o_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "a_log",
+          "bytes": 192,
+          "dtype": 1,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "dt_bias",
+          "bytes": 96,
+          "dtype": 16,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "gr_mixed_workspace",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            512,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r1024.gdn": {
+      "file": "r1024.gdn.axmodel",
+      "in": [
+        {
+          "name": "x",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "kv_last_page_len",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "state_in",
+          "bytes": 3145728,
+          "dtype": 1,
+          "shape": [
+            1,
+            48,
+            128,
+            128
+          ]
+        },
+        {
+          "name": "q_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "k_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "v_conv_state_in",
+          "bytes": 36864,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            6144
+          ]
+        },
+        {
+          "name": "w_q",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_q_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_q_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_q_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_k",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_k_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_k_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_k_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_v",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_v_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_v_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_v_conv",
+          "bytes": 49152,
+          "dtype": 16,
+          "shape": [
+            6144,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_z",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_z_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_z_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_a",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_a_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_a_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_b",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_b_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_b_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "o_norm_w",
+          "bytes": 256,
+          "dtype": 16,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            2560,
+            6144
+          ]
+        },
+        {
+          "name": "w_o_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            2560,
+            384
+          ]
+        },
+        {
+          "name": "w_o_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "a_log",
+          "bytes": 192,
+          "dtype": 1,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "dt_bias",
+          "bytes": 96,
+          "dtype": 16,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "gr_mixed_workspace",
+          "bytes": 5242880,
+          "dtype": 16,
+          "shape": [
+            1024,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "r2048.gdn": {
+      "file": "r2048.gdn.axmodel",
+      "in": [
+        {
+          "name": "x",
+          "bytes": 41943040,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "kv_last_page_len",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "state_in",
+          "bytes": 3145728,
+          "dtype": 1,
+          "shape": [
+            1,
+            48,
+            128,
+            128
+          ]
+        },
+        {
+          "name": "q_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "k_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "v_conv_state_in",
+          "bytes": 36864,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            6144
+          ]
+        },
+        {
+          "name": "w_q",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_q_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_q_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_q_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_k",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_k_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_k_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_k_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_v",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_v_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_v_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_v_conv",
+          "bytes": 49152,
+          "dtype": 16,
+          "shape": [
+            6144,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_z",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_z_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_z_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_a",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_a_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_a_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_b",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_b_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_b_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "o_norm_w",
+          "bytes": 256,
+          "dtype": 16,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            2560,
+            6144
+          ]
+        },
+        {
+          "name": "w_o_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            2560,
+            384
+          ]
+        },
+        {
+          "name": "w_o_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "a_log",
+          "bytes": 192,
+          "dtype": 1,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "dt_bias",
+          "bytes": 96,
+          "dtype": 16,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "gr_mixed_workspace",
+          "bytes": 10485760,
+          "dtype": 16,
+          "shape": [
+            2048,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 41943040,
+          "dtype": 16,
+          "shape": [
+            2048,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "gdn": {
+      "file": "gdn.axmodel",
+      "in": [
+        {
+          "name": "x",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "kv_last_page_len",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "state_in",
+          "bytes": 3145728,
+          "dtype": 1,
+          "shape": [
+            1,
+            48,
+            128,
+            128
+          ]
+        },
+        {
+          "name": "q_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "k_conv_state_in",
+          "bytes": 12288,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "v_conv_state_in",
+          "bytes": 36864,
+          "dtype": 16,
+          "shape": [
+            1,
+            3,
+            6144
+          ]
+        },
+        {
+          "name": "w_q",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_q_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_q_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_q_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_k",
+          "bytes": 2621440,
+          "dtype": 23,
+          "shape": [
+            2048,
+            2560
+          ]
+        },
+        {
+          "name": "w_k_scale",
+          "bytes": 327680,
+          "dtype": 17,
+          "shape": [
+            2048,
+            160
+          ]
+        },
+        {
+          "name": "w_k_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_k_conv",
+          "bytes": 16384,
+          "dtype": 16,
+          "shape": [
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_v",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_v_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_v_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_v_conv",
+          "bytes": 49152,
+          "dtype": 16,
+          "shape": [
+            6144,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "w_z",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            6144,
+            2560
+          ]
+        },
+        {
+          "name": "w_z_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            6144,
+            160
+          ]
+        },
+        {
+          "name": "w_z_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_a",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_a_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_a_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "w_b",
+          "bytes": 61440,
+          "dtype": 23,
+          "shape": [
+            48,
+            2560
+          ]
+        },
+        {
+          "name": "w_b_scale",
+          "bytes": 7680,
+          "dtype": 17,
+          "shape": [
+            48,
+            160
+          ]
+        },
+        {
+          "name": "w_b_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "o_norm_w",
+          "bytes": 256,
+          "dtype": 16,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 7864320,
+          "dtype": 23,
+          "shape": [
+            2560,
+            6144
+          ]
+        },
+        {
+          "name": "w_o_scale",
+          "bytes": 983040,
+          "dtype": 17,
+          "shape": [
+            2560,
+            384
+          ]
+        },
+        {
+          "name": "w_o_scale2",
+          "bytes": 4,
+          "dtype": 1,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "a_log",
+          "bytes": 192,
+          "dtype": 1,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "dt_bias",
+          "bytes": 96,
+          "dtype": 16,
+          "shape": [
+            48
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "gr_mixed_workspace",
+          "bytes": 20971520,
+          "dtype": 16,
+          "shape": [
+            4096,
+            2560
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "qsa.tuned": {
+      "file": "qsa.tuned.axmodel",
+      "in": [
+        {
+          "name": "cos",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "sin",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "positions",
+          "bytes": 16384,
+          "dtype": 6,
+          "shape": [
+            4096
+          ]
+        },
+        {
+          "name": "w_q",
+          "bytes": 62914560,
+          "dtype": 16,
+          "shape": [
+            12288,
+            2560
+          ]
+        },
+        {
+          "name": "w_k",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_v",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_index_qk",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_q_norm",
+          "bytes": 1024,
+          "dtype": 1,
+          "shape": [
+            256
+          ]
+        },
+        {
+          "name": "w_k_norm",
+          "bytes": 1024,
+          "dtype": 1,
+          "shape": [
+            256
+          ]
+        },
+        {
+          "name": "w_index_q_norm",
+          "bytes": 512,
+          "dtype": 1,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "cache",
+          "bytes": 536870912,
+          "dtype": 16,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "pages",
+          "bytes": 4096,
+          "dtype": 6,
+          "shape": [
+            1024
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "index_cache",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            1024,
+            64,
+            128
+          ]
+        },
+        {
+          "name": "raw_tail",
+          "bytes": 1048576,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            128
+          ]
+        },
+        {
+          "name": "w_index_k_norm",
+          "bytes": 512,
+          "dtype": 1,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "block_cos",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "block_sin",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 31457280,
+          "dtype": 16,
+          "shape": [
+            4,
+            6,
+            640,
+            1024
+          ]
+        },
+        {
+          "name": "residual",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        }
+      ]
+    },
+    "qsa.pm.qo": {
+      "file": "qsa.pm.qo.axmodel",
+      "in": [
+        {
+          "name": "cos",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "sin",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            262144,
+            32
+          ]
+        },
+        {
+          "name": "positions",
+          "bytes": 16384,
+          "dtype": 6,
+          "shape": [
+            4096
+          ]
+        },
+        {
+          "name": "w_q",
+          "bytes": 62914560,
+          "dtype": 16,
+          "shape": [
+            12288,
+            2560
+          ]
+        },
+        {
+          "name": "w_k",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_v",
+          "bytes": 2621440,
+          "dtype": 16,
+          "shape": [
+            512,
+            2560
+          ]
+        },
+        {
+          "name": "w_index_qk",
+          "bytes": 3276800,
+          "dtype": 16,
+          "shape": [
+            640,
+            2560
+          ]
+        },
+        {
+          "name": "w_q_norm",
+          "bytes": 1024,
+          "dtype": 1,
+          "shape": [
+            256
+          ]
+        },
+        {
+          "name": "w_k_norm",
+          "bytes": 1024,
+          "dtype": 1,
+          "shape": [
+            256
+          ]
+        },
+        {
+          "name": "w_index_q_norm",
+          "bytes": 512,
+          "dtype": 1,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "cache",
+          "bytes": 536870912,
+          "dtype": 16,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "pages",
+          "bytes": 4096,
+          "dtype": 6,
+          "shape": [
+            1024
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "index_cache",
+          "bytes": 16777216,
+          "dtype": 16,
+          "shape": [
+            1024,
+            64,
+            128
+          ]
+        },
+        {
+          "name": "raw_tail",
+          "bytes": 1048576,
+          "dtype": 16,
+          "shape": [
+            1024,
+            4,
+            128
+          ]
+        },
+        {
+          "name": "w_index_k_norm",
+          "bytes": 512,
+          "dtype": 1,
+          "shape": [
+            128
+          ]
+        },
+        {
+          "name": "block_cos",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "block_sin",
+          "bytes": 4194304,
+          "dtype": 16,
+          "shape": [
+            65536,
+            32
+          ]
+        },
+        {
+          "name": "w_o",
+          "bytes": 31457280,
+          "dtype": 16,
+          "shape": [
+            4,
+            6,
+            640,
+            1024
+          ]
+        },
+        {
+          "name": "residual",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_norm",
+          "bytes": 40960,
+          "dtype": 1,
+          "shape": [
+            4,
+            2560
+          ]
+        },
+        {
+          "name": "gr_down",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            320,
+            10240
+          ]
+        },
+        {
+          "name": "gr_up",
+          "bytes": 6553600,
+          "dtype": 16,
+          "shape": [
+            10240,
+            320
+          ]
+        },
+        {
+          "name": "gr_write",
+          "bytes": 81920,
+          "dtype": 16,
+          "shape": [
+            4,
+            10240
+          ]
+        },
+        {
+          "name": "qo_indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 83886080,
+          "dtype": 16,
+          "shape": [
+            4096,
+            4,
+            2560
+          ]
+        }
+      ]
+    }
+  }
+}

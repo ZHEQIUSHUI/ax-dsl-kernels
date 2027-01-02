@@ -58,7 +58,6 @@ def main(args):
     _ax_cache.version = lambda: "up1214-q38fn-opt"
     _ax_cache.commit = lambda: "1e41fafd7c"
     from ax_kernels.models.qwen38_decode import decode_qwen38_blocks
-    from axnn.dsl.builder_ import KernelBuilder
 
     def publish_axmodel(directory, path):
         directory.mkdir(parents=True, exist_ok=True)
@@ -95,7 +94,7 @@ def main(args):
         publish_axmodel(formal, path)
 
     KernelBuilder.compile_for_1_chip = compile_formal
-    KernelBuilder.dump_compiler_artifacts = lambda self: None
+    pass
 
     ax.init(chip_num=1)
     torch.set_num_threads(4)
